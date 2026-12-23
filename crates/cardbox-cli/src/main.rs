@@ -1,0 +1,577 @@
+//! `cardbox`: command-line front end (the CardBox equivalent of VBoxManage).
+
+use anyhow::{Context, Result, bail};
+use cardbox_core::disk::{self, DiskFormat};
+use cardbox_core::{Accel, DiskAttachment, SerialMode, VmConfig, VmManager};
+use cardbox_vmm::demo::write_demo_disk;
+use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
+use clap::{Parser, Subcommand};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "cardbox",
+    version,
+    about = "CardBox: a cross-platform virtual machine manager"
+)]
+struct Cli {
+    /// Folder holding the machines (default: $CARDBOX_HOME or ~/CardBox VMs).
+    #[arg(long, global = true, env = "CARDBOX_HOME")]
+    home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List virtual machines.
+    List {
+        #[arg(short, long)]
+        long: bool,
+    },
+    /// Create a virtual machine.
+    Create {
+        name: String,
+        #[arg(long, default_value_t = 64)]
+        memory: u32,
+        #[arg(long, default_value_t = 1)]
+        cpus: u32,
+        #[arg(long, default_value = "Other")]
+        os: String,
+        #[arg(long, default_value = "auto")]
+        accel: Accel,
+        /// Also create an empty disk of this many MB in slot 0.
+        #[arg(long)]
+        disk_size: Option<u64>,
+        #[arg(long, default_value = "cbd")]
+        disk_format: DiskFormat,
+    },
+    /// Create a ready-to-boot machine with the built-in demo disk.
+    Demo {
+        #[arg(default_value = "Demo")]
+        name: String,
+    },
+    /// Show the details of a machine.
+    Info { vm: String },
+    /// Change machine settings.
+    Modify {
+        vm: String,
+        #[arg(long)]
+        memory: Option<u32>,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long)]
+        os: Option<String>,
+        #[arg(long)]
+        accel: Option<Accel>,
+        #[arg(long)]
+        description: Option<String>,
+        /// console, none, or file:PATH
+        #[arg(long)]
+        serial: Option<String>,
+    },
+    /// Delete a machine and the disks stored in its folder.
+    Delete { vm: String },
+    /// Full clone of a machine (disks are copied).
+    Clone { source: String, name: String },
+    /// Attach a disk image to a machine.
+    Attach {
+        vm: String,
+        path: PathBuf,
+        /// 0 = primary master (boot disk), 1 = primary slave.
+        #[arg(long, default_value_t = 0)]
+        slot: u8,
+    },
+    /// Detach the disk in a slot (the image file is kept).
+    Detach {
+        vm: String,
+        #[arg(long, default_value_t = 0)]
+        slot: u8,
+    },
+    /// Start a machine in this terminal. Ctrl+C powers it off.
+    Start {
+        vm: String,
+        /// Override the accelerator: auto, hw, interp.
+        #[arg(long)]
+        accel: Option<Accel>,
+        /// Power off after this many seconds.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Do not forward stdin to the guest's serial port.
+        #[arg(long)]
+        no_input: bool,
+        /// Print the CPU registers when the machine stops.
+        #[arg(long)]
+        regs: bool,
+    },
+    /// Manage snapshots.
+    Snapshot {
+        vm: String,
+        #[command(subcommand)]
+        action: SnapshotCmd,
+    },
+    /// Manage disk images.
+    Disk {
+        #[command(subcommand)]
+        action: DiskCmd,
+    },
+    /// Show which virtualization backends this host supports.
+    Hostinfo,
+}
+
+#[derive(Subcommand)]
+enum SnapshotCmd {
+    Take {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    List,
+    Restore {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiskCmd {
+    /// Create an empty image (or the demo boot disk with --demo).
+    Create {
+        path: PathBuf,
+        /// Size in MB.
+        #[arg(long, default_value_t = 64)]
+        size: u64,
+        #[arg(long, default_value = "cbd")]
+        format: DiskFormat,
+        #[arg(long)]
+        demo: bool,
+    },
+    Info {
+        path: PathBuf,
+    },
+    /// Convert between raw and cbd.
+    Convert {
+        src: PathBuf,
+        dst: PathBuf,
+        #[arg(long)]
+        format: DiskFormat,
+    },
+}
+
+fn mb(n: u64) -> u64 {
+    n * 1024 * 1024
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+fn parse_serial(s: &str) -> Result<SerialMode> {
+    Ok(match s {
+        "console" => SerialMode::Console,
+        "none" | "off" => SerialMode::Disconnected,
+        _ => match s.strip_prefix("file:") {
+            Some(p) if !p.is_empty() => SerialMode::File(PathBuf::from(p)),
+            _ => bail!("serial must be console, none or file:PATH"),
+        },
+    })
+}
+
+fn print_info(m: &VmManager, cfg: &VmConfig) {
+    println!("Name:          {}", cfg.name);
+    println!("UUID:          {}", cfg.uuid);
+    println!(
+        "State:         {}",
+        if m.is_running(&cfg.name) {
+            "running"
+        } else {
+            "powered off"
+        }
+    );
+    println!("OS type:       {}", cfg.os_type);
+    println!("Memory:        {} MB", cfg.memory_mb);
+    println!("CPUs:          {}", cfg.cpus);
+    println!("Accelerator:   {}", cfg.accel);
+    println!(
+        "Serial (COM1): {}",
+        match &cfg.serial {
+            SerialMode::Console => "console".to_string(),
+            SerialMode::File(p) => format!("file {}", p.display()),
+            SerialMode::Disconnected => "disconnected".to_string(),
+        }
+    );
+    if !cfg.description.is_empty() {
+        println!("Description:   {}", cfg.description);
+    }
+    println!("Folder:        {}", m.vm_dir(&cfg.name).display());
+    if cfg.disks.is_empty() {
+        println!("Disks:         none");
+    }
+    for d in &cfg.disks {
+        let path = m.resolve_disk(cfg, &d.path);
+        let detail = match disk::open_disk(&path, true) {
+            Ok(img) => format!(
+                "{}, {} virtual, {} used",
+                img.format(),
+                human(img.sector_count() * disk::SECTOR_SIZE as u64),
+                human(img.allocated_bytes())
+            ),
+            Err(e) => format!("unavailable: {e}"),
+        };
+        println!("Disk slot {}:   {} ({detail})", d.slot, path.display());
+    }
+    println!("Snapshots:     {}", cfg.snapshots.len());
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    let manager = match &cli.home {
+        Some(h) => VmManager::new(h),
+        None => VmManager::from_env(),
+    }
+    .context("cannot open the machine folder")?;
+
+    match cli.command {
+        Command::List { long } => {
+            let vms = manager.list()?;
+            if vms.is_empty() {
+                println!("No virtual machines in {}", manager.home().display());
+            }
+            for vm in vms {
+                let state = if manager.is_running(&vm.name) {
+                    "running"
+                } else {
+                    "off"
+                };
+                if long {
+                    println!(
+                        "\"{}\" {{{}}} {state}, {} MB, {} CPU, {} disk(s)",
+                        vm.name,
+                        vm.uuid,
+                        vm.memory_mb,
+                        vm.cpus,
+                        vm.disks.len()
+                    );
+                } else {
+                    println!("\"{}\" {{{}}}", vm.name, vm.uuid);
+                }
+            }
+        }
+        Command::Create {
+            name,
+            memory,
+            cpus,
+            os,
+            accel,
+            disk_size,
+            disk_format,
+        } => {
+            let mut cfg = VmConfig::new(&name);
+            cfg.memory_mb = memory;
+            cfg.cpus = cpus;
+            cfg.os_type = os;
+            cfg.accel = accel;
+            let mut cfg = manager.create(cfg)?;
+            if let Some(size) = disk_size {
+                let ext = if disk_format == DiskFormat::Raw {
+                    "img"
+                } else {
+                    "cbd"
+                };
+                let file = format!("{name}.{ext}");
+                disk::create_disk(&manager.vm_dir(&name).join(&file), mb(size), disk_format)?;
+                cfg.disks.push(DiskAttachment {
+                    slot: 0,
+                    path: file.into(),
+                });
+                manager.save(&cfg)?;
+            }
+            println!("Virtual machine '{}' created, UUID {}", cfg.name, cfg.uuid);
+        }
+        Command::Demo { name } => {
+            let mut cfg = VmConfig::new(&name);
+            cfg.memory_mb = 4;
+            cfg.os_type = "CardBox demo".into();
+            cfg.description = "Boot sector demo: serial console + ATA disk read".into();
+            let mut cfg = manager.create(cfg)?;
+            write_demo_disk(
+                &manager.vm_dir(&name).join("demo.cbd"),
+                mb(16),
+                DiskFormat::Cbd,
+            )?;
+            cfg.disks.push(DiskAttachment {
+                slot: 0,
+                path: "demo.cbd".into(),
+            });
+            manager.save(&cfg)?;
+            println!("Demo machine '{name}' created. Start it with: cardbox start \"{name}\"");
+        }
+        Command::Info { vm } => print_info(&manager, &manager.get(&vm)?),
+        Command::Modify {
+            vm,
+            memory,
+            cpus,
+            os,
+            accel,
+            description,
+            serial,
+        } => {
+            let mut cfg = manager.get(&vm)?;
+            if manager.is_running(&cfg.name) {
+                bail!("'{}' is running; power it off first", cfg.name);
+            }
+            if let Some(v) = memory {
+                cfg.memory_mb = v;
+            }
+            if let Some(v) = cpus {
+                cfg.cpus = v;
+            }
+            if let Some(v) = os {
+                cfg.os_type = v;
+            }
+            if let Some(v) = accel {
+                cfg.accel = v;
+            }
+            if let Some(v) = description {
+                cfg.description = v;
+            }
+            if let Some(v) = serial {
+                cfg.serial = parse_serial(&v)?;
+            }
+            manager.save(&cfg)?;
+            println!("Settings of '{}' saved.", cfg.name);
+        }
+        Command::Delete { vm } => {
+            let cfg = manager.get(&vm)?;
+            manager.delete(&vm)?;
+            println!("Deleted '{}'.", cfg.name);
+        }
+        Command::Clone { source, name } => {
+            let cfg = manager.clone_vm(&source, &name)?;
+            println!("Cloned to '{}', UUID {}", cfg.name, cfg.uuid);
+        }
+        Command::Attach { vm, path, slot } => {
+            let mut cfg = manager.get(&vm)?;
+            let abs = std::path::absolute(&path)?;
+            disk::open_disk(&abs, true)
+                .with_context(|| format!("cannot open {}", abs.display()))?;
+            cfg.disks.retain(|d| d.slot != slot);
+            cfg.disks.push(DiskAttachment {
+                slot,
+                path: abs.clone(),
+            });
+            cfg.disks.sort_by_key(|d| d.slot);
+            manager.save(&cfg)?;
+            println!(
+                "Attached {} to slot {slot} of '{}'.",
+                abs.display(),
+                cfg.name
+            );
+        }
+        Command::Detach { vm, slot } => {
+            let mut cfg = manager.get(&vm)?;
+            let before = cfg.disks.len();
+            cfg.disks.retain(|d| d.slot != slot);
+            if cfg.disks.len() == before {
+                bail!("no disk in slot {slot}");
+            }
+            manager.save(&cfg)?;
+            println!("Detached slot {slot} of '{}'.", cfg.name);
+        }
+        Command::Start {
+            vm,
+            accel,
+            timeout,
+            no_input,
+            regs,
+        } => {
+            return start(&manager, &vm, accel, timeout, no_input, regs);
+        }
+        Command::Snapshot { vm, action } => match action {
+            SnapshotCmd::Take { name, description } => {
+                let s = manager.take_snapshot(&vm, &name, &description)?;
+                println!("Snapshot '{}' taken, UUID {}", s.name, s.id);
+            }
+            SnapshotCmd::List => {
+                let cfg = manager.get(&vm)?;
+                if cfg.snapshots.is_empty() {
+                    println!("No snapshots.");
+                }
+                for s in cfg.snapshots {
+                    println!("{}  {{{}}}  {}", s.name, s.id, s.description);
+                }
+            }
+            SnapshotCmd::Restore { name } => {
+                manager.restore_snapshot(&vm, &name)?;
+                println!("Restored snapshot '{name}'.");
+            }
+            SnapshotCmd::Delete { name } => {
+                manager.delete_snapshot(&vm, &name)?;
+                println!("Deleted snapshot '{name}'.");
+            }
+        },
+        Command::Disk { action } => match action {
+            DiskCmd::Create {
+                path,
+                size,
+                format,
+                demo,
+            } => {
+                if demo {
+                    write_demo_disk(&path, mb(size), format)?;
+                } else {
+                    disk::create_disk(&path, mb(size), format)?;
+                }
+                println!(
+                    "Created {} ({format}, {}).",
+                    path.display(),
+                    human(mb(size))
+                );
+            }
+            DiskCmd::Info { path } => {
+                let img = disk::open_disk(&path, true)?;
+                println!("Format:       {}", img.format());
+                println!(
+                    "Virtual size: {} ({} sectors)",
+                    human(img.sector_count() * 512),
+                    img.sector_count()
+                );
+                println!("Host usage:   {}", human(img.allocated_bytes()));
+            }
+            DiskCmd::Convert { src, dst, format } => {
+                disk::convert_disk(&src, &dst, format)?;
+                println!(
+                    "Converted {} -> {} ({format}).",
+                    src.display(),
+                    dst.display()
+                );
+            }
+        },
+        Command::Hostinfo => {
+            println!(
+                "Host:        {}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            let (name, status) = hardware_backend_status();
+            match status {
+                Ok(()) => println!("Hardware:    {name}: available"),
+                Err(e) => println!("Hardware:    {name}: {e}"),
+            }
+            println!("Interpreter: available (x86 real mode)");
+            println!("Machines:    {}", manager.home().display());
+        }
+    }
+    Ok(0)
+}
+
+fn start(
+    manager: &VmManager,
+    vm: &str,
+    accel: Option<Accel>,
+    timeout: Option<u64>,
+    no_input: bool,
+    regs: bool,
+) -> Result<i32> {
+    let cfg = manager.get(vm)?;
+    let _lock = manager.lock(&cfg.name)?;
+    let serial_out: Box<dyn Write + Send> = match &cfg.serial {
+        SerialMode::Console => Box::new(std::io::stdout()),
+        SerialMode::Disconnected => Box::new(std::io::sink()),
+        SerialMode::File(p) => {
+            let p = if p.is_absolute() {
+                p.clone()
+            } else {
+                manager.vm_dir(&cfg.name).join(p)
+            };
+            Box::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .with_context(|| p.display().to_string())?,
+            )
+        }
+    };
+    let mut opts = MachineOptions::new(serial_out);
+    opts.accel = accel;
+    let input = opts.serial_in.clone();
+    let mut machine = Machine::from_config(manager, &cfg, opts)?;
+    eprintln!(
+        "[cardbox] starting '{}' with backend {}",
+        cfg.name,
+        machine.backend_name()
+    );
+
+    let stop = machine.stop_handle();
+    let s = stop.clone();
+    ctrlc::set_handler(move || {
+        eprintln!("\n[cardbox] powering off...");
+        s.power_off();
+    })
+    .context("cannot install the Ctrl+C handler")?;
+    if let Some(secs) = timeout {
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            eprintln!("\n[cardbox] timeout reached, powering off");
+            s.power_off();
+        });
+    }
+    if !no_input {
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                input.lock().unwrap().extend(&buf[..n]);
+            }
+        });
+    }
+
+    let report = machine.run()?;
+    std::io::stdout().flush().ok();
+    eprintln!(
+        "[cardbox] '{}' stopped: {} after {:.2?}",
+        cfg.name, report.reason, report.elapsed
+    );
+    if regs {
+        if let Some(r) = report.registers {
+            eprintln!("{r}");
+        }
+    }
+    Ok(match report.reason {
+        StopReason::GuestExit(c) => c as i32,
+        StopReason::TripleFault => 3,
+        _ => 0,
+    })
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let cli = Cli::parse();
+    match run(cli) {
+        // Exit right away: the stdin thread may still be blocked in read().
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}

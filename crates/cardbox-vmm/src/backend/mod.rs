@@ -1,0 +1,90 @@
+//! vCPU backends.
+
+pub mod interp;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod kvm;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod whp;
+
+use crate::cpu::{BootState, Registers};
+use crate::memory::GuestMemory;
+use crate::{Result, VmmError};
+use cardbox_core::Accel;
+use std::sync::Arc;
+
+/// Why a vCPU stopped running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuExit {
+    /// HLT with nothing that could wake the CPU up.
+    Halted,
+    /// The I/O handler asked to stop (power off or guest exit).
+    StopRequested,
+    /// Triple fault / shutdown.
+    Shutdown,
+}
+
+/// Port I/O callbacks from the vCPU into the monitor.
+pub trait IoHandler {
+    fn io_in(&mut self, port: u16, size: u8) -> u32;
+    fn io_out(&mut self, port: u16, size: u8, value: u32);
+    /// Polled after each exit; true ends [`Vcpu::run`] with `StopRequested`.
+    fn should_stop(&self) -> bool;
+}
+
+/// Interrupts a running vCPU from another thread so that it returns to the
+/// monitor and checks [`IoHandler::should_stop`].
+pub type Kicker = Arc<dyn Fn() + Send + Sync>;
+
+pub trait Vcpu {
+    fn backend_name(&self) -> &'static str;
+    fn set_boot_state(&mut self, state: &BootState) -> Result<()>;
+    fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit>;
+    fn registers(&mut self) -> Result<Registers>;
+    fn kicker(&self) -> Kicker;
+}
+
+/// Creates the vCPU for the requested accelerator.
+pub fn create_vcpu(accel: Accel, mem: Arc<GuestMemory>) -> Result<Box<dyn Vcpu>> {
+    match accel {
+        Accel::Interp => Ok(Box::new(interp::Interpreter::new(mem))),
+        Accel::Hw => create_hw(mem),
+        Accel::Auto => match create_hw(mem.clone()) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                log::info!("{e}; falling back to the interpreter");
+                Ok(Box::new(interp::Interpreter::new(mem)))
+            }
+        },
+    }
+}
+
+#[allow(unused_variables)]
+fn create_hw(mem: Arc<GuestMemory>) -> Result<Box<dyn Vcpu>> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return Ok(Box::new(whp::WhpVcpu::new(mem)?));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return Ok(Box::new(kvm::KvmVcpu::new(mem)?));
+    #[allow(unreachable_code)]
+    Err(VmmError::HwUnavailable(format!(
+        "no x86 hardware virtualization backend for {}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )))
+}
+
+/// Name of the hardware backend for this host and whether it can be used.
+pub fn hardware_backend_status() -> (&'static str, std::result::Result<(), String>) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return ("WHP (Windows Hypervisor Platform)", whp::probe());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return ("KVM", kvm::probe());
+    #[allow(unreachable_code)]
+    (
+        "none",
+        Err(format!(
+            "not available on {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+    )
+}

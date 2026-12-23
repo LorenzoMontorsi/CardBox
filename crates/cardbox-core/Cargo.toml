@@ -1,0 +1,13 @@
+[package]
+name = "cardbox-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.24"
+toml = "1.2.3"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
