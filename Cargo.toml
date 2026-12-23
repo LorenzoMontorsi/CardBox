@@ -6,7 +6,7 @@ members = ["crates/cardbox-core", "crates/cardbox-vmm", "crates/cardbox-cli", "c
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://example.invalid/cardbox"
+repository = "https://github.com/LorenzoMontorsi/CardBox"
 
 [workspace.dependencies]
 cardbox-core = { path = "crates/cardbox-core" }
