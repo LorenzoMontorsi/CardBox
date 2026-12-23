@@ -41,7 +41,7 @@ fn boot(accel: Accel) -> (String, &'static str) {
     let opts = MachineOptions::new(Box::new(out.clone())).with_accel(accel);
     opts.serial_in.lock().unwrap().extend(b"hi\r\x1b");
     let disks = vec![(0, open_disk(&path, false).unwrap())];
-    let mut m = Machine::new(&cfg, disks, opts).unwrap();
+    let mut m = Machine::new(&cfg, disks, None, opts).unwrap();
     let report = m.run().unwrap();
     assert_eq!(report.reason, StopReason::GuestExit(0));
     let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
@@ -77,7 +77,13 @@ fn power_off(accel: Accel) {
     let cfg = VmConfig::new("demo");
     // No input: the guest polls the UART forever until powered off.
     let opts = MachineOptions::new(Box::new(std::io::sink())).with_accel(accel);
-    let mut m = Machine::new(&cfg, vec![(0, open_disk(&path, false).unwrap())], opts).unwrap();
+    let mut m = Machine::new(
+        &cfg,
+        vec![(0, open_disk(&path, false).unwrap())],
+        None,
+        opts,
+    )
+    .unwrap();
     let stop = m.stop_handle();
     let t = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(200));

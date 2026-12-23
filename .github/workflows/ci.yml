@@ -28,4 +28,26 @@ jobs:
         run: |
           export CARDBOX_HOME="$RUNNER_TEMP/cardbox"
           ./target/debug/cardbox demo
-          printf 'ok\r\x1b' | ./target/debug/cardbox start Demo
+          printf 'ok\r\x1b' | ./target/debug/cardbox start Demo --accel interp
+
+  # 32-bit hosts (no hardware acceleration: they use the interpreter).
+  check-32bit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+          - os: ubuntu-latest
+            target: i686-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Check
+        run: cargo check -p cardbox-core -p cardbox-vmm -p cardbox --target ${{ matrix.target }} --locked
+      - name: Test (Windows runs 32-bit binaries natively)
+        if: runner.os == 'Windows'
+        run: cargo test -p cardbox-core -p cardbox-vmm --target ${{ matrix.target }} --locked

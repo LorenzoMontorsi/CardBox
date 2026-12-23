@@ -37,6 +37,43 @@ impl std::fmt::Display for Accel {
     }
 }
 
+/// How the machine starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Firmware {
+    /// PC BIOS (SeaBIOS) with hardware acceleration; direct boot on the
+    /// interpreter.
+    #[default]
+    Auto,
+    /// Always boot through the BIOS.
+    Bios,
+    /// Load the boot sector of disk 0 directly at 0000:7C00, without
+    /// firmware (works on every backend, no BIOS services).
+    Direct,
+}
+
+impl std::str::FromStr for Firmware {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Firmware::Auto),
+            "bios" | "seabios" => Ok(Firmware::Bios),
+            "direct" | "none" => Ok(Firmware::Direct),
+            _ => Err(format!("unknown firmware '{s}' (auto, bios, direct)")),
+        }
+    }
+}
+
+impl std::fmt::Display for Firmware {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Firmware::Auto => "auto",
+            Firmware::Bios => "bios",
+            Firmware::Direct => "direct",
+        })
+    }
+}
+
 /// Where the guest's first serial port (COM1) goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase", tag = "mode", content = "path")]
@@ -83,7 +120,12 @@ pub struct VmConfig {
     #[serde(default)]
     pub serial: SerialMode,
     #[serde(default)]
+    pub firmware: Firmware,
+    #[serde(default)]
     pub disks: Vec<DiskAttachment>,
+    /// ISO image in the CD/DVD drive (secondary IDE master).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdrom: Option<PathBuf>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -108,7 +150,9 @@ impl VmConfig {
             cpus: 1,
             accel: Accel::Auto,
             serial: SerialMode::Console,
+            firmware: Firmware::Auto,
             disks: Vec::new(),
+            cdrom: None,
             description: String::new(),
             snapshots: Vec::new(),
         }

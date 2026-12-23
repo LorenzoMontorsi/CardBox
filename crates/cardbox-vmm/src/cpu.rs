@@ -1,10 +1,13 @@
 use std::fmt;
 
-/// Initial real-mode CPU state, as left by a BIOS before jumping to the
-/// boot sector.
+/// Initial real-mode CPU state: either the architectural reset state (the
+/// CPU fetches from the firmware at 0xFFFFFFF0) or the state a BIOS leaves
+/// before jumping to a boot sector.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BootState {
     pub cs: u16,
+    /// Hidden CS base; `cs << 4` except right after reset (0xFFFF0000).
+    pub cs_base: u32,
     pub ip: u16,
     pub ss: u16,
     pub sp: u16,
@@ -12,6 +15,31 @@ pub struct BootState {
     pub es: u16,
     /// DL holds the BIOS boot drive number (0x80 = first hard disk).
     pub dx: u16,
+}
+
+impl BootState {
+    /// x86 reset: CS=F000 with base FFFF0000, IP=FFF0.
+    pub fn reset() -> Self {
+        BootState {
+            cs: 0xF000,
+            cs_base: 0xFFFF_0000,
+            ip: 0xFFF0,
+            dx: 0x0600,
+            ..Default::default()
+        }
+    }
+
+    /// Real mode with `cs:ip`, flat segments at 0 and the stack at `sp`.
+    pub fn real_mode(cs: u16, ip: u16, sp: u16, dx: u16) -> Self {
+        BootState {
+            cs,
+            cs_base: (cs as u32) << 4,
+            ip,
+            sp,
+            dx,
+            ..Default::default()
+        }
+    }
 }
 
 /// Snapshot of the main guest registers.

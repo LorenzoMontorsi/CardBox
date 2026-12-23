@@ -21,15 +21,20 @@ crates/
   cardbox-core   registro VM, configurazione TOML, snapshot, clone, dischi virtuali
   cardbox-vmm    hypervisor: RAM guest, bus I/O, dispositivi, backend WHP/KVM/interprete
   cardbox-cli    comando `cardbox` (equivalente di VBoxManage)
-  cardbox-gui    CardBox Manager, interfaccia grafica in Slint
+  cardbox-gui    CardBox Manager (cardbox-gui) e finestra della VM (cardbox-vm), in Slint
+firmware/        SeaBIOS e SeaVGABIOS (LGPL-3.0), incorporati nell'eseguibile
 ```
 
 ### Hardware emulato
 
-- CPU x86 (1 vCPU), avvio in real mode dal settore di boot del disco nello slot 0
-- UART 16550 su COM1 (`0x3F8`): console seriale in ingresso e in uscita
-- Controller ATA/IDE PIO (`0x1F0`–`0x1F7`, `0x3F6`): LBA28/CHS, IDENTIFY, letture e scritture multisettore
-- Porta di uscita debug (`0xF4`): il guest può spegnere la VM restituendo un codice
+Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
+
+- CPU x86 (1 vCPU): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
+- Firmware **SeaBIOS** + SeaVGABIOS dal vettore di reset, oppure avvio diretto del settore di boot
+- PIC 8259 master/slave, PIT 8254, CMOS/RTC, porta 0x61, porta 0x92, controller PS/2 i8042 (tastiera)
+- VGA in modo testo (registri, palette, cursore), mostrata nella finestra `cardbox-vm`
+- IDE primario: dischi ATA PIO (LBA28/CHS). IDE secondario: **CD-ROM ATAPI** per le ISO (boot El Torito)
+- UART 16550 su COM1 (`0x3F8`), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
 
 ### Dischi virtuali
 
@@ -57,6 +62,17 @@ cardbox hostinfo                 # backend disponibili su questo computer
 cardbox demo                     # crea la VM "Demo" con un disco avviabile di prova
 cardbox start Demo               # avvia; scrivi nel terminale, Esc spegne il guest
 cardbox-gui                      # CardBox Manager
+cardbox-vm Demo                  # avvia una VM nella sua finestra (schermo e tastiera)
+```
+
+Avviare una ISO (per esempio Linux Mint):
+
+```sh
+cardbox create Mint --memory 2048 --os Linux
+cardbox cdrom Mint ~/Downloads/linuxmint-27-cinnamon-64bit.iso
+cardbox-vm Mint                                  # finestra con lo schermo del guest
+cardbox start Mint --timeout 20 --screen         # oppure da terminale: stampa lo schermo alla fine
+cardbox start Mint --firmware-log bios.log       # log di debug di SeaBIOS
 ```
 
 Altri comandi:
@@ -66,6 +82,8 @@ cardbox create Ubuntu --memory 2048 --cpus 2 --disk-size 20480
 cardbox list --long
 cardbox info Ubuntu
 cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
+cardbox modify Ubuntu --firmware direct          # auto | bios | direct
+cardbox cdrom Ubuntu --eject
 cardbox attach Ubuntu ./altro.cbd --slot 1
 cardbox snapshot Ubuntu take pulito
 cardbox snapshot Ubuntu restore pulito
@@ -81,20 +99,23 @@ Le macchine si trovano in `~/CardBox VMs`; per cambiare cartella usa `--home` o 
 ## Architettura
 
 Come VirtualBox, ogni VM gira **in un processo separato**: la GUI avvia
-`cardbox start <vm>` e ne collega stdin/stdout alla scheda Console. In questo
-modo un crash della VM non chiude il manager. Inoltre WHP consente una sola
+`cardbox-vm <vm>` (la finestra della macchina, come VirtualBoxVM) e ne collega
+stdin/stdout, cioè la porta seriale COM1, alla scheda Console. In questo modo
+un crash della VM non chiude il manager. Inoltre WHP consente una sola
 partizione attiva per processo.
 Un lock sul file (`.running.lock`) indica che una VM è in esecuzione; se il
 processo termina, il sistema operativo lo rilascia da solo.
 
+Con l'accelerazione hardware la macchina parte come un PC vero, da SeaBIOS.
+L'interprete (usato sugli host a 32 bit e dove manca WHP/KVM) esegue per ora
+solo codice 8086/186, quindi avvia direttamente il settore di boot.
+
+Su host a 32 bit (`i686-pc-windows-msvc`, `i686-unknown-linux-gnu`) CardBox
+compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
+
 ## Stato e prossimi passi
 
-Questa prima versione avvia settori di boot in real mode (vedi il disco demo).
-Per avviare sistemi operativi completi, come una ISO di Linux Mint, servono:
-
-1. firmware BIOS (SeaBIOS) o UEFI caricato nella ROM del guest
-2. PIC/PIT, poi APIC/IOAPIC, e consegna degli interrupt
-3. lettore CD-ROM ATAPI per le ISO
-4. scheda video VGA/framebuffer, tastiera PS/2 e finestra di visualizzazione nella GUI
-5. MMIO, protected mode e long mode nei backend hardware
-6. più vCPU, rete virtuale, backend Hypervisor.framework per i Mac Intel
+La fase 1 della [scaletta](ROADMAP.md) è completa: SeaBIOS avvia la ISO di
+Linux Mint 27 fino al menu di avvio, comandabile da tastiera, e il kernel a
+64 bit parte. Prossimi passi (fase 2): bus PCI, Local APIC/IOAPIC, ACPI, così
+che il kernel Linux completi l'avvio; poi grafica VBE e mouse (fase 3).

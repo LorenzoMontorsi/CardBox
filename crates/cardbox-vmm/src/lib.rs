@@ -9,17 +9,23 @@
 //! | Windows             | WHP (Windows Hypervisor Platform)         |
 //! | Linux               | KVM                                       |
 //! | every platform      | portable x86 real-mode interpreter        |
+//!
+//! With hardware acceleration the machine boots like a PC: SeaBIOS starts
+//! from the reset vector and boots from disk or CD-ROM.
 
 pub mod backend;
 pub mod cpu;
 pub mod demo;
 pub mod devices;
 pub mod error;
+pub mod firmware;
 pub mod machine;
 pub mod memory;
 
 pub use backend::{Kicker, hardware_backend_status};
 pub use cpu::{BootState, Registers};
 pub use error::{Result, VmmError};
-pub use machine::{Machine, MachineOptions, RunReport, SerialInput, StopHandle, StopReason};
+pub use machine::{
+    Display, Machine, MachineOptions, RunReport, SerialInput, StopHandle, StopReason,
+};
 pub use memory::GuestMemory;

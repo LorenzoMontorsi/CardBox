@@ -2,6 +2,7 @@
 
 import { Button, LineEdit, SpinBox, CheckBox, ComboBox, StandardListView, ScrollView,
          TabWidget, GroupBox, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+export { VmWindow } from "vm.slint";
 
 export struct VmItem {
     name: string,
@@ -120,6 +121,8 @@ export component AppWindow inherits Window {
     in-out property <int> edit-cpus: 1;
     in-out property <int> edit-accel: 0;
     in-out property <string> edit-os;
+    in-out property <int> edit-firmware;
+    in-out property <string> edit-cdrom;
     in-out property <string> edit-description;
 
     // Dialogs.
@@ -369,6 +372,22 @@ export component AppWindow inherits Window {
                                     ComboBox {
                                         model: ["Automatica", "Solo hardware (WHP/KVM)", "Interprete software"];
                                         current-index <=> root.edit-accel;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                                Row {
+                                    Text { text: "Firmware"; vertical-alignment: center; }
+                                    ComboBox {
+                                        model: ["Automatico", "BIOS (SeaBIOS)", "Avvio diretto dal disco"];
+                                        current-index <=> root.edit-firmware;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                                Row {
+                                    Text { text: "CD/DVD (file ISO)"; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.edit-cdrom;
+                                        placeholder-text: "vuoto: nessun disco";
                                         enabled: !root.current.running;
                                     }
                                 }

@@ -1,8 +1,15 @@
 //! Windows Hypervisor Platform backend.
 //!
-//! `winhvplatform.dll` is loaded at run time so that CardBox still starts
-//! (and falls back to the interpreter) on systems where the optional
-//! "Windows Hypervisor Platform" feature is not installed.
+//! `winhvplatform.dll` and `winhvemulation.dll` are loaded at run time so
+//! that CardBox still starts (and falls back to the interpreter) on systems
+//! where the optional "Windows Hypervisor Platform" feature is missing.
+//!
+//! * Port I/O: simple IN/OUT are handled inline; string I/O (INS/OUTS) and
+//!   MMIO go through the WHP instruction emulator, which decodes the
+//!   instruction and walks the guest page tables.
+//! * Interrupts: the PIC vector is injected through the pending
+//!   interruption register; when the guest cannot take it yet an
+//!   interrupt-window exit is requested.
 
 #![allow(non_upper_case_globals)]
 
@@ -13,11 +20,13 @@ use crate::{Result, VmmError};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::System::Hypervisor::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{HRESULT, s, w};
 
 type PartitionHandle = WHV_PARTITION_HANDLE;
+type Emulator = *mut c_void;
 
 #[allow(non_snake_case)]
 struct Api {
@@ -58,35 +67,67 @@ struct Api {
         u32,
         *const WHV_REGISTER_VALUE,
     ) -> HRESULT,
+    TranslateGva: unsafe extern "system" fn(
+        PartitionHandle,
+        u32,
+        u64,
+        WHV_TRANSLATE_GVA_FLAGS,
+        *mut WHV_TRANSLATE_GVA_RESULT,
+        *mut u64,
+    ) -> HRESULT,
+    EmulatorCreate:
+        unsafe extern "system" fn(*const WHV_EMULATOR_CALLBACKS, *mut Emulator) -> HRESULT,
+    EmulatorDestroy: unsafe extern "system" fn(Emulator) -> HRESULT,
+    EmulatorTryIo: unsafe extern "system" fn(
+        Emulator,
+        *const c_void,
+        *const WHV_VP_EXIT_CONTEXT,
+        *const WHV_X64_IO_PORT_ACCESS_CONTEXT,
+        *mut WHV_EMULATOR_STATUS,
+    ) -> HRESULT,
+    EmulatorTryMmio: unsafe extern "system" fn(
+        Emulator,
+        *const c_void,
+        *const WHV_VP_EXIT_CONTEXT,
+        *const WHV_MEMORY_ACCESS_CONTEXT,
+        *mut WHV_EMULATOR_STATUS,
+    ) -> HRESULT,
 }
 
 fn api() -> std::result::Result<&'static Api, String> {
     static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("winhvplatform.dll")).map_err(|_| {
+        let hv = LoadLibraryW(w!("winhvplatform.dll")).map_err(|_| {
             "winhvplatform.dll not found: enable the \"Windows Hypervisor Platform\" feature"
                 .to_string()
         })?;
+        let emu = LoadLibraryW(w!("winhvemulation.dll"))
+            .map_err(|_| "winhvemulation.dll not found".to_string())?;
         macro_rules! load {
-            ($name:literal) => {
+            ($lib:expr, $name:literal) => {
                 std::mem::transmute(
-                    GetProcAddress(lib, s!($name)).ok_or_else(|| format!("missing {}", $name))?,
+                    GetProcAddress($lib, s!($name)).ok_or_else(|| format!("missing {}", $name))?,
                 )
             };
         }
         Ok(Api {
-            GetCapability: load!("WHvGetCapability"),
-            CreatePartition: load!("WHvCreatePartition"),
-            SetupPartition: load!("WHvSetupPartition"),
-            DeletePartition: load!("WHvDeletePartition"),
-            SetPartitionProperty: load!("WHvSetPartitionProperty"),
-            MapGpaRange: load!("WHvMapGpaRange"),
-            CreateVirtualProcessor: load!("WHvCreateVirtualProcessor"),
-            DeleteVirtualProcessor: load!("WHvDeleteVirtualProcessor"),
-            RunVirtualProcessor: load!("WHvRunVirtualProcessor"),
-            CancelRunVirtualProcessor: load!("WHvCancelRunVirtualProcessor"),
-            GetVirtualProcessorRegisters: load!("WHvGetVirtualProcessorRegisters"),
-            SetVirtualProcessorRegisters: load!("WHvSetVirtualProcessorRegisters"),
+            GetCapability: load!(hv, "WHvGetCapability"),
+            CreatePartition: load!(hv, "WHvCreatePartition"),
+            SetupPartition: load!(hv, "WHvSetupPartition"),
+            DeletePartition: load!(hv, "WHvDeletePartition"),
+            SetPartitionProperty: load!(hv, "WHvSetPartitionProperty"),
+            MapGpaRange: load!(hv, "WHvMapGpaRange"),
+            CreateVirtualProcessor: load!(hv, "WHvCreateVirtualProcessor"),
+            DeleteVirtualProcessor: load!(hv, "WHvDeleteVirtualProcessor"),
+            RunVirtualProcessor: load!(hv, "WHvRunVirtualProcessor"),
+            CancelRunVirtualProcessor: load!(hv, "WHvCancelRunVirtualProcessor"),
+            GetVirtualProcessorRegisters: load!(hv, "WHvGetVirtualProcessorRegisters"),
+            SetVirtualProcessorRegisters: load!(hv, "WHvSetVirtualProcessorRegisters"),
+            TranslateGva: load!(hv, "WHvTranslateGva"),
+            EmulatorCreate: load!(emu, "WHvEmulatorCreateEmulator"),
+            EmulatorDestroy: load!(emu, "WHvEmulatorDestroyEmulator"),
+            EmulatorTryIo: load!(emu, "WHvEmulatorTryIoEmulation"),
+            EmulatorTryMmio: load!(emu, "WHvEmulatorTryMmioEmulation"),
         })
     })
     .as_ref()
@@ -133,7 +174,6 @@ pub fn probe() -> std::result::Result<(), String> {
 struct Shared {
     alive: Mutex<bool>,
     partition: PartitionHandle,
-    cancel_requested: AtomicBool,
 }
 
 unsafe impl Send for Shared {}
@@ -143,20 +183,140 @@ pub struct WhpVcpu {
     api: &'static Api,
     shared: Arc<Shared>,
     mem: Arc<GuestMemory>,
+    emulator: Emulator,
 }
 
 const VP: u32 = 0;
 
+/// WHP allows only one live partition per process: a second one fails in
+/// WHvMapGpaRange with "another partition with the same name already
+/// exists". CardBox therefore runs one VM per process, like VirtualBox.
 static PARTITION_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// `WHV_REGISTER_VALUE` is 16-byte aligned in C (it holds 128-bit values)
+/// and WHP reads it with aligned SSE loads; the Rust binding is only
+/// 8-byte aligned, so arrays passed to WHP must be over-aligned. A
+/// misaligned array faults inside WHP depending on the stack layout.
+#[repr(C, align(16))]
+struct Aligned<T>(T);
+
+const PENDING_INT_VALID: u64 = 1;
+const RFLAGS_IF: u64 = 1 << 9;
+
+fn reg64(v: u64) -> WHV_REGISTER_VALUE {
+    WHV_REGISTER_VALUE { Reg64: v }
+}
+
+fn segment(selector: u16, base: u64, code: bool) -> WHV_REGISTER_VALUE {
+    WHV_REGISTER_VALUE {
+        Segment: WHV_X64_SEGMENT_REGISTER {
+            Base: base,
+            Limit: 0xFFFF,
+            Selector: selector,
+            Anonymous: WHV_X64_SEGMENT_REGISTER_0 {
+                Attributes: if code { 0x9B } else { 0x93 },
+            },
+        },
+    }
+}
+
+/// Context handed to the emulator callbacks.
+struct EmuContext<'a> {
+    vcpu: &'a WhpVcpu,
+    io: &'a mut dyn IoHandler,
+}
+
+unsafe extern "system" fn emu_io(
+    ctx: *const c_void,
+    access: *mut WHV_EMULATOR_IO_ACCESS_INFO,
+) -> HRESULT {
+    let ctx = unsafe { &mut *(ctx as *mut EmuContext) };
+    let a = unsafe { &mut *access };
+    let size = a.AccessSize as u8;
+    if a.Direction == 0 {
+        a.Data = ctx.io.io_in(a.Port, size);
+    } else {
+        ctx.io.io_out(a.Port, size, a.Data);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn emu_memory(
+    ctx: *const c_void,
+    access: *mut WHV_EMULATOR_MEMORY_ACCESS_INFO,
+) -> HRESULT {
+    let ctx = unsafe { &mut *(ctx as *mut EmuContext) };
+    let a = unsafe { &mut *access };
+    let n = (a.AccessSize as usize).min(8);
+    let data = &mut a.Data[..n];
+    let mem = &ctx.vcpu.mem;
+    if a.Direction == 0 {
+        if !mem.read(a.GpaAddress, data) {
+            ctx.io.mmio_read(a.GpaAddress, data);
+        }
+    } else if mem.is_mapped(a.GpaAddress, n) {
+        mem.write(a.GpaAddress, data);
+    } else {
+        ctx.io.mmio_write(a.GpaAddress, data);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn emu_get_regs(
+    ctx: *const c_void,
+    names: *const WHV_REGISTER_NAME,
+    count: u32,
+    values: *mut WHV_REGISTER_VALUE,
+) -> HRESULT {
+    let ctx = unsafe { &*(ctx as *const EmuContext) };
+    unsafe {
+        (ctx.vcpu.api.GetVirtualProcessorRegisters)(ctx.vcpu.part(), VP, names, count, values)
+    }
+}
+
+unsafe extern "system" fn emu_set_regs(
+    ctx: *const c_void,
+    names: *const WHV_REGISTER_NAME,
+    count: u32,
+    values: *const WHV_REGISTER_VALUE,
+) -> HRESULT {
+    let ctx = unsafe { &*(ctx as *const EmuContext) };
+    unsafe {
+        (ctx.vcpu.api.SetVirtualProcessorRegisters)(ctx.vcpu.part(), VP, names, count, values)
+    }
+}
+
+unsafe extern "system" fn emu_translate(
+    ctx: *const c_void,
+    gva: u64,
+    flags: WHV_TRANSLATE_GVA_FLAGS,
+    result: *mut WHV_TRANSLATE_GVA_RESULT_CODE,
+    gpa: *mut u64,
+) -> HRESULT {
+    let ctx = unsafe { &*(ctx as *const EmuContext) };
+    let mut r = WHV_TRANSLATE_GVA_RESULT::default();
+    let hr = unsafe { (ctx.vcpu.api.TranslateGva)(ctx.vcpu.part(), VP, gva, flags, &mut r, gpa) };
+    if hr.is_ok() {
+        unsafe { *result = r.ResultCode };
+    }
+    hr
+}
+
+/// The emulator keeps a pointer to this table, so it must outlive it.
+static CALLBACKS: WHV_EMULATOR_CALLBACKS = WHV_EMULATOR_CALLBACKS {
+    Size: std::mem::size_of::<WHV_EMULATOR_CALLBACKS>() as u32,
+    Reserved: 0,
+    WHvEmulatorIoPortCallback: Some(emu_io),
+    WHvEmulatorMemoryCallback: Some(emu_memory),
+    WHvEmulatorGetVirtualProcessorRegisters: Some(emu_get_regs),
+    WHvEmulatorSetVirtualProcessorRegisters: Some(emu_set_regs),
+    WHvEmulatorTranslateGvaPage: Some(emu_translate),
+};
 
 impl WhpVcpu {
     pub fn new(mem: Arc<GuestMemory>) -> Result<Self> {
         probe().map_err(VmmError::HwUnavailable)?;
         let api = api().map_err(VmmError::HwUnavailable)?;
-        // WHP allows only one live partition per process: a second one fails
-        // in WHvMapGpaRange with "another partition with the same name
-        // already exists". CardBox therefore runs one VM per process, like
-        // VirtualBox does.
         if PARTITION_LIVE.swap(true, Ordering::SeqCst) {
             return Err(VmmError::HwUnavailable(
                 "another WHP virtual machine is already running in this process (one per process)"
@@ -190,203 +350,193 @@ impl WhpVcpu {
             )
             .map_err(cleanup)?;
             check("WHvSetupPartition", (api.SetupPartition)(part)).map_err(cleanup)?;
-            let flags = WHV_MAP_GPA_RANGE_FLAGS(
-                WHvMapGpaRangeFlagRead.0 | WHvMapGpaRangeFlagWrite.0 | WHvMapGpaRangeFlagExecute.0,
-            );
-            check(
-                "WHvMapGpaRange",
-                (api.MapGpaRange)(
-                    part,
-                    mem.host_ptr() as *const c_void,
-                    0,
-                    mem.size() as u64,
-                    flags,
-                ),
-            )
-            .map_err(cleanup)?;
+            for r in mem.regions() {
+                let mut flags = WHvMapGpaRangeFlagRead.0 | WHvMapGpaRangeFlagExecute.0;
+                if !r.read_only {
+                    flags |= WHvMapGpaRangeFlagWrite.0;
+                }
+                check(
+                    "WHvMapGpaRange",
+                    (api.MapGpaRange)(
+                        part,
+                        r.host_ptr() as *const c_void,
+                        r.gpa,
+                        r.size,
+                        WHV_MAP_GPA_RANGE_FLAGS(flags),
+                    ),
+                )
+                .map_err(cleanup)?;
+            }
             check(
                 "WHvCreateVirtualProcessor",
                 (api.CreateVirtualProcessor)(part, VP, 0),
             )
             .map_err(cleanup)?;
         }
-        Ok(WhpVcpu {
+        let mut emulator: Emulator = std::ptr::null_mut();
+        let hr = unsafe { (api.EmulatorCreate)(&CALLBACKS, &mut emulator) };
+        // Built before checking `hr` so that Drop releases the partition.
+        let vcpu = WhpVcpu {
             api,
             shared: Arc::new(Shared {
                 alive: Mutex::new(true),
                 partition: part,
-                cancel_requested: AtomicBool::new(false),
             }),
             mem,
-        })
+            emulator,
+        };
+        check("WHvEmulatorCreateEmulator", hr)?;
+        Ok(vcpu)
     }
 
     fn part(&self) -> PartitionHandle {
         self.shared.partition
     }
 
-    fn get_regs(&self, names: &[WHV_REGISTER_NAME]) -> Result<Vec<WHV_REGISTER_VALUE>> {
-        let mut vals = vec![WHV_REGISTER_VALUE::default(); names.len()];
+    fn get_regs<const N: usize>(
+        &self,
+        names: [WHV_REGISTER_NAME; N],
+    ) -> Result<[WHV_REGISTER_VALUE; N]> {
+        let mut vals = Aligned([WHV_REGISTER_VALUE::default(); N]);
         check("WHvGetVirtualProcessorRegisters", unsafe {
             (self.api.GetVirtualProcessorRegisters)(
                 self.part(),
                 VP,
                 names.as_ptr(),
-                names.len() as u32,
-                vals.as_mut_ptr(),
+                N as u32,
+                vals.0.as_mut_ptr(),
             )
         })?;
-        Ok(vals)
+        Ok(vals.0)
     }
 
-    fn set_regs(&self, names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]) -> Result<()> {
+    fn set_regs<const N: usize>(
+        &self,
+        names: [WHV_REGISTER_NAME; N],
+        vals: [WHV_REGISTER_VALUE; N],
+    ) -> Result<()> {
+        let vals = Aligned(vals);
         check("WHvSetVirtualProcessorRegisters", unsafe {
             (self.api.SetVirtualProcessorRegisters)(
                 self.part(),
                 VP,
                 names.as_ptr(),
-                names.len() as u32,
-                vals.as_ptr(),
+                N as u32,
+                vals.0.as_ptr(),
             )
         })
     }
 
-    fn reg64(v: u64) -> WHV_REGISTER_VALUE {
-        WHV_REGISTER_VALUE { Reg64: v }
-    }
-
-    fn real_mode_segment(selector: u16, code: bool) -> WHV_REGISTER_VALUE {
-        WHV_REGISTER_VALUE {
-            Segment: WHV_X64_SEGMENT_REGISTER {
-                Base: (selector as u64) << 4,
-                Limit: 0xFFFF,
-                Selector: selector,
-                Anonymous: WHV_X64_SEGMENT_REGISTER_0 {
-                    Attributes: if code { 0x9B } else { 0x93 },
-                },
-            },
+    /// Delivers a pending PIC interrupt, or asks for an interrupt-window
+    /// exit if the guest cannot take it right now.
+    fn inject_interrupt(&mut self, io: &mut dyn IoHandler) -> Result<()> {
+        if !io.interrupt_pending() {
+            return Ok(());
         }
+        let [rflags, state, pending] = self.get_regs([
+            WHvX64RegisterRflags,
+            WHvRegisterInterruptState,
+            WHvRegisterPendingInterruption,
+        ])?;
+        let (rflags, state, pending) = unsafe { (rflags.Reg64, state.Reg64, pending.Reg64) };
+        if pending & PENDING_INT_VALID != 0 {
+            return Ok(()); // previous injection not delivered yet
+        }
+        if rflags & RFLAGS_IF != 0 && state & 1 == 0 {
+            if let Some(vector) = io.acknowledge_interrupt() {
+                // InterruptionPending=1, type 0 (external), vector in bits 16-31.
+                let value = PENDING_INT_VALID | (vector as u64) << 16;
+                self.set_regs(
+                    [
+                        WHvRegisterPendingInterruption,
+                        WHvX64RegisterDeliverabilityNotifications,
+                    ],
+                    [reg64(value), reg64(0)],
+                )?;
+            }
+        } else {
+            // InterruptNotification (bit 1): exit as soon as IF=1 and no shadow.
+            self.set_regs([WHvX64RegisterDeliverabilityNotifications], [reg64(1 << 1)])?;
+        }
+        Ok(())
     }
 
-    /// Port I/O exit: performs the access and advances RIP.
     fn handle_io(&mut self, ctx: &WHV_RUN_VP_EXIT_CONTEXT, io: &mut dyn IoHandler) -> Result<()> {
         let acc = unsafe { ctx.Anonymous.IoPortAccess };
         let info = unsafe { acc.AccessInfo.AsUINT32 };
+        if info & (1 << 4) != 0 {
+            return self.emulate(ctx, io, true);
+        }
         let is_write = info & 1 != 0;
         let size = ((info >> 1) & 7) as u8;
-        let string = info & (1 << 4) != 0;
-        let rep = info & (1 << 5) != 0;
         let port = acc.PortNumber;
         let next_rip = ctx.VpContext.Rip + (ctx.VpContext._bitfield & 0x0F) as u64;
         let mask = crate::devices::size_mask(size) as u64;
-
-        if !string {
-            if is_write {
-                io.io_out(port, size, (acc.Rax & mask) as u32);
-                self.set_regs(&[WHvX64RegisterRip], &[Self::reg64(next_rip)])
-            } else {
-                let v = io.io_in(port, size) as u64 & mask;
-                let rax = (acc.Rax & !mask) | v;
-                self.set_regs(
-                    &[WHvX64RegisterRip, WHvX64RegisterRax],
-                    &[Self::reg64(next_rip), Self::reg64(rax)],
-                )
-            }
+        if is_write {
+            io.io_out(port, size, (acc.Rax & mask) as u32);
+            self.set_regs([WHvX64RegisterRip], [reg64(next_rip)])
         } else {
-            self.string_io(ctx, &acc, port, size, is_write, rep, next_rip, io)
+            let v = io.io_in(port, size) as u64 & mask;
+            let rax = (acc.Rax & !mask) | v;
+            self.set_regs(
+                [WHvX64RegisterRip, WHvX64RegisterRax],
+                [reg64(next_rip), reg64(rax)],
+            )
         }
     }
 
-    /// INS/OUTS, possibly with REP. Addresses are translated as
-    /// segment base + offset, which is exact for real mode and for
-    /// protected mode without paging.
-    #[allow(clippy::too_many_arguments)]
-    fn string_io(
+    /// Runs the WHP instruction emulator for a string I/O or MMIO exit.
+    fn emulate(
         &mut self,
         ctx: &WHV_RUN_VP_EXIT_CONTEXT,
-        acc: &WHV_X64_IO_PORT_ACCESS_CONTEXT,
-        port: u16,
-        size: u8,
-        is_write: bool,
-        rep: bool,
-        next_rip: u64,
         io: &mut dyn IoHandler,
+        is_io: bool,
     ) -> Result<()> {
-        let cs_attr = unsafe { ctx.VpContext.Cs.Anonymous.Attributes };
-        let addr_mask: u64 = if cs_attr & (1 << 14) != 0 {
-            0xFFFF_FFFF
-        } else {
-            0xFFFF
-        };
-        // Address-size override prefix flips 16 <-> 32 bit.
-        let prefixes = &acc.InstructionBytes[..acc.InstructionByteCount.min(16) as usize];
-        let addr_mask = if prefixes.contains(&0x67) {
-            addr_mask ^ 0xFFFF_0000
-        } else {
-            addr_mask
-        };
-        // OUTS honours segment overrides; INS always uses ES.
-        let src_base = prefixes
-            .iter()
-            .find_map(|b| match b {
-                0x26 => Some(acc.Es.Base),
-                0x2E => Some(ctx.VpContext.Cs.Base),
-                0x36 | 0x64 | 0x65 => None, // SS/FS/GS: rare, fall back to DS
-                0x3E => Some(acc.Ds.Base),
-                _ => None,
-            })
-            .unwrap_or(acc.Ds.Base);
-        let step = if ctx.VpContext.Rflags & (1 << 10) != 0 {
-            (size as u64).wrapping_neg()
-        } else {
-            size as u64
-        };
-        let mut count = if rep { acc.Rcx & addr_mask } else { 1 };
-        let (mut rsi, mut rdi) = (acc.Rsi, acc.Rdi);
-        let upd = |reg: u64, d: u64| (reg & !addr_mask) | (reg.wrapping_add(d) & addr_mask);
-        while count > 0 {
-            let mut buf = [0u8; 4];
-            let b = &mut buf[..size as usize];
-            if is_write {
-                self.mem.read(src_base + (rsi & addr_mask), b);
-                io.io_out(port, size, u32::from_le_bytes(buf));
-                rsi = upd(rsi, step);
+        let mut status = WHV_EMULATOR_STATUS::default();
+        let api = self.api;
+        let emulator = self.emulator;
+        let mut ectx = EmuContext { vcpu: self, io };
+        let cptr = &mut ectx as *mut EmuContext as *const c_void;
+        let hr = unsafe {
+            if is_io {
+                (api.EmulatorTryIo)(
+                    emulator,
+                    cptr,
+                    &ctx.VpContext,
+                    &ctx.Anonymous.IoPortAccess,
+                    &mut status,
+                )
             } else {
-                let v = io.io_in(port, size).to_le_bytes();
-                self.mem
-                    .write(acc.Es.Base + (rdi & addr_mask), &v[..size as usize]);
-                rdi = upd(rdi, step);
+                (api.EmulatorTryMmio)(
+                    emulator,
+                    cptr,
+                    &ctx.VpContext,
+                    &ctx.Anonymous.MemoryAccess,
+                    &mut status,
+                )
             }
-            count -= 1;
-            if io.should_stop() {
-                break;
-            }
+        };
+        check("instruction emulation", hr)?;
+        let st = unsafe { status.AsUINT32 };
+        if st & 1 == 0 {
+            let what = if is_io {
+                "string I/O".to_string()
+            } else {
+                let m = unsafe { ctx.Anonymous.MemoryAccess };
+                format!(
+                    "memory access at {:#x} (gva {:#x}, info {:#x}, bytes {:02x?})",
+                    m.Gpa,
+                    m.Gva,
+                    unsafe { m.AccessInfo.AsUINT32 },
+                    &m.InstructionBytes[..m.InstructionByteCount as usize]
+                )
+            };
+            return Err(VmmError::Backend(format!(
+                "cannot emulate {what} at rip {:#x} (status {st:#x})",
+                ctx.VpContext.Rip
+            )));
         }
-        let rcx = if rep {
-            (acc.Rcx & !addr_mask) | count
-        } else {
-            acc.Rcx
-        };
-        // If stopped mid-REP, leave RIP on the instruction so it would resume.
-        let rip = if rep && count > 0 {
-            ctx.VpContext.Rip
-        } else {
-            next_rip
-        };
-        self.set_regs(
-            &[
-                WHvX64RegisterRip,
-                WHvX64RegisterRcx,
-                WHvX64RegisterRsi,
-                WHvX64RegisterRdi,
-            ],
-            &[
-                Self::reg64(rip),
-                Self::reg64(rcx),
-                Self::reg64(rsi),
-                Self::reg64(rdi),
-            ],
-        )
+        Ok(())
     }
 }
 
@@ -408,19 +558,20 @@ impl Vcpu for WhpVcpu {
             WHvX64RegisterRdx,
             WHvX64RegisterRflags,
         ];
+        let seg = |sel: u16| segment(sel, (sel as u64) << 4, false);
         let vals = [
-            Self::real_mode_segment(s.cs, true),
-            Self::real_mode_segment(s.ds, false),
-            Self::real_mode_segment(s.es, false),
-            Self::real_mode_segment(s.ss, false),
-            Self::real_mode_segment(0, false),
-            Self::real_mode_segment(0, false),
-            Self::reg64(s.ip as u64),
-            Self::reg64(s.sp as u64),
-            Self::reg64(s.dx as u64),
-            Self::reg64(0x2),
+            segment(s.cs, s.cs_base as u64, true),
+            seg(s.ds),
+            seg(s.es),
+            seg(s.ss),
+            seg(0),
+            seg(0),
+            reg64(s.ip as u64),
+            reg64(s.sp as u64),
+            reg64(s.dx as u64),
+            reg64(0x2),
         ];
-        self.set_regs(&names, &vals)
+        self.set_regs(names, vals)
     }
 
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit> {
@@ -428,37 +579,31 @@ impl Vcpu for WhpVcpu {
             if io.should_stop() {
                 return Ok(CpuExit::StopRequested);
             }
-            let mut ctx = WHV_RUN_VP_EXIT_CONTEXT::default();
+            self.inject_interrupt(io)?;
+            let mut exit = Aligned(WHV_RUN_VP_EXIT_CONTEXT::default());
+            let ctx = &mut exit.0;
             check("WHvRunVirtualProcessor", unsafe {
                 (self.api.RunVirtualProcessor)(
                     self.part(),
                     VP,
-                    &mut ctx as *mut _ as *mut c_void,
+                    ctx as *mut _ as *mut c_void,
                     std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
                 )
             })?;
             match ctx.ExitReason {
-                WHvRunVpExitReasonX64IoPortAccess => {
-                    self.handle_io(&ctx, io)?;
-                    if io.should_stop() {
-                        return Ok(CpuExit::StopRequested);
+                WHvRunVpExitReasonX64IoPortAccess => self.handle_io(ctx, io)?,
+                WHvRunVpExitReasonMemoryAccess => self.emulate(ctx, io, false)?,
+                WHvRunVpExitReasonX64Halt => {
+                    if ctx.VpContext.Rflags & RFLAGS_IF == 0 {
+                        return Ok(CpuExit::Halted);
                     }
+                    io.wait_for_interrupt();
                 }
-                WHvRunVpExitReasonX64Halt => return Ok(CpuExit::Halted),
-                WHvRunVpExitReasonCanceled => {
-                    self.shared.cancel_requested.store(false, Ordering::SeqCst);
-                }
+                WHvRunVpExitReasonX64InterruptWindow | WHvRunVpExitReasonCanceled => {}
                 WHvRunVpExitReasonUnrecoverableException => return Ok(CpuExit::Shutdown),
-                WHvRunVpExitReasonMemoryAccess => {
-                    let m = unsafe { ctx.Anonymous.MemoryAccess };
-                    return Err(VmmError::Backend(format!(
-                        "guest accessed unmapped memory at {:#x} (rip {:#x}); MMIO devices are not emulated yet",
-                        m.Gpa, ctx.VpContext.Rip
-                    )));
-                }
                 other => {
                     return Err(VmmError::Backend(format!(
-                        "unhandled exit reason {} at rip {:#x}",
+                        "unhandled exit reason {:#x} at rip {:#x}",
                         other.0, ctx.VpContext.Rip
                     )));
                 }
@@ -467,7 +612,7 @@ impl Vcpu for WhpVcpu {
     }
 
     fn registers(&mut self) -> Result<Registers> {
-        let names = [
+        let v = self.get_regs([
             WHvX64RegisterRax,
             WHvX64RegisterRbx,
             WHvX64RegisterRcx,
@@ -482,8 +627,7 @@ impl Vcpu for WhpVcpu {
             WHvX64RegisterDs,
             WHvX64RegisterEs,
             WHvX64RegisterSs,
-        ];
-        let v = self.get_regs(&names)?;
+        ])?;
         unsafe {
             Ok(Registers {
                 rax: v[0].Reg64,
@@ -510,7 +654,6 @@ impl Vcpu for WhpVcpu {
         Arc::new(move || {
             let alive = shared.alive.lock().unwrap();
             if *alive {
-                shared.cancel_requested.store(true, Ordering::SeqCst);
                 unsafe {
                     let _ = (api.CancelRunVirtualProcessor)(shared.partition, VP, 0);
                 }
@@ -524,6 +667,9 @@ impl Drop for WhpVcpu {
         let mut alive = self.shared.alive.lock().unwrap();
         *alive = false;
         unsafe {
+            if !self.emulator.is_null() {
+                let _ = (self.api.EmulatorDestroy)(self.emulator);
+            }
             let _ = (self.api.DeleteVirtualProcessor)(self.part(), VP);
             let _ = (self.api.DeletePartition)(self.part());
         }

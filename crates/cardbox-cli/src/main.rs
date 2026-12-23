@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{Accel, DiskAttachment, SerialMode, VmConfig, VmManager};
+use cardbox_core::{Accel, DiskAttachment, Firmware, SerialMode, VmConfig, VmManager};
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
 use clap::{Parser, Subcommand};
@@ -66,6 +66,9 @@ enum Command {
         os: Option<String>,
         #[arg(long)]
         accel: Option<Accel>,
+        /// auto, bios, direct
+        #[arg(long)]
+        firmware: Option<Firmware>,
         #[arg(long)]
         description: Option<String>,
         /// console, none, or file:PATH
@@ -83,6 +86,13 @@ enum Command {
         /// 0 = primary master (boot disk), 1 = primary slave.
         #[arg(long, default_value_t = 0)]
         slot: u8,
+    },
+    /// Insert an ISO image in the CD/DVD drive (or eject with --eject).
+    Cdrom {
+        vm: String,
+        iso: Option<PathBuf>,
+        #[arg(long)]
+        eject: bool,
     },
     /// Detach the disk in a slot (the image file is kept).
     Detach {
@@ -105,6 +115,15 @@ enum Command {
         /// Print the CPU registers when the machine stops.
         #[arg(long)]
         regs: bool,
+        /// Override the firmware: auto, bios, direct.
+        #[arg(long)]
+        firmware: Option<Firmware>,
+        /// Write the firmware debug log (port 0x402) to this file ("-" = stderr).
+        #[arg(long)]
+        firmware_log: Option<PathBuf>,
+        /// Print the VGA text screen when the machine stops.
+        #[arg(long)]
+        screen: bool,
     },
     /// Manage snapshots.
     Snapshot {
@@ -207,6 +226,14 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
     println!("Memory:        {} MB", cfg.memory_mb);
     println!("CPUs:          {}", cfg.cpus);
     println!("Accelerator:   {}", cfg.accel);
+    println!("Firmware:      {}", cfg.firmware);
+    println!(
+        "CD/DVD:        {}",
+        cfg.cdrom
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "empty".into())
+    );
     println!(
         "Serial (COM1): {}",
         match &cfg.serial {
@@ -327,6 +354,7 @@ fn run(cli: Cli) -> Result<i32> {
             cpus,
             os,
             accel,
+            firmware,
             description,
             serial,
         } => {
@@ -345,6 +373,9 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = accel {
                 cfg.accel = v;
+            }
+            if let Some(v) = firmware {
+                cfg.firmware = v;
             }
             if let Some(v) = description {
                 cfg.description = v;
@@ -382,6 +413,28 @@ fn run(cli: Cli) -> Result<i32> {
                 cfg.name
             );
         }
+        Command::Cdrom { vm, iso, eject } => {
+            let mut cfg = manager.get(&vm)?;
+            match (iso, eject) {
+                (_, true) => {
+                    cfg.cdrom = None;
+                    println!("The CD/DVD drive of '{}' is now empty.", cfg.name);
+                }
+                (Some(iso), false) => {
+                    let abs = std::path::absolute(&iso)?;
+                    std::fs::File::open(&abs)
+                        .with_context(|| format!("cannot open {}", abs.display()))?;
+                    println!(
+                        "Inserted {} in the CD/DVD drive of '{}'.",
+                        abs.display(),
+                        cfg.name
+                    );
+                    cfg.cdrom = Some(abs);
+                }
+                (None, false) => bail!("give an ISO path or --eject"),
+            }
+            manager.save(&cfg)?;
+        }
         Command::Detach { vm, slot } => {
             let mut cfg = manager.get(&vm)?;
             let before = cfg.disks.len();
@@ -398,8 +451,20 @@ fn run(cli: Cli) -> Result<i32> {
             timeout,
             no_input,
             regs,
+            firmware,
+            firmware_log,
+            screen,
         } => {
-            return start(&manager, &vm, accel, timeout, no_input, regs);
+            let opts = StartOptions {
+                accel,
+                timeout,
+                no_input,
+                regs,
+                firmware,
+                firmware_log,
+                screen,
+            };
+            return start(&manager, &vm, opts);
         }
         Command::Snapshot { vm, action } => match action {
             SnapshotCmd::Take { name, description } => {
@@ -479,60 +544,24 @@ fn run(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
-fn start(
-    manager: &VmManager,
-    vm: &str,
+struct StartOptions {
     accel: Option<Accel>,
     timeout: Option<u64>,
     no_input: bool,
     regs: bool,
-) -> Result<i32> {
+    firmware: Option<Firmware>,
+    firmware_log: Option<PathBuf>,
+    screen: bool,
+}
+
+type SharedStop = std::sync::Arc<std::sync::Mutex<Option<cardbox_vmm::StopHandle>>>;
+
+fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
     let cfg = manager.get(vm)?;
     let _lock = manager.lock(&cfg.name)?;
-    let serial_out: Box<dyn Write + Send> = match &cfg.serial {
-        SerialMode::Console => Box::new(std::io::stdout()),
-        SerialMode::Disconnected => Box::new(std::io::sink()),
-        SerialMode::File(p) => {
-            let p = if p.is_absolute() {
-                p.clone()
-            } else {
-                manager.vm_dir(&cfg.name).join(p)
-            };
-            Box::new(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&p)
-                    .with_context(|| p.display().to_string())?,
-            )
-        }
-    };
-    let mut opts = MachineOptions::new(serial_out);
-    opts.accel = accel;
-    let input = opts.serial_in.clone();
-    let mut machine = Machine::from_config(manager, &cfg, opts)?;
-    eprintln!(
-        "[cardbox] starting '{}' with backend {}",
-        cfg.name,
-        machine.backend_name()
-    );
-
-    let stop = machine.stop_handle();
-    let s = stop.clone();
-    ctrlc::set_handler(move || {
-        eprintln!("\n[cardbox] powering off...");
-        s.power_off();
-    })
-    .context("cannot install the Ctrl+C handler")?;
-    if let Some(secs) = timeout {
-        let s = stop.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(secs));
-            eprintln!("\n[cardbox] timeout reached, powering off");
-            s.power_off();
-        });
-    }
-    if !no_input {
+    let input: cardbox_vmm::SerialInput = Default::default();
+    if !o.no_input {
+        let input = input.clone();
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 256];
@@ -544,23 +573,116 @@ fn start(
             }
         });
     }
-
-    let report = machine.run()?;
-    std::io::stdout().flush().ok();
-    eprintln!(
-        "[cardbox] '{}' stopped: {} after {:.2?}",
-        cfg.name, report.reason, report.elapsed
-    );
-    if regs {
-        if let Some(r) = report.registers {
-            eprintln!("{r}");
+    // The machine is rebuilt on a guest reset, so Ctrl+C and the timeout
+    // act on whichever instance is current.
+    let current: SharedStop = Default::default();
+    let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let power_off = {
+        let current = current.clone();
+        let quit = quit.clone();
+        move || {
+            quit.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(s) = current.lock().unwrap().as_ref() {
+                s.power_off();
+            }
         }
+    };
+    {
+        let p = power_off.clone();
+        ctrlc::set_handler(move || {
+            eprintln!("\n[cardbox] powering off...");
+            p();
+        })
+        .context("cannot install the Ctrl+C handler")?;
     }
-    Ok(match report.reason {
-        StopReason::GuestExit(c) => c as i32,
-        StopReason::TripleFault => 3,
-        _ => 0,
-    })
+    if let Some(secs) = o.timeout {
+        let p = power_off.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            eprintln!("\n[cardbox] timeout reached, powering off");
+            p();
+        });
+    }
+    loop {
+        let serial_out: Box<dyn Write + Send> = match &cfg.serial {
+            SerialMode::Console => Box::new(std::io::stdout()),
+            SerialMode::Disconnected => Box::new(std::io::sink()),
+            SerialMode::File(p) => {
+                let p = if p.is_absolute() {
+                    p.clone()
+                } else {
+                    manager.vm_dir(&cfg.name).join(p)
+                };
+                Box::new(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&p)
+                        .with_context(|| p.display().to_string())?,
+                )
+            }
+        };
+        let mut opts = MachineOptions::new(serial_out);
+        opts.accel = o.accel;
+        opts.firmware = o.firmware;
+        opts.serial_in = input.clone();
+        opts.firmware_log = match &o.firmware_log {
+            Some(p) if p.as_os_str() == "-" => Some(Box::new(std::io::stderr())),
+            Some(p) => Some(Box::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .with_context(|| p.display().to_string())?,
+            )),
+            None => None,
+        };
+        let mut machine = Machine::from_config(manager, &cfg, opts)?;
+        eprintln!(
+            "[cardbox] starting '{}' (backend {}, firmware {})",
+            cfg.name,
+            machine.backend_name(),
+            machine.firmware()
+        );
+        *current.lock().unwrap() = Some(machine.stop_handle());
+        if quit.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let display = machine.display();
+        let result = machine.run();
+        *current.lock().unwrap() = None;
+        std::io::stdout().flush().ok();
+        if o.screen {
+            match display.text_screen() {
+                Some(t) => eprintln!(
+                    "[cardbox] screen ({}x{}):\n{}",
+                    t.cols,
+                    t.rows,
+                    t.to_text().trim_end()
+                ),
+                None => eprintln!("[cardbox] screen: graphics mode"),
+            }
+        }
+        let report = result?;
+        eprintln!(
+            "[cardbox] '{}' stopped: {} after {:.2?}",
+            cfg.name, report.reason, report.elapsed
+        );
+        if o.regs {
+            if let Some(r) = report.registers {
+                eprintln!("{r}");
+            }
+        }
+        return Ok(match report.reason {
+            StopReason::Reset if !quit.load(std::sync::atomic::Ordering::SeqCst) => {
+                eprintln!("[cardbox] restarting '{}'", cfg.name);
+                continue;
+            }
+            StopReason::GuestExit(c) => c as i32,
+            StopReason::TripleFault => 3,
+            _ => 0,
+        });
+    }
 }
 
 fn main() {

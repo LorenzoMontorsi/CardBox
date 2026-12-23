@@ -1,0 +1,489 @@
+//! `cardbox-vm`: runs one virtual machine in a window (the CardBox
+//! equivalent of VirtualBoxVM). The guest's text screen is drawn with the
+//! VGA BIOS font and the keyboard is forwarded as PS/2 scan codes.
+//!
+//! COM1 goes to stdout and stdin feeds it, so the manager's console tab
+//! keeps working when it starts machines through this program.
+//!
+//! Usage: `cardbox-vm [--home DIR] [--firmware-log FILE] <machine>`
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::{bail, Context, Result};
+use cardbox_core::VmManager;
+use cardbox_vmm::devices::i8042::I8042;
+use cardbox_vmm::{Display, Machine, MachineOptions, SerialInput, StopHandle, StopReason};
+use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+slint::include_modules!();
+
+/// Handles of the machine that is currently running (rebuilt on reset).
+#[derive(Default)]
+struct Current {
+    display: Option<Display>,
+    keyboard: Option<I8042>,
+    stop: Option<StopHandle>,
+    backend: &'static str,
+    firmware: String,
+    finished: Option<String>,
+}
+
+type Shared = Arc<Mutex<Current>>;
+
+struct Args {
+    home: Option<PathBuf>,
+    firmware_log: Option<PathBuf>,
+    vm: String,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut home = std::env::var_os("CARDBOX_HOME").map(PathBuf::from);
+    let mut firmware_log = None;
+    let mut vm = None;
+    let mut it = std::env::args_os().skip(1);
+    while let Some(a) = it.next() {
+        match a.to_str() {
+            Some("--home") => home = Some(it.next().context("--home needs a folder")?.into()),
+            Some("--firmware-log") => {
+                firmware_log = Some(it.next().context("--firmware-log needs a file")?.into())
+            }
+            Some("-h" | "--help") => {
+                println!("usage: cardbox-vm [--home DIR] [--firmware-log FILE] <machine>");
+                std::process::exit(0);
+            }
+            _ if vm.is_none() => vm = Some(a.to_string_lossy().into_owned()),
+            _ => bail!("unexpected argument {a:?}"),
+        }
+    }
+    Ok(Args {
+        home,
+        firmware_log,
+        vm: vm.context("give the name of the machine to start")?,
+    })
+}
+
+/// Runs the machine until it powers off; a guest reset restarts it.
+fn machine_thread(
+    manager: VmManager,
+    name: String,
+    args_log: Option<PathBuf>,
+    shared: Shared,
+    input: SerialInput,
+) {
+    let result = (|| -> Result<String> {
+        let cfg = manager.get(&name)?;
+        let _lock = manager.lock(&cfg.name)?;
+        loop {
+            let mut opts = MachineOptions::new(Box::new(std::io::stdout()));
+            opts.serial_in = input.clone();
+            if let Some(p) = &args_log {
+                opts.firmware_log = Some(Box::new(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)?,
+                ));
+            }
+            let mut machine = Machine::from_config(&manager, &cfg, opts)?;
+            eprintln!(
+                "[cardbox] starting '{}' (backend {}, firmware {})",
+                cfg.name,
+                machine.backend_name(),
+                machine.firmware()
+            );
+            {
+                let mut c = shared.lock().unwrap();
+                c.display = Some(machine.display());
+                c.keyboard = Some(machine.keyboard());
+                c.stop = Some(machine.stop_handle());
+                c.backend = machine.backend_name();
+                c.firmware = machine.firmware().to_string();
+            }
+            let report = machine.run()?;
+            std::io::stdout().flush().ok();
+            eprintln!(
+                "[cardbox] '{}' stopped: {} after {:.2?}",
+                cfg.name, report.reason, report.elapsed
+            );
+            let host_stop = shared
+                .lock()
+                .unwrap()
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.power_off_requested());
+            match report.reason {
+                StopReason::Reset if !host_stop => {
+                    eprintln!("[cardbox] restarting '{}'", cfg.name);
+                    continue;
+                }
+                r => return Ok(r.to_string()),
+            }
+        }
+    })();
+    let msg = match result {
+        Ok(reason) => format!("Macchina spenta: {reason}."),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            format!("Errore: {e:#}")
+        }
+    };
+    shared.lock().unwrap().finished = Some(msg);
+    let _ = slint::invoke_from_event_loop(|| {});
+}
+
+/// Draws a text screen with the 8x16 VGA font.
+struct Renderer {
+    font: Vec<u8>,
+    last: Option<(Vec<u16>, Option<(usize, usize)>, bool, [u32; 16])>,
+    start: Instant,
+}
+
+impl Renderer {
+    fn render(&mut self, display: &Display) -> Option<Option<Image>> {
+        let Some(screen) = display.text_screen() else {
+            return Some(None);
+        };
+        let (palette, blink_enabled) = display.text_palette();
+        let blink_phase = (self.start.elapsed().as_millis() / 270) % 2 == 0;
+        let key = (screen.cells.clone(), screen.cursor, blink_phase, palette);
+        if self.last.as_ref() == Some(&key) {
+            return None; // unchanged
+        }
+        self.last = Some(key);
+        let (w, h) = (screen.cols * 8, screen.rows * 16);
+        let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
+        let px = buf.make_mut_slice();
+        let rgb = |c: u32| Rgb8Pixel::new((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        for row in 0..screen.rows {
+            for col in 0..screen.cols {
+                let cell = screen.cells[row * screen.cols + col];
+                let ch = (cell & 0xFF) as usize;
+                let attr = (cell >> 8) as u8;
+                let fg = rgb(palette[(attr & 0x0F) as usize]);
+                let (bg_index, blink) = if blink_enabled {
+                    (attr >> 4 & 7, attr & 0x80 != 0)
+                } else {
+                    (attr >> 4, false)
+                };
+                let bg = rgb(palette[bg_index as usize]);
+                let hidden = blink && !blink_phase;
+                let cursor_here = screen.cursor == Some((col, row)) && blink_phase;
+                for y in 0..16 {
+                    let bits = self.font.get(ch * 16 + y).copied().unwrap_or(0);
+                    let line = &mut px[(row * 16 + y) * w + col * 8..][..8];
+                    for (x, p) in line.iter_mut().enumerate() {
+                        let on = (bits >> (7 - x)) & 1 != 0 && !hidden;
+                        *p = if on || (cursor_here && y >= 14) {
+                            fg
+                        } else {
+                            bg
+                        };
+                    }
+                }
+            }
+        }
+        Some(Some(Image::from_rgb8(buf)))
+    }
+}
+
+/// PC/AT scan code set 1 for a Slint key text: (code, extended).
+fn scancode(text: &str) -> Option<(u8, bool, bool)> {
+    use slint::platform::Key;
+    let mut chars = text.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let special: &[(Key, u8, bool)] = &[
+        (Key::Escape, 0x01, false),
+        (Key::Backspace, 0x0E, false),
+        (Key::Tab, 0x0F, false),
+        (Key::Return, 0x1C, false),
+        (Key::Control, 0x1D, false),
+        (Key::ControlR, 0x1D, true),
+        (Key::Shift, 0x2A, false),
+        (Key::ShiftR, 0x36, false),
+        (Key::Alt, 0x38, false),
+        (Key::AltGr, 0x38, true),
+        (Key::Space, 0x39, false),
+        (Key::CapsLock, 0x3A, false),
+        (Key::F1, 0x3B, false),
+        (Key::F2, 0x3C, false),
+        (Key::F3, 0x3D, false),
+        (Key::F4, 0x3E, false),
+        (Key::F5, 0x3F, false),
+        (Key::F6, 0x40, false),
+        (Key::F7, 0x41, false),
+        (Key::F8, 0x42, false),
+        (Key::F9, 0x43, false),
+        (Key::F10, 0x44, false),
+        (Key::F11, 0x57, false),
+        (Key::F12, 0x58, false),
+        (Key::Home, 0x47, true),
+        (Key::UpArrow, 0x48, true),
+        (Key::PageUp, 0x49, true),
+        (Key::LeftArrow, 0x4B, true),
+        (Key::RightArrow, 0x4D, true),
+        (Key::End, 0x4F, true),
+        (Key::DownArrow, 0x50, true),
+        (Key::PageDown, 0x51, true),
+        (Key::Insert, 0x52, true),
+        (Key::Delete, 0x53, true),
+        (Key::Meta, 0x5B, true),
+    ];
+    for &(k, code, ext) in special {
+        if char::from(k) == c {
+            return Some((code, ext, false));
+        }
+    }
+    // Printable characters, US layout: (unshifted, shifted) per key.
+    const KEYS: &[(u8, char, char)] = &[
+        (0x02, '1', '!'),
+        (0x03, '2', '@'),
+        (0x04, '3', '#'),
+        (0x05, '4', '$'),
+        (0x06, '5', '%'),
+        (0x07, '6', '^'),
+        (0x08, '7', '&'),
+        (0x09, '8', '*'),
+        (0x0A, '9', '('),
+        (0x0B, '0', ')'),
+        (0x0C, '-', '_'),
+        (0x0D, '=', '+'),
+        (0x1A, '[', '{'),
+        (0x1B, ']', '}'),
+        (0x27, ';', ':'),
+        (0x28, '\'', '"'),
+        (0x29, '`', '~'),
+        (0x2B, '\\', '|'),
+        (0x33, ',', '<'),
+        (0x34, '.', '>'),
+        (0x35, '/', '?'),
+    ];
+    const LETTERS: &[u8; 26] = &[
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+    ];
+    if c.is_ascii_lowercase() {
+        return Some((LETTERS[(c as u8 - b'a') as usize], false, false));
+    }
+    if c.is_ascii_uppercase() {
+        return Some((LETTERS[(c as u8 - b'A') as usize], false, true));
+    }
+    // Ctrl+letter arrives as a control character.
+    if (1..=26).contains(&(c as u32)) && c != '\t' && c != '\r' && c != '\u{8}' {
+        return Some((LETTERS[c as usize - 1], false, false));
+    }
+    KEYS.iter().find_map(|&(code, lo, hi)| {
+        (c == lo)
+            .then_some((code, false, false))
+            .or((c == hi).then_some((code, false, true)))
+    })
+}
+
+/// Converts host key events to guest scan codes. The host keyboard layout
+/// is already applied to the text Slint delivers, so characters are typed
+/// with the shift state they need on the guest's US layout.
+#[derive(Default)]
+struct KeyboardState {
+    shift: bool,
+    tapped: HashSet<String>,
+}
+
+impl KeyboardState {
+    fn event(&mut self, text: &str, pressed: bool) -> Vec<u8> {
+        let Some((code, ext, needs_shift)) = scancode(text) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let key = |out: &mut Vec<u8>, code: u8, ext: bool, down: bool| {
+            if ext {
+                out.push(0xE0);
+            }
+            out.push(if down { code } else { code | 0x80 });
+        };
+        let is_shift = code == 0x2A || code == 0x36;
+        if is_shift {
+            self.shift = pressed;
+            key(&mut out, code, ext, pressed);
+            return out;
+        }
+        let printable = !ext
+            && text
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_control() && c != ' ');
+        if printable && needs_shift != self.shift {
+            // Type it as a whole with the right shift state.
+            if pressed {
+                key(&mut out, 0x2A, false, needs_shift);
+                key(&mut out, code, false, true);
+                key(&mut out, code, false, false);
+                key(&mut out, 0x2A, false, self.shift);
+                self.tapped.insert(text.to_string());
+            }
+            return out;
+        }
+        if !pressed && self.tapped.remove(text) {
+            return out;
+        }
+        key(&mut out, code, ext, pressed);
+        out
+    }
+}
+
+fn main() -> Result<()> {
+    let args = parse_args()?;
+    let manager = match &args.home {
+        Some(h) => VmManager::new(h)?,
+        None => VmManager::from_env()?,
+    };
+    let cfg = manager.get(&args.vm)?;
+
+    let input: SerialInput = Default::default();
+    {
+        let input = input.clone();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                input.lock().unwrap().extend(&buf[..n]);
+            }
+        });
+    }
+
+    let shared: Shared = Default::default();
+    let ui = VmWindow::new()?;
+    ui.set_vm_name(cfg.name.clone().into());
+    ui.set_message("Avvio in corso...".into());
+
+    let thread = {
+        let shared = shared.clone();
+        let name = cfg.name.clone();
+        let log = args.firmware_log.clone();
+        std::thread::Builder::new()
+            .name("cardbox-vcpu".into())
+            .spawn(move || machine_thread(manager, name, log, shared, input))?
+    };
+
+    let keyboard = Arc::new(Mutex::new(KeyboardState::default()));
+    {
+        let shared = shared.clone();
+        ui.on_key(move |text, pressed| {
+            let codes = keyboard.lock().unwrap().event(&text, pressed);
+            if let (false, Some(k)) = (codes.is_empty(), shared.lock().unwrap().keyboard.as_ref()) {
+                k.push_scancodes(&codes);
+            }
+        });
+    }
+    {
+        let shared = shared.clone();
+        ui.on_ctrl_alt_del(move || {
+            if let Some(k) = shared.lock().unwrap().keyboard.as_ref() {
+                k.push_scancodes(&[0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
+            }
+        });
+    }
+    let power_off = {
+        let shared = shared.clone();
+        move || {
+            let stop = shared.lock().unwrap().stop.clone();
+            if let Some(s) = stop {
+                std::thread::spawn(move || s.power_off());
+            }
+        }
+    };
+    ui.on_power_off(power_off.clone());
+
+    let timer = Timer::default();
+    {
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        let font = cardbox_vmm::firmware::vga_font()
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| vec![0; 4096]);
+        let mut renderer = Renderer {
+            font,
+            last: None,
+            start: Instant::now(),
+        };
+        let mut closing_at: Option<Instant> = None;
+        timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (display, finished, status) = {
+                let c = shared.lock().unwrap();
+                let status = if c.backend.is_empty() {
+                    String::new()
+                } else {
+                    format!("Backend: {}   ·   Firmware: {}   ·   Clic sullo schermo per la tastiera", c.backend, c.firmware)
+                };
+                (c.display.clone(), c.finished.clone(), status)
+            };
+            ui.set_status(status.into());
+            if let Some(msg) = finished {
+                ui.set_running(false);
+                ui.set_message(msg.into());
+                // Close shortly after a normal power off.
+                let at = *closing_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(1500));
+                if Instant::now() >= at && !ui.get_message().starts_with("Errore") {
+                    let _ = ui.hide();
+                }
+                return;
+            }
+            if let Some(d) = display {
+                match renderer.render(&d) {
+                    Some(Some(img)) => {
+                        ui.set_screen(img);
+                        ui.set_message("".into());
+                    }
+                    Some(None) => {
+                        ui.set_screen(Image::default());
+                        renderer.last = None;
+                        ui.set_message("Il sistema ospite è passato a una modalità grafica: la grafica VGA/VBE arriverà nella fase 3.".into());
+                    }
+                    None => {}
+                }
+            }
+        });
+    }
+
+    ui.run()?;
+    // Window closed: power off and wait for the machine thread.
+    power_off();
+    let _ = thread.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::Key;
+
+    #[test]
+    fn letters_shift_and_extended_keys() {
+        let mut k = KeyboardState::default();
+        assert_eq!(k.event("a", true), [0x1E]);
+        assert_eq!(k.event("a", false), [0x9E]);
+        // '?' typed without shift held: shift is added around the key.
+        assert_eq!(k.event("?", true), [0x2A, 0x35, 0xB5, 0xAA]);
+        assert!(k.event("?", false).is_empty());
+        // With shift held, 'A' is just the key.
+        assert_eq!(k.event(&char::from(Key::Shift).to_string(), true), [0x2A]);
+        assert_eq!(k.event("A", true), [0x1E]);
+        // '1' while shift is held must be typed without it.
+        assert_eq!(k.event("1", true), [0xAA, 0x02, 0x82, 0x2A]);
+        assert_eq!(k.event(&char::from(Key::Shift).to_string(), false), [0xAA]);
+        let up = char::from(Key::UpArrow).to_string();
+        assert_eq!(k.event(&up, true), [0xE0, 0x48]);
+        assert_eq!(k.event(&up, false), [0xE0, 0xC8]);
+        assert_eq!(k.event("\n", true), [0x1C]);
+    }
+}

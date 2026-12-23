@@ -1,0 +1,94 @@
+// CardBox VM window: the guest screen and keyboard.
+
+import { Button } from "std-widgets.slint";
+
+export component VmWindow inherits Window {
+    in property <string> vm-name;
+    in property <image> screen;
+    in property <string> message;
+    in property <string> status;
+    in property <bool> running: true;
+    callback key(string, bool);
+    callback power-off();
+    callback ctrl-alt-del();
+
+    title: root.vm-name + " - CardBox";
+    background: #1b1b1f;
+    preferred-width: 740px;
+    preferred-height: 500px;
+    min-width: 400px;
+    min-height: 300px;
+    forward-focus: fs;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 4px;
+            spacing: 6px;
+            Button {
+                text: "Spegni";
+                enabled: root.running;
+                clicked => {
+                    root.power-off();
+                }
+            }
+            Button {
+                text: "Ctrl+Alt+Canc";
+                enabled: root.running;
+                clicked => {
+                    root.ctrl-alt-del();
+                    fs.focus();
+                }
+            }
+            Rectangle { }
+        }
+
+        fs := FocusScope {
+            key-pressed(event) => {
+                root.key(event.text, true);
+                accept
+            }
+            key-released(event) => {
+                root.key(event.text, false);
+                accept
+            }
+            Rectangle {
+                background: black;
+                TouchArea {
+                    clicked => {
+                        fs.focus();
+                    }
+                }
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.screen;
+                    image-fit: contain;
+                    image-rendering: pixelated;
+                }
+                if root.message != "": Text {
+                    text: root.message;
+                    color: #e0e0e0;
+                    font-size: 15px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    width: parent.width - 40px;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 24px;
+            background: #2a2a30;
+            Text {
+                x: 8px;
+                width: parent.width - 16px;
+                text: root.status;
+                color: #c8c8d0;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

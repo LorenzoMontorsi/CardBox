@@ -1,19 +1,29 @@
-//! A running virtual machine: RAM + I/O bus + one vCPU.
+//! A virtual PC: RAM, firmware, chipset, devices and one vCPU.
 
-use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpu};
+use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpu, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
 use crate::devices::IoBus;
-use crate::devices::ata::{AtaController, CMD_BASE, CTRL_PORT};
+use crate::devices::ata::{
+    AtaChannel, AtaDevice, Cdrom, PRIMARY_CMD, PRIMARY_CTRL, SECONDARY_CMD, SECONDARY_CTRL,
+};
+use crate::devices::chipset::{ChipsetHandle, ChipsetPorts};
+use crate::devices::cmos::Cmos;
 use crate::devices::debug_exit::{self, DebugExit};
+use crate::devices::fwcfg;
+use crate::devices::i8042::I8042;
+use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
 use crate::devices::serial::{COM1, Serial};
-use crate::memory::GuestMemory;
+use crate::devices::vga::{TextScreen, Vga};
+use crate::firmware;
+use crate::memory::{GuestMemory, HIGH_RAM_BASE};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
-use cardbox_core::{Accel, VmConfig, VmManager};
+use cardbox_core::{Accel, Firmware, VmConfig, VmManager};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Bytes waiting to be received by the guest on COM1.
@@ -25,16 +35,22 @@ pub const BOOT_ADDR: u16 = 0x7C00;
 pub struct MachineOptions {
     /// Overrides the accelerator chosen in the machine's configuration.
     pub accel: Option<Accel>,
+    /// Overrides the firmware chosen in the machine's configuration.
+    pub firmware: Option<Firmware>,
     pub serial_out: Box<dyn Write + Send>,
     pub serial_in: SerialInput,
+    /// Receives the firmware debug log (port 0x402).
+    pub firmware_log: Option<Box<dyn Write + Send>>,
 }
 
 impl MachineOptions {
     pub fn new(serial_out: Box<dyn Write + Send>) -> Self {
         MachineOptions {
             accel: None,
+            firmware: None,
             serial_out,
             serial_in: Default::default(),
+            firmware_log: None,
         }
     }
 
@@ -42,11 +58,16 @@ impl MachineOptions {
         self.accel = Some(accel);
         self
     }
+
+    pub fn with_firmware(mut self, firmware: Firmware) -> Self {
+        self.firmware = Some(firmware);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
-    /// The CPU executed HLT and nothing can wake it.
+    /// The CPU executed HLT with interrupts disabled.
     Halted,
     /// The guest wrote this code to the debug exit port.
     GuestExit(u8),
@@ -54,6 +75,8 @@ pub enum StopReason {
     PoweredOff,
     /// Triple fault: the CPU shut down.
     TripleFault,
+    /// The guest asked for a reset (reboot).
+    Reset,
 }
 
 impl std::fmt::Display for StopReason {
@@ -63,6 +86,7 @@ impl std::fmt::Display for StopReason {
             StopReason::GuestExit(c) => write!(f, "guest powered off (exit code {c})"),
             StopReason::PoweredOff => f.write_str("powered off by the host"),
             StopReason::TripleFault => f.write_str("triple fault"),
+            StopReason::Reset => f.write_str("reset requested by the guest"),
         }
     }
 }
@@ -81,11 +105,13 @@ pub struct StopHandle {
     power_off: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     kicker: Kicker,
+    chipset: ChipsetHandle,
 }
 
 impl StopHandle {
     pub fn power_off(&self) {
         self.power_off.store(true, Ordering::SeqCst);
+        self.chipset.notify();
         // A kick can be lost if it lands just before the vCPU enters the
         // guest, so repeat until the vCPU has returned.
         for _ in 0..400 {
@@ -93,6 +119,7 @@ impl StopHandle {
                 break;
             }
             (self.kicker)();
+            self.chipset.notify();
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -100,12 +127,54 @@ impl StopHandle {
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
+
+    /// Whether [`power_off`](Self::power_off) was called.
+    pub fn power_off_requested(&self) -> bool {
+        self.power_off.load(Ordering::SeqCst)
+    }
+}
+
+/// Read access to the screen from another thread (the VM window).
+#[derive(Clone)]
+pub struct Display {
+    mem: Arc<GuestMemory>,
+    vga: Vga,
+}
+
+impl Display {
+    pub fn text_screen(&self) -> Option<TextScreen> {
+        self.vga.text_screen(&self.mem)
+    }
+
+    /// The 16 text-mode colours as 0xRRGGBB, and whether bit 7 blinks.
+    pub fn text_palette(&self) -> ([u32; 16], bool) {
+        let r = self.vga.regs();
+        (r.text_palette(), r.blink_enabled())
+    }
+}
+
+#[derive(Clone)]
+struct StopFlags {
+    power_off: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
+    exit_code: Arc<AtomicI32>,
+    keyboard: I8042,
+}
+
+impl StopFlags {
+    fn any(&self) -> bool {
+        self.power_off.load(Ordering::SeqCst)
+            || self.reset.load(Ordering::SeqCst)
+            || self.exit_code.load(Ordering::SeqCst) >= 0
+            || self.keyboard.reset_requested()
+    }
 }
 
 struct Monitor {
     bus: IoBus,
-    exit_code: Arc<AtomicI32>,
-    power_off: Arc<AtomicBool>,
+    flags: StopFlags,
+    chipset: ChipsetHandle,
+    mmio_warned: u32,
 }
 
 impl IoHandler for Monitor {
@@ -117,16 +186,47 @@ impl IoHandler for Monitor {
         self.bus.write(port, size, value)
     }
 
+    fn mmio_read(&mut self, addr: u64, data: &mut [u8]) {
+        if self.mmio_warned < 16 {
+            self.mmio_warned += 1;
+            log::debug!("MMIO read at {addr:#x} ({} bytes): no device", data.len());
+        }
+        data.fill(0xFF);
+    }
+
+    fn mmio_write(&mut self, addr: u64, data: &[u8]) {
+        if self.mmio_warned < 16 {
+            self.mmio_warned += 1;
+            log::debug!("MMIO write at {addr:#x} ({data:02x?}): no device");
+        }
+    }
+
     fn should_stop(&self) -> bool {
-        self.power_off.load(Ordering::SeqCst) || self.exit_code.load(Ordering::SeqCst) >= 0
+        self.flags.any()
+    }
+
+    fn interrupt_pending(&mut self) -> bool {
+        self.chipset.interrupt_pending()
+    }
+
+    fn acknowledge_interrupt(&mut self) -> Option<u8> {
+        self.chipset.acknowledge()
+    }
+
+    fn wait_for_interrupt(&mut self) {
+        let flags = self.flags.clone();
+        self.chipset
+            .wait(Duration::from_millis(100), || flags.any());
     }
 }
 
 pub struct Machine {
-    _mem: Arc<GuestMemory>,
+    mem: Arc<GuestMemory>,
     vcpu: Box<dyn Vcpu>,
     monitor: Monitor,
     running: Arc<AtomicBool>,
+    vga: Vga,
+    firmware: Firmware,
 }
 
 /// Opens the disks attached to a machine (by slot).
@@ -147,11 +247,28 @@ pub fn open_disks(manager: &VmManager, cfg: &VmConfig) -> Result<Vec<(u8, Box<dy
         .collect()
 }
 
+/// Which firmware will actually be used.
+fn resolve_firmware(firmware: Firmware, accel: Accel) -> Firmware {
+    match (firmware, accel) {
+        (Firmware::Auto, Accel::Interp) => Firmware::Direct,
+        (Firmware::Auto, Accel::Hw) => Firmware::Bios,
+        (Firmware::Auto, Accel::Auto) => {
+            if hardware_backend_status().1.is_ok() {
+                Firmware::Bios
+            } else {
+                Firmware::Direct
+            }
+        }
+        (f, _) => f,
+    }
+}
+
 impl Machine {
-    /// Builds the machine and loads the boot sector of the disk in slot 0.
+    /// Builds the machine. `cdrom` goes in the secondary IDE master.
     pub fn new(
         cfg: &VmConfig,
         disks: Vec<(u8, Box<dyn BlockDevice>)>,
+        cdrom: Option<Cdrom>,
         opts: MachineOptions,
     ) -> Result<Self> {
         cfg.validate()?;
@@ -159,7 +276,8 @@ impl Machine {
             log::warn!("{} vCPUs requested; this version runs 1", cfg.cpus);
         }
         let accel = opts.accel.unwrap_or(cfg.accel);
-        let mem = Arc::new(GuestMemory::new(cfg.memory_mb)?);
+        let firmware = resolve_firmware(opts.firmware.unwrap_or(cfg.firmware), accel);
+        let mut mem = GuestMemory::new(cfg.memory_mb)?;
 
         let mut master = None;
         let mut slave = None;
@@ -169,85 +287,218 @@ impl Machine {
                 _ => slave = Some(disk),
             }
         }
-        let boot = master.as_mut().ok_or_else(|| {
-            VmmError::NotBootable("no disk attached to slot 0 (primary master)".into())
-        })?;
-        let mut sector = [0u8; SECTOR_SIZE];
-        boot.read_sectors(0, &mut sector)?;
-        if sector[510..512] != [0x55, 0xAA] {
-            return Err(VmmError::NotBootable(
-                "the disk in slot 0 has no boot signature (55 AA)".into(),
-            ));
-        }
-        mem.write(BOOT_ADDR as u64, &sector);
 
-        let exit_code = Arc::new(AtomicI32::new(-1));
+        let boot = match firmware {
+            Firmware::Direct => {
+                let boot = master.as_mut().ok_or_else(|| {
+                    VmmError::NotBootable("no disk attached to slot 0 (primary master)".into())
+                })?;
+                let mut sector = [0u8; SECTOR_SIZE];
+                boot.read_sectors(0, &mut sector)?;
+                if sector[510..512] != [0x55, 0xAA] {
+                    return Err(VmmError::NotBootable(
+                        "the disk in slot 0 has no boot signature (55 AA)".into(),
+                    ));
+                }
+                mem.write(BOOT_ADDR as u64, &sector);
+                BootState::real_mode(0, BOOT_ADDR, BOOT_ADDR, 0x0080)
+            }
+            _ => {
+                firmware::load_bios(&mut mem, firmware::SEABIOS)?;
+                BootState::reset()
+            }
+        };
+        let mem = Arc::new(mem);
+
+        let chipset = ChipsetHandle::new();
+        let keyboard = I8042::new(chipset.clone());
+        let vga = Vga::new();
+        let flags = StopFlags {
+            power_off: Arc::new(AtomicBool::new(false)),
+            reset: Arc::new(AtomicBool::new(false)),
+            exit_code: Arc::new(AtomicI32::new(-1)),
+            keyboard: keyboard.clone(),
+        };
+
         let mut bus = IoBus::new();
-        let serial = bus.add(Box::new(Serial::new(opts.serial_out, opts.serial_in)));
-        bus.map(serial, COM1, 8);
-        let ata = bus.add(Box::new(AtaController::new(master, slave)));
-        bus.map(ata, CMD_BASE, 8);
-        bus.map_at(ata, CTRL_PORT, 1, 8);
-        let exit = bus.add(Box::new(DebugExit::new(exit_code.clone())));
-        bus.map(exit, debug_exit::PORT, 1);
+        let cs = bus.add(Box::new(ChipsetPorts(chipset.clone())));
+        for (base, len) in [(0x20, 2), (0xA0, 2), (0x40, 4), (0x61, 1), (0x4D0, 2)] {
+            bus.map_at(cs, base, len, base);
+        }
+
+        let mut cmos = Cmos::new();
+        let high = mem.ram_bytes() - mem.low_ram_bytes();
+        cmos.set_memory(mem.low_ram_bytes(), high);
+        cmos.set(0x14, 0x06); // equipment: FPU, PS/2 mouse, EGA/VGA
+        cmos.set(0x5F, 0); // CPUs - 1
+        // Boot order for SeaBIOS: nibbles 1=floppy 2=hdd 3=cdrom.
+        let has_cd = cdrom.is_some();
+        cmos.set(0x3D, if has_cd { 0x23 } else { 0x32 });
+        cmos.set(0x38, 0x01); // skip the floppy signature check
+        let id = bus.add(Box::new(cmos));
+        bus.map(id, 0x70, 2);
+
+        let kb = bus.add(Box::new(keyboard.clone()));
+        bus.map_at(kb, 0x60, 1, 0);
+        bus.map_at(kb, 0x64, 1, 4);
+
+        let id = bus.add(Box::new(SystemControlA::new(flags.reset.clone())));
+        bus.map(id, 0x92, 1);
+        let id = match opts.firmware_log {
+            Some(log) => bus.add(Box::new(DebugCon::new(log))),
+            None => bus.add(Box::new(Ignore(0xE9))),
+        };
+        bus.map(id, DebugCon::PORT, 1);
+        // Written by firmware but not emulated: POST codes, DMA controllers
+        // and page registers, the FPU error port.
+        let id = bus.add(Box::new(Ignore(0)));
+        for (base, len) in [(0x00, 0x10), (0x80, 0x10), (0xC0, 0x20), (0xF0, 2)] {
+            bus.map(id, base, len);
+        }
+
+        if firmware != Firmware::Direct {
+            let id = bus.add(Box::new(firmware::fw_cfg(mem.ram_bytes(), has_cd)));
+            bus.map(id, fwcfg::SELECTOR_PORT, 2);
+        }
+
+        let id = bus.add(Box::new(vga.clone()));
+        bus.map_at(id, 0x3B0, 0x30, 0x3B0);
+
+        let id = bus.add(Box::new(Serial::new(opts.serial_out, opts.serial_in)));
+        bus.map(id, COM1, 8);
+
+        let primary = AtaChannel::new(
+            master.map(AtaDevice::Disk),
+            slave.map(AtaDevice::Disk),
+            14,
+            Some(chipset.clone()),
+        );
+        let id = bus.add(Box::new(primary));
+        bus.map(id, PRIMARY_CMD, 8);
+        bus.map_at(id, PRIMARY_CTRL, 1, 8);
+        let secondary =
+            AtaChannel::new(cdrom.map(AtaDevice::Cdrom), None, 15, Some(chipset.clone()));
+        let id = bus.add(Box::new(secondary));
+        bus.map(id, SECONDARY_CMD, 8);
+        bus.map_at(id, SECONDARY_CTRL, 1, 8);
+
+        let id = bus.add(Box::new(DebugExit::new(flags.exit_code.clone())));
+        bus.map(id, debug_exit::PORT, 1);
 
         let mut vcpu = create_vcpu(accel, mem.clone())?;
-        vcpu.set_boot_state(&BootState {
-            cs: 0,
-            ip: BOOT_ADDR,
-            ss: 0,
-            sp: BOOT_ADDR,
-            ds: 0,
-            es: 0,
-            dx: 0x0080,
-        })?;
+        vcpu.set_boot_state(&boot)?;
         log::info!(
-            "machine '{}' ready: {} MB RAM, backend {}",
+            "machine '{}' ready: {} MB RAM (high {} MB at {:#x}), firmware {firmware}, backend {}",
             cfg.name,
             cfg.memory_mb,
+            high >> 20,
+            HIGH_RAM_BASE,
             vcpu.backend_name()
         );
 
         Ok(Machine {
-            _mem: mem,
+            mem,
             vcpu,
             monitor: Monitor {
                 bus,
-                exit_code,
-                power_off: Arc::new(AtomicBool::new(false)),
+                flags,
+                chipset,
+                mmio_warned: 0,
             },
             running: Arc::new(AtomicBool::new(false)),
+            vga,
+            firmware,
         })
     }
 
-    /// Convenience: opens the disks of a registered machine and builds it.
+    /// Opens the disks and CD image of a registered machine and builds it.
     pub fn from_config(manager: &VmManager, cfg: &VmConfig, opts: MachineOptions) -> Result<Self> {
         let disks = open_disks(manager, cfg)?;
-        Self::new(cfg, disks, opts)
+        let cdrom = match &cfg.cdrom {
+            Some(p) => {
+                let path = manager.resolve_disk(cfg, p);
+                Some(
+                    Cdrom::open(&path)
+                        .map_err(|e| VmmError::NotBootable(format!("{}: {e}", path.display())))?,
+                )
+            }
+            None => None,
+        };
+        Self::new(cfg, disks, cdrom, opts)
     }
 
     pub fn backend_name(&self) -> &'static str {
         self.vcpu.backend_name()
     }
 
+    pub fn firmware(&self) -> Firmware {
+        self.firmware
+    }
+
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
-            power_off: self.monitor.power_off.clone(),
+            power_off: self.monitor.flags.power_off.clone(),
             running: self.running.clone(),
             kicker: self.vcpu.kicker(),
+            chipset: self.monitor.chipset.clone(),
         }
+    }
+
+    pub fn display(&self) -> Display {
+        Display {
+            mem: self.mem.clone(),
+            vga: self.vga.clone(),
+        }
+    }
+
+    /// Keyboard input (set-1 scan codes).
+    pub fn keyboard(&self) -> I8042 {
+        self.monitor.flags.keyboard.clone()
+    }
+
+    /// Wakes the vCPU when a timer fires or a device raises an interrupt
+    /// while the guest is running (hardware backends only run guest code
+    /// until the next exit).
+    fn start_ticker(&self) -> (Arc<AtomicBool>, JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let chipset = self.monitor.chipset.clone();
+        let kicker = self.vcpu.kicker();
+        let handle = std::thread::Builder::new()
+            .name("cardbox-timer".into())
+            .spawn(move || {
+                while !s.load(Ordering::SeqCst) {
+                    if chipset.interrupt_pending() {
+                        kicker();
+                        std::thread::sleep(Duration::from_micros(500));
+                    } else {
+                        chipset.wait(Duration::from_millis(20), || s.load(Ordering::SeqCst));
+                    }
+                }
+            })
+            .expect("cannot start the timer thread");
+        (stop, handle)
     }
 
     /// Runs the guest until it stops. Blocks the calling thread.
     pub fn run(&mut self) -> Result<RunReport> {
         let start = Instant::now();
         self.running.store(true, Ordering::SeqCst);
+        let (ticker_stop, ticker) = self.start_ticker();
         let result = self.vcpu.run(&mut self.monitor);
+        ticker_stop.store(true, Ordering::SeqCst);
+        self.monitor.chipset.notify();
+        let _ = ticker.join();
         self.running.store(false, Ordering::SeqCst);
         let exit = result?;
-        let code = self.monitor.exit_code.load(Ordering::SeqCst);
+        let flags = &self.monitor.flags;
+        let code = flags.exit_code.load(Ordering::SeqCst);
         let reason = if code >= 0 {
             StopReason::GuestExit(code as u8)
+        } else if flags.power_off.load(Ordering::SeqCst) {
+            StopReason::PoweredOff
+        } else if flags.reset.load(Ordering::SeqCst) || flags.keyboard.take_reset_request() {
+            StopReason::Reset
         } else {
             match exit {
                 CpuExit::Halted => StopReason::Halted,

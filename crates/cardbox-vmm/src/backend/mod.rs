@@ -23,12 +23,22 @@ pub enum CpuExit {
     Shutdown,
 }
 
-/// Port I/O callbacks from the vCPU into the monitor.
+/// Callbacks from the vCPU into the monitor (devices and interrupts).
 pub trait IoHandler {
     fn io_in(&mut self, port: u16, size: u8) -> u32;
     fn io_out(&mut self, port: u16, size: u8, value: u32);
+    /// Access to guest-physical addresses not backed by RAM/ROM.
+    fn mmio_read(&mut self, addr: u64, data: &mut [u8]);
+    fn mmio_write(&mut self, addr: u64, data: &[u8]);
     /// Polled after each exit; true ends [`Vcpu::run`] with `StopRequested`.
     fn should_stop(&self) -> bool;
+    /// An external interrupt (PIC) is waiting to be delivered.
+    fn interrupt_pending(&mut self) -> bool;
+    /// INTA: returns the vector and marks the interrupt in service.
+    fn acknowledge_interrupt(&mut self) -> Option<u8>;
+    /// The CPU executed HLT with interrupts enabled: block until an
+    /// interrupt is pending or a stop is requested.
+    fn wait_for_interrupt(&mut self);
 }
 
 /// Interrupts a running vCPU from another thread so that it returns to the

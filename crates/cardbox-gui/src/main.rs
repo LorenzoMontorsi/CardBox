@@ -1,6 +1,6 @@
 //! CardBox Manager: Slint GUI.
 //!
-//! Each machine runs in its own `cardbox start` child process (like
+//! Each machine runs in its own `cardbox-vm` window process (like
 //! VirtualBox's VirtualBoxVM): a crashing VM cannot take the manager down,
 //! and hypervisors that allow one VM per process (WHP) can run several.
 //! The child's stdout/stderr feed the console tab and its stdin carries
@@ -10,7 +10,7 @@
 
 use anyhow::{bail, Context, Result};
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{Accel, DiskAttachment, VmConfig, VmManager};
+use cardbox_core::{Accel, DiskAttachment, Firmware, VmConfig, VmManager};
 use slint::{
     ComponentHandle, ModelRc, SharedString, StandardListViewItem, Timer, TimerMode, VecModel,
 };
@@ -67,15 +67,16 @@ struct State {
     shown_console: Option<String>,
 }
 
-fn cli_path() -> Result<PathBuf> {
+/// The VM window program, next to this executable.
+fn vm_path() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let path = exe
         .parent()
         .context("no executable folder")?
-        .join(format!("cardbox{}", std::env::consts::EXE_SUFFIX));
+        .join(format!("cardbox-vm{}", std::env::consts::EXE_SUFFIX));
     if !path.is_file() {
         bail!(
-            "{} not found: build it with `cargo build -p cardbox`",
+            "{} not found: build it with `cargo build -p cardbox-gui`",
             path.display()
         );
     }
@@ -244,6 +245,18 @@ impl State {
         ui.set_edit_cpus(cfg.cpus as i32);
         ui.set_edit_accel(accel_index(cfg.accel));
         ui.set_edit_os(cfg.os_type.as_str().into());
+        ui.set_edit_firmware(match cfg.firmware {
+            Firmware::Auto => 0,
+            Firmware::Bios => 1,
+            Firmware::Direct => 2,
+        });
+        ui.set_edit_cdrom(
+            cfg.cdrom
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+                .into(),
+        );
         ui.set_edit_description(cfg.description.as_str().into());
         self.fill_snapshots(ui);
         let console = self.console(&cfg.name);
@@ -258,11 +271,8 @@ impl State {
         if self.is_running(&cfg.name) {
             bail!("'{}' è già in esecuzione", cfg.name);
         }
-        let mut cmd = Command::new(cli_path()?);
-        cmd.arg("--home")
-            .arg(self.manager.home())
-            .arg("start")
-            .arg(&cfg.name);
+        let mut cmd = Command::new(vm_path()?);
+        cmd.arg("--home").arg(self.manager.home()).arg(&cfg.name);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -450,7 +460,7 @@ fn main() -> Result<()> {
         ),
         false,
     );
-    if let Err(e) = cli_path() {
+    if let Err(e) = vm_path() {
         status(&ui, &format!("Attenzione: {e}"), true);
     }
 
@@ -538,6 +548,21 @@ fn main() -> Result<()> {
             cfg.cpus = ui.get_edit_cpus().max(1) as u32;
             cfg.accel = accel_from_index(ui.get_edit_accel());
             cfg.os_type = ui.get_edit_os().trim().to_string();
+            cfg.firmware = match ui.get_edit_firmware() {
+                1 => Firmware::Bios,
+                2 => Firmware::Direct,
+                _ => Firmware::Auto,
+            };
+            let iso = ui.get_edit_cdrom().trim().trim_matches('"').to_string();
+            cfg.cdrom = if iso.is_empty() {
+                None
+            } else {
+                let path = PathBuf::from(&iso);
+                if !path.is_file() {
+                    bail!("file ISO non trovato: {iso}");
+                }
+                Some(path)
+            };
             cfg.description = ui.get_edit_description().trim().to_string();
             st.manager.save(&cfg)?;
             Ok(cfg.name)

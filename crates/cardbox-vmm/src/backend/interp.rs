@@ -1106,6 +1106,11 @@ impl Vcpu for Interpreter {
     }
 
     fn set_boot_state(&mut self, s: &BootState) -> Result<()> {
+        if s.cs_base != (s.cs as u32) << 4 {
+            return Err(VmmError::HwUnavailable(
+                "booting from firmware needs hardware acceleration (the interpreter runs real mode only)".into(),
+            ));
+        }
         self.sregs = [s.es, s.cs, s.ss, s.ds];
         self.ip = s.ip;
         self.regs = [0; 8];
@@ -1117,12 +1122,25 @@ impl Vcpu for Interpreter {
 
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit> {
         loop {
-            if self.stop.swap(false, Ordering::SeqCst) && io.should_stop() {
-                return Ok(CpuExit::StopRequested);
-            }
-            for _ in 0..SLICE {
-                if let Step::Exit(e) = self.step(io)? {
-                    return Ok(e);
+            self.stop.store(false, Ordering::SeqCst);
+            for i in 0..SLICE {
+                if i % 64 == 0 && self.flag(IF) && io.interrupt_pending() {
+                    if let Some(v) = io.acknowledge_interrupt() {
+                        self.interrupt(v);
+                    }
+                }
+                match self.step(io)? {
+                    Step::Continue => {}
+                    Step::Exit(CpuExit::Halted) if self.flag(IF) => {
+                        io.wait_for_interrupt();
+                        if io.should_stop() {
+                            return Ok(CpuExit::StopRequested);
+                        }
+                        if let Some(v) = io.acknowledge_interrupt() {
+                            self.interrupt(v);
+                        }
+                    }
+                    Step::Exit(e) => return Ok(e),
                 }
             }
             if io.should_stop() {
@@ -1176,18 +1194,25 @@ mod tests {
         fn should_stop(&self) -> bool {
             false
         }
+        fn mmio_read(&mut self, _: u64, data: &mut [u8]) {
+            data.fill(0xFF);
+        }
+        fn mmio_write(&mut self, _: u64, _: &[u8]) {}
+        fn interrupt_pending(&mut self) -> bool {
+            false
+        }
+        fn acknowledge_interrupt(&mut self) -> Option<u8> {
+            None
+        }
+        fn wait_for_interrupt(&mut self) {}
     }
 
     fn run(code: &[u8]) -> (Interpreter, TestIo) {
         let mem = Arc::new(GuestMemory::new(1).unwrap());
         mem.write(0x7C00, code);
         let mut cpu = Interpreter::new(mem);
-        cpu.set_boot_state(&BootState {
-            ip: 0x7C00,
-            sp: 0x7C00,
-            ..Default::default()
-        })
-        .unwrap();
+        cpu.set_boot_state(&BootState::real_mode(0, 0x7C00, 0x7C00, 0))
+            .unwrap();
         let mut io = TestIo::default();
         assert_eq!(cpu.run(&mut io).unwrap(), CpuExit::Halted);
         (cpu, io)
@@ -1256,12 +1281,8 @@ mod tests {
         mem.write(0x7C00, &code);
         mem.write(0x80 * 4, &[0x10, 0x7C, 0x00, 0x00]);
         let mut cpu = Interpreter::new(mem);
-        cpu.set_boot_state(&BootState {
-            ip: 0x7C00,
-            sp: 0x7C00,
-            ..Default::default()
-        })
-        .unwrap();
+        cpu.set_boot_state(&BootState::real_mode(0, 0x7C00, 0x7C00, 0))
+            .unwrap();
         assert_eq!(cpu.run(&mut TestIo::default()).unwrap(), CpuExit::Halted);
         assert_eq!(cpu.regs[BX], 0x1234);
         assert_eq!(cpu.regs[SP], 0x7C00);
@@ -1272,11 +1293,8 @@ mod tests {
         let mem = Arc::new(GuestMemory::new(1).unwrap());
         mem.write(0x7C00, &[0x0F, 0x0B]); // UD2
         let mut cpu = Interpreter::new(mem);
-        cpu.set_boot_state(&BootState {
-            ip: 0x7C00,
-            ..Default::default()
-        })
-        .unwrap();
+        cpu.set_boot_state(&BootState::real_mode(0, 0x7C00, 0, 0))
+            .unwrap();
         let err = cpu.run(&mut TestIo::default()).unwrap_err().to_string();
         assert!(err.contains("0000:7c00") && err.contains("0f 0b"), "{err}");
     }

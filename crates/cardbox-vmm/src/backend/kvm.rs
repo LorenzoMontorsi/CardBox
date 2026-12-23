@@ -6,6 +6,7 @@ use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
 use kvm_bindings::{kvm_regs, kvm_segment, kvm_userspace_memory_region};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, Once};
 
 /// Signal used to knock the vCPU thread out of KVM_RUN.
@@ -55,6 +56,8 @@ fn err(what: &str, e: kvm_ioctls::Error) -> VmmError {
 enum Event {
     In { port: u16, len: usize },
     Out { port: u16, data: Vec<u8> },
+    MmioRead { addr: u64, len: usize },
+    MmioWrite { addr: u64, data: Vec<u8> },
     Exit(CpuExit),
     Interrupted,
 }
@@ -64,17 +67,27 @@ impl KvmVcpu {
         probe().map_err(VmmError::HwUnavailable)?;
         let kvm = Kvm::new().map_err(|e| err("open /dev/kvm", e))?;
         let vm = kvm.create_vm().map_err(|e| err("KVM_CREATE_VM", e))?;
-        let region = kvm_userspace_memory_region {
-            slot: 0,
-            flags: 0,
-            guest_phys_addr: 0,
-            memory_size: mem.size() as u64,
-            userspace_addr: mem.host_ptr() as u64,
-        };
-        // SAFETY: the region stays valid while `_mem` is alive, which is at
-        // least as long as the VM.
-        unsafe { vm.set_user_memory_region(region) }
-            .map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))?;
+        // Intel VMX needs three pages for its real-mode TSS; put them just
+        // below the BIOS ROM (0xFFFC0000), as QEMU does.
+        vm.set_tss_address(0xFFFB_D000)
+            .map_err(|e| err("KVM_SET_TSS_ADDR", e))?;
+        for (slot, r) in mem.regions().iter().enumerate() {
+            let region = kvm_userspace_memory_region {
+                slot: slot as u32,
+                flags: if r.read_only {
+                    kvm_bindings::KVM_MEM_READONLY
+                } else {
+                    0
+                },
+                guest_phys_addr: r.gpa,
+                memory_size: r.size,
+                userspace_addr: r.host_ptr() as u64,
+            };
+            // SAFETY: the region stays valid while `_mem` is alive, which is
+            // at least as long as the VM.
+            unsafe { vm.set_user_memory_region(region) }
+                .map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))?;
+        }
         let vcpu = vm.create_vcpu(0).map_err(|e| err("KVM_CREATE_VCPU", e))?;
         install_kick_handler();
         Ok(KvmVcpu {
@@ -97,12 +110,16 @@ impl KvmVcpu {
                 data: data.to_vec(),
             },
             Ok(VcpuExit::Hlt) => Event::Exit(CpuExit::Halted),
+            Ok(VcpuExit::IrqWindowOpen) | Ok(VcpuExit::Intr) => Event::Interrupted,
             Ok(VcpuExit::Shutdown) => Event::Exit(CpuExit::Shutdown),
-            Ok(VcpuExit::MmioRead(addr, _)) | Ok(VcpuExit::MmioWrite(addr, _)) => {
-                return Err(VmmError::Backend(format!(
-                    "guest accessed unmapped memory at {addr:#x}; MMIO devices are not emulated yet"
-                )));
-            }
+            Ok(VcpuExit::MmioRead(addr, data)) => Event::MmioRead {
+                addr,
+                len: data.len(),
+            },
+            Ok(VcpuExit::MmioWrite(addr, data)) => Event::MmioWrite {
+                addr,
+                data: data.to_vec(),
+            },
             Ok(other) => return Err(VmmError::Backend(format!("unhandled KVM exit: {other:?}"))),
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Event::Interrupted,
             Err(e) => return Err(err("KVM_RUN", e)),
@@ -117,11 +134,33 @@ impl KvmVcpu {
         (io.size as usize, io.data_offset as usize)
     }
 
+    /// Without an in-kernel irqchip, userspace injects PIC vectors with
+    /// KVM_INTERRUPT when the vCPU is ready, or asks for an exit when it is.
+    fn inject_interrupt(&mut self, io: &mut dyn IoHandler) {
+        let pending = io.interrupt_pending();
+        let run = self.vcpu.get_kvm_run();
+        let ready = run.ready_for_interrupt_injection != 0 && run.if_flag != 0;
+        run.request_interrupt_window = (pending && !ready) as u8;
+        if pending && ready {
+            if let Some(vector) = io.acknowledge_interrupt() {
+                let irq = kvm_bindings::kvm_interrupt { irq: vector as u32 };
+                // KVM_INTERRUPT = _IOW(KVMIO, 0x86, struct kvm_interrupt)
+                const KVM_INTERRUPT: libc::c_ulong = 0x4004_AE86;
+                // SAFETY: valid vCPU fd and a properly sized argument.
+                let r = unsafe { libc::ioctl(self.vcpu.as_raw_fd(), KVM_INTERRUPT as _, &irq) };
+                if r != 0 {
+                    log::warn!("KVM_INTERRUPT failed: {}", std::io::Error::last_os_error());
+                }
+            }
+        }
+    }
+
     fn run_loop(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit> {
         loop {
             if io.should_stop() {
                 return Ok(CpuExit::StopRequested);
             }
+            self.inject_interrupt(io);
             match self.next_event()? {
                 Event::In { port, len } => {
                     let (size, offset) = self.io_size();
@@ -145,6 +184,21 @@ impl KvmVcpu {
                         io.io_out(port, size as u8, u32::from_le_bytes(b));
                     }
                 }
+                Event::MmioRead { addr, len } => {
+                    let mut data = vec![0u8; len];
+                    io.mmio_read(addr, &mut data);
+                    let run = self.vcpu.get_kvm_run();
+                    // SAFETY: the last exit was KVM_EXIT_MMIO.
+                    let mmio = unsafe { &mut run.__bindgen_anon_1.mmio };
+                    mmio.data[..len].copy_from_slice(&data);
+                }
+                Event::MmioWrite { addr, data } => io.mmio_write(addr, &data),
+                Event::Exit(CpuExit::Halted) => {
+                    if self.vcpu.get_kvm_run().if_flag == 0 {
+                        return Ok(CpuExit::Halted);
+                    }
+                    io.wait_for_interrupt();
+                }
                 Event::Exit(e) => return Ok(e),
                 Event::Interrupted => {}
             }
@@ -166,6 +220,7 @@ impl Vcpu for KvmVcpu {
     fn set_boot_state(&mut self, s: &BootState) -> Result<()> {
         let mut sregs = self.vcpu.get_sregs().map_err(|e| err("KVM_GET_SREGS", e))?;
         real_mode_segment(&mut sregs.cs, s.cs);
+        sregs.cs.base = s.cs_base as u64;
         real_mode_segment(&mut sregs.ds, s.ds);
         real_mode_segment(&mut sregs.es, s.es);
         real_mode_segment(&mut sregs.ss, s.ss);

@@ -1,8 +1,16 @@
 //! Emulated devices on the x86 I/O port bus.
 
 pub mod ata;
+pub mod chipset;
+pub mod cmos;
 pub mod debug_exit;
+pub mod fwcfg;
+pub mod i8042;
+pub mod misc;
+pub mod pic;
+pub mod pit;
 pub mod serial;
+pub mod vga;
 
 /// A device occupying a range of I/O ports. `offset` is relative to the
 /// start of the range; `size` is 1, 2 or 4 bytes.
