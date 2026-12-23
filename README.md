@@ -119,3 +119,11 @@ La fase 1 della [scaletta](ROADMAP.md) è completa: SeaBIOS avvia la ISO di
 Linux Mint 27 fino al menu di avvio, comandabile da tastiera, e il kernel a
 64 bit parte. Prossimi passi (fase 2): bus PCI, Local APIC/IOAPIC, ACPI, così
 che il kernel Linux completi l'avvio; poi grafica VBE e mouse (fase 3).
+
+## Licenza
+
+CardBox è distribuito con doppia licenza, a scelta:
+[MIT](LICENSE-MIT) oppure [Apache 2.0](LICENSE-APACHE).
+
+Il firmware nella cartella `firmware/` (SeaBIOS e SeaVGABIOS) è di terzi ed è
+distribuito con licenza LGPL-3.0: vedi [firmware/README.md](firmware/README.md).
