@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test
+        # On hosted runners WHP/KVM are usually unavailable: hardware tests
+        # skip themselves and the interpreter tests still run.
+        run: cargo test --workspace --locked
+      - name: Demo boot (CLI)
+        shell: bash
+        run: |
+          export CARDBOX_HOME="$RUNNER_TEMP/cardbox"
+          ./target/debug/cardbox demo
+          printf 'ok\r\x1b' | ./target/debug/cardbox start Demo

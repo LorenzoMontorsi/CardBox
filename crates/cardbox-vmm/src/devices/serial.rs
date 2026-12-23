@@ -67,10 +67,10 @@ impl PortDevice for Serial {
         match offset {
             0 if self.dlab() => self.divisor = (self.divisor & 0xFF00) | v as u16,
             0 => {
+                // Flush every byte: consoles must show typed characters
+                // immediately, and a UART is slow anyway.
                 let _ = self.out.write_all(&[v]);
-                if v == b'\n' {
-                    let _ = self.out.flush();
-                }
+                let _ = self.out.flush();
             }
             1 if self.dlab() => self.divisor = (self.divisor & 0x00FF) | ((v as u16) << 8),
             1 => self.ier = v & 0x0F,

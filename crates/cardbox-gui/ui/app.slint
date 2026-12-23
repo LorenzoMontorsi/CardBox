@@ -1,0 +1,610 @@
+// CardBox Manager: main window.
+
+import { Button, LineEdit, SpinBox, CheckBox, ComboBox, StandardListView, ScrollView,
+         TabWidget, GroupBox, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct VmItem {
+    name: string,
+    uuid: string,
+    os: string,
+    state: string,
+    running: bool,
+    memory: int,
+    cpus: int,
+    accel: string,
+    backend: string,
+    disks: string,
+    description: string,
+    folder: string,
+    snapshots: int,
+}
+
+component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+    Text {
+        text: label;
+        width: 130px;
+        color: Palette.foreground.with-alpha(0.6);
+        vertical-alignment: top;
+    }
+    Text {
+        text: value;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+component ToolButton inherits Rectangle {
+    // SVG path in a 24x24 box; drawn as vectors so it looks the same on
+    // every OS regardless of installed fonts.
+    in property <string> icon;
+    in property <bool> outline;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <color> tint: Palette.accent-background;
+    callback clicked;
+    width: 78px;
+    height: 58px;
+    border-radius: 6px;
+    background: !enabled ? transparent : touch.pressed ? Palette.selection-background.with-alpha(0.5)
+        : touch.has-hover ? Palette.selection-background.with-alpha(0.25) : transparent;
+    opacity: enabled ? 1.0 : 0.4;
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: center;
+            Path {
+                width: 24px;
+                height: 24px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                fill: root.outline ? transparent : root.tint;
+                stroke: root.outline ? root.tint : transparent;
+                stroke-width: root.outline ? 2.2px : 0px;
+            }
+        }
+        Text {
+            text: label;
+            font-size: 11px;
+            horizontal-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Modal overlay with a card in the middle.
+component Modal inherits Rectangle {
+    in property <length> card-width: 440px;
+    background: #00000070;
+    TouchArea { }
+    Rectangle {
+        width: card-width;
+        height: content.preferred-height;
+        background: Palette.background;
+        border-radius: 10px;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000060;
+        content := VerticalBox {
+            padding: 20px;
+            spacing: 12px;
+            @children
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "CardBox Manager";
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    min-width: 760px;
+    min-height: 480px;
+
+    in property <[VmItem]> vms;
+    in-out property <int> selected: -1;
+    in property <[StandardListViewItem]> snapshot-items;
+    in property <string> console-text;
+    in property <bool> console-running;
+    in property <string> status-text: "Pronto";
+    in property <bool> status-error;
+    in property <string> host-info;
+
+    // Settings form (filled from Rust when the selection changes).
+    in-out property <int> edit-memory: 64;
+    in-out property <int> edit-cpus: 1;
+    in-out property <int> edit-accel: 0;
+    in-out property <string> edit-os;
+    in-out property <string> edit-description;
+
+    // Dialogs.
+    in-out property <bool> show-new;
+    in-out property <bool> show-clone;
+    in-out property <bool> show-delete;
+
+    callback vm-selected(int);
+    callback create-vm(string, int, int, int, bool);
+    callback start-vm(int);
+    callback stop-vm(int);
+    callback delete-vm(int);
+    callback clone-vm(int, string);
+    callback save-settings(int);
+    callback take-snapshot(int, string);
+    callback restore-snapshot(int, int);
+    callback delete-snapshot(int, int);
+    callback send-input(int, string);
+    callback open-folder(int);
+
+    property <bool> has-selection: selected >= 0 && selected < vms.length;
+    property <VmItem> current: has-selection ? vms[selected] : { name: "", state: "" };
+
+    VerticalLayout {
+        // ---- toolbar ------------------------------------------------------
+        Rectangle {
+            background: Palette.alternate-background;
+            height: 70px;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 4px;
+                ToolButton {
+                    icon: "M10.8 3h2.4v7.8H21v2.4h-7.8V21h-2.4v-7.8H3v-2.4h7.8z";
+                    label: "Nuova";
+                    clicked => { root.show-new = true; }
+                }
+                ToolButton {
+                    icon: "M7 4.5L20 12L7 19.5z";
+                    label: "Avvia";
+                    tint: #2e9d4f;
+                    enabled: has-selection && !current.running;
+                    clicked => { root.start-vm(root.selected); }
+                }
+                ToolButton {
+                    icon: "M6 6h12v12H6z";
+                    label: "Spegni";
+                    tint: #c0392b;
+                    enabled: has-selection && current.running;
+                    clicked => { root.stop-vm(root.selected); }
+                }
+                ToolButton {
+                    icon: "M9 9h11v11H9z M5 15V4h11";
+                    outline: true;
+                    label: "Clona";
+                    enabled: has-selection && !current.running;
+                    clicked => { root.show-clone = true; }
+                }
+                ToolButton {
+                    icon: "M5 7h14 M10 4h4 M7 7l1 13h8l1-13 M10 11v6 M14 11v6";
+                    outline: true;
+                    label: "Elimina";
+                    tint: #c0392b;
+                    enabled: has-selection && !current.running;
+                    clicked => { root.show-delete = true; }
+                }
+                ToolButton {
+                    icon: "M2.5 5.5h7l2 2.5h10v11.5h-19z";
+                    tint: #e0a526;
+                    label: "Cartella";
+                    enabled: has-selection;
+                    clicked => { root.open-folder(root.selected); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "CardBox";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Palette.accent-background;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: root.host-info;
+                        font-size: 11px;
+                        color: Palette.foreground.with-alpha(0.6);
+                        horizontal-alignment: right;
+                    }
+                }
+                Rectangle { width: 8px; }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // ---- machine list ---------------------------------------------
+            Rectangle {
+                width: 270px;
+                background: Palette.alternate-background.with-alpha(0.5);
+                VerticalLayout {
+                    if root.vms.length == 0: VerticalBox {
+                        alignment: center;
+                        Text {
+                            text: "Nessuna macchina virtuale.\nPremi «Nuova» per crearne una.";
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                            color: Palette.foreground.with-alpha(0.6);
+                        }
+                    }
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            for vm[i] in root.vms: Rectangle {
+                                height: 60px;
+                                background: i == root.selected ? Palette.selection-background
+                                    : row-touch.has-hover ? Palette.selection-background.with-alpha(0.3) : transparent;
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    spacing: 10px;
+                                    Rectangle {
+                                        width: 38px;
+                                        height: 38px;
+                                        border-radius: 8px;
+                                        background: vm.running ? #2e9d4f : #7f8ea3;
+                                        Text {
+                                            text: vm.running ? "▶" : "CB";
+                                            color: white;
+                                            font-weight: 700;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: vm.name;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            color: i == root.selected ? Palette.selection-foreground : Palette.foreground;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: vm.state;
+                                            font-size: 11px;
+                                            color: i == root.selected ? Palette.selection-foreground.with-alpha(0.85) : vm.running ? #2e9d4f : Palette.foreground.with-alpha(0.65);
+                                        }
+                                    }
+                                }
+                                row-touch := TouchArea {
+                                    clicked => {
+                                        root.selected = i;
+                                        root.vm-selected(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- details --------------------------------------------------
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 8px;
+                if !root.has-selection: Text {
+                    text: "Seleziona una macchina virtuale";
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    color: Palette.foreground.with-alpha(0.5);
+                    font-size: 16px;
+                }
+                if root.has-selection: TabWidget {
+                    Tab {
+                        title: "Dettagli";
+                        ScrollView {
+                            VerticalBox {
+                                alignment: start;
+                                Text {
+                                    text: root.current.name;
+                                    font-size: 22px;
+                                    font-weight: 700;
+                                }
+                                GroupBox {
+                                    title: "Generale";
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        InfoRow { label: "Stato"; value: root.current.state; }
+                                        InfoRow { label: "Sistema operativo"; value: root.current.os; }
+                                        InfoRow { label: "UUID"; value: root.current.uuid; }
+                                        InfoRow { label: "Descrizione"; value: root.current.description == "" ? "—" : root.current.description; }
+                                    }
+                                }
+                                GroupBox {
+                                    title: "Sistema";
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        InfoRow { label: "Memoria"; value: root.current.memory + " MB"; }
+                                        InfoRow { label: "Processori"; value: root.current.cpus; }
+                                        InfoRow { label: "Accelerazione"; value: root.current.accel; }
+                                        InfoRow { label: "Backend attivo"; value: root.current.backend == "" ? "—" : root.current.backend; }
+                                    }
+                                }
+                                GroupBox {
+                                    title: "Archiviazione (controller IDE)";
+                                    InfoRow { label: "Dischi"; value: root.current.disks; }
+                                }
+                                GroupBox {
+                                    title: "Altro";
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        InfoRow { label: "Snapshot"; value: root.current.snapshots; }
+                                        InfoRow { label: "Cartella"; value: root.current.folder; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Tab {
+                        title: "Impostazioni";
+                        VerticalBox {
+                            alignment: start;
+                            if root.current.running: Text {
+                                text: "La macchina è in esecuzione: spegnila per modificare le impostazioni.";
+                                color: #c0392b;
+                                wrap: word-wrap;
+                            }
+                            GridLayout {
+                                spacing: 10px;
+                                Row {
+                                    Text { text: "Memoria (MB)"; vertical-alignment: center; }
+                                    SpinBox {
+                                        minimum: 1;
+                                        maximum: 65536;
+                                        value <=> root.edit-memory;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                                Row {
+                                    Text { text: "Processori"; vertical-alignment: center; }
+                                    SpinBox {
+                                        minimum: 1;
+                                        maximum: 64;
+                                        value <=> root.edit-cpus;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                                Row {
+                                    Text { text: "Accelerazione"; vertical-alignment: center; }
+                                    ComboBox {
+                                        model: ["Automatica", "Solo hardware (WHP/KVM)", "Interprete software"];
+                                        current-index <=> root.edit-accel;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                                Row {
+                                    Text { text: "Sistema operativo"; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.edit-os;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                                Row {
+                                    Text { text: "Descrizione"; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.edit-description;
+                                        enabled: !root.current.running;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                Button {
+                                    text: "Salva impostazioni";
+                                    primary: true;
+                                    enabled: !root.current.running;
+                                    clicked => { root.save-settings(root.selected); }
+                                }
+                            }
+                        }
+                    }
+                    Tab {
+                        title: "Snapshot";
+                        VerticalBox {
+                            snap-list := StandardListView {
+                                vertical-stretch: 1;
+                                model: root.snapshot-items;
+                            }
+                            HorizontalBox {
+                                padding: 0;
+                                snap-name := LineEdit {
+                                    placeholder-text: "Nome del nuovo snapshot";
+                                    horizontal-stretch: 1;
+                                }
+                                Button {
+                                    text: "Crea snapshot";
+                                    enabled: !root.current.running && snap-name.text != "";
+                                    clicked => {
+                                        root.take-snapshot(root.selected, snap-name.text);
+                                        snap-name.text = "";
+                                    }
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0;
+                                alignment: end;
+                                Button {
+                                    text: "Ripristina";
+                                    enabled: !root.current.running && snap-list.current-item >= 0;
+                                    clicked => { root.restore-snapshot(root.selected, snap-list.current-item); }
+                                }
+                                Button {
+                                    text: "Elimina snapshot";
+                                    enabled: !root.current.running && snap-list.current-item >= 0;
+                                    clicked => { root.delete-snapshot(root.selected, snap-list.current-item); }
+                                }
+                            }
+                        }
+                    }
+                    Tab {
+                        title: "Console";
+                        VerticalBox {
+                            Rectangle {
+                                vertical-stretch: 1;
+                                background: #111418;
+                                border-radius: 6px;
+                                ScrollView {
+                                    // Follow the output, like a terminal.
+                                    changed content-height => {
+                                        self.content-y = min(0px, self.visible-height - self.content-height);
+                                    }
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        Text {
+                                            text: root.console-text == "" ? "(nessun output: avvia la macchina per vedere la porta seriale COM1)" : root.console-text;
+                                            color: root.console-text == "" ? #8a94a6 : #d7e0ea;
+                                            font-family: "Consolas, DejaVu Sans Mono, Menlo, monospace";
+                                            font-size: 13px;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0;
+                                input := LineEdit {
+                                    placeholder-text: "Testo da inviare alla porta seriale (Invio per inviare)";
+                                    horizontal-stretch: 1;
+                                    enabled: root.console-running;
+                                    accepted(text) => {
+                                        root.send-input(root.selected, text + "\u{d}");
+                                        self.text = "";
+                                    }
+                                }
+                                Button {
+                                    text: "Invia";
+                                    enabled: root.console-running;
+                                    clicked => {
+                                        root.send-input(root.selected, input.text + "\u{d}");
+                                        input.text = "";
+                                    }
+                                }
+                                Button {
+                                    text: "Esc";
+                                    enabled: root.console-running;
+                                    clicked => { root.send-input(root.selected, "\u{1b}"); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- status bar ---------------------------------------------------
+        Rectangle {
+            height: 26px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: root.status-text;
+                    vertical-alignment: center;
+                    color: root.status-error ? #c0392b : Palette.foreground.with-alpha(0.75);
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // ---- dialogs ----------------------------------------------------------
+    if root.show-new: Modal {
+        Text {
+            text: "Nuova macchina virtuale";
+            font-size: 18px;
+            font-weight: 700;
+        }
+        new-name := LineEdit { placeholder-text: "Nome (es. Ubuntu)"; }
+        GridLayout {
+            spacing: 10px;
+            Row {
+                Text { text: "Memoria (MB)"; vertical-alignment: center; }
+                new-mem := SpinBox { minimum: 1; maximum: 65536; value: 64; }
+            }
+            Row {
+                Text { text: "Processori"; vertical-alignment: center; }
+                new-cpus := SpinBox { minimum: 1; maximum: 64; value: 1; }
+            }
+            Row {
+                Text { text: "Disco (MB, 0 = nessuno)"; vertical-alignment: center; }
+                new-disk := SpinBox { minimum: 0; maximum: 2097152; value: 1024; enabled: !new-demo.checked; }
+            }
+        }
+        new-demo := CheckBox { text: "Usa il disco demo avviabile (consigliato per provare)"; }
+        Text {
+            text: "Il disco usa il formato dinamico .cbd: occupa spazio solo quando viene scritto.";
+            font-size: 11px;
+            wrap: word-wrap;
+            color: Palette.foreground.with-alpha(0.6);
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button {
+                text: "Annulla";
+                clicked => { root.show-new = false; }
+            }
+            Button {
+                text: "Crea";
+                primary: true;
+                enabled: new-name.text != "";
+                clicked => { root.create-vm(new-name.text, new-mem.value, new-cpus.value, new-disk.value, new-demo.checked); }
+            }
+        }
+    }
+
+    if root.show-clone: Modal {
+        Text {
+            text: "Clona «" + root.current.name + "»";
+            font-size: 18px;
+            font-weight: 700;
+        }
+        Text {
+            text: "Verrà creata una copia completa con nuovi UUID e dischi copiati.";
+            wrap: word-wrap;
+        }
+        clone-name := LineEdit {
+            text: root.current.name + " copia";
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button {
+                text: "Annulla";
+                clicked => { root.show-clone = false; }
+            }
+            Button {
+                text: "Clona";
+                primary: true;
+                enabled: clone-name.text != "";
+                clicked => { root.clone-vm(root.selected, clone-name.text); }
+            }
+        }
+    }
+
+    if root.show-delete: Modal {
+        Text {
+            text: "Eliminare «" + root.current.name + "»?";
+            font-size: 18px;
+            font-weight: 700;
+        }
+        Text {
+            text: "La cartella della macchina, i suoi dischi e gli snapshot verranno eliminati definitivamente. I dischi collegati da altre cartelle non vengono toccati.";
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button {
+                text: "Annulla";
+                clicked => { root.show-delete = false; }
+            }
+            Button {
+                text: "Elimina";
+                primary: true;
+                clicked => { root.delete-vm(root.selected); }
+            }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "cardbox-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+cardbox-core = { version = "0.1.0", path = "../cardbox-core" }
+cardbox-vmm = { version = "0.1.0", path = "../cardbox-vmm" }
+slint = "1.19.1"
+
+[build-dependencies]
+slint-build = "1.19.1"
