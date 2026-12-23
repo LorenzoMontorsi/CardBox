@@ -24,7 +24,7 @@ tastiera lo comanda. Scegliendo "Start Linux Mint" il kernel a 64 bit parte
 7. ✅ VGA modo testo (palette, cursore, lampeggio) e finestra VM `cardbox-vm` con tastiera PS/2
 8. ✅ CD-ROM ATAPI sul canale IDE secondario, boot El Torito da ISO
 9. ✅ Test a 32 bit: settore di boot in protected mode, avvio diretto e tramite BIOS
-- Da verificare su una macchina Linux reale: percorso BIOS sul backend KVM
+- ✅ Verificato anche su Linux con KVM (Ubuntu 26.04 in WSL2): test hardware, demo via SeaBIOS e menu della ISO di Mint
 
 ## Fase 2: avvio del kernel Linux ⏳
 Traguardo: il kernel di Mint parte e arriva a montare la ISO.
