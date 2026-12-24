@@ -41,8 +41,9 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
   doverlo catturare; in assenza di driver USB si usa il mouse PS/2
 - Fino a 4 schede di rete **Intel PRO/1000 MT (82540EM, e1000)** con offload dei checksum e TSO,
   collegate a una **NAT in modalità utente** come quella di VirtualBox: rete 10.0.2.0/24 con DHCP,
-  DNS (risolto dall'host), TCP/UDP verso Internet, ping del gateway e **inoltro delle porte**
-  (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso
+  DNS (risolto dall'host), TCP/UDP e **ping** verso Internet (senza privilegi di amministratore) e **inoltro delle porte**
+  (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso. In alternativa una
+  **rete interna** con nome, che collega tra loro le macchine come la "Rete interna" di VirtualBox
 - IDE PIIX3 con DMA bus-master: dischi ATA sul canale primario, **CD-ROM ATAPI** sul secondario (boot El Torito)
 - UART 16550A su COM1 (`0x3F8`, IRQ 4), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
 
@@ -98,7 +99,8 @@ cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
 cardbox modify Ubuntu --firmware direct          # auto | bios | direct
 cardbox modify Ubuntu --vram 32 --usb-tablet off --boot disk,cdrom
 cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22
-cardbox nic Ubuntu --adapter 2 --attach off      # nat | none | off; --mac random
+cardbox nic Ubuntu --adapter 2 --intnet lab       # rete interna 'lab' tra macchine
+cardbox nic Ubuntu --adapter 3 --attach off      # nat | internal | none | off; --mac random
 cardbox cdrom Ubuntu --eject
 cardbox attach Ubuntu ./altro.cbd --slot 1      # 0, 1 o 3 (il 2 è il CD/DVD)
 cardbox snapshot Ubuntu take pulito

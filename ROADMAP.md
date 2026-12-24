@@ -69,7 +69,10 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    (ARP, DHCP, DNS con il resolver dell'host, TCP con smoltcp, UDP, ping del gateway, inoltro delle porte)
 3. ✅ Più vCPU (SMP): un thread per processore, avvio delle AP via INIT/SIPI nell'APIC
    dell'hypervisor, topologia CPUID per ogni vCPU, MADT e processori ACPI
-4. ⏳ Ping verso Internet, rete con bridge/host-only
+4. ✅ Ping verso Internet attraverso la NAT (IcmpSendEcho su Windows, socket ICMP
+   non privilegiati su Linux/macOS)
+5. ✅ Rete interna tra macchine (come "Rete interna" di VirtualBox), senza privilegi
+6. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio-net, audio
 - Controller AHCI/virtio-blk, dischi più veloci
 - Snapshot "a caldo" (stato della RAM e dei dispositivi)

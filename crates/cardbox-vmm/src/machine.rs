@@ -51,6 +51,10 @@ pub struct MachineOptions {
     pub serial_in: SerialInput,
     /// Receives the firmware debug log (port 0x402).
     pub firmware_log: Option<Box<dyn Write + Send>>,
+    /// Where internal networks are announced: the machines sharing this
+    /// folder can meet. Default: `<home>/.intnet` for registered
+    /// machines, else a folder in the temporary directory.
+    pub intnet_dir: Option<std::path::PathBuf>,
 }
 
 impl MachineOptions {
@@ -61,6 +65,7 @@ impl MachineOptions {
             serial_out,
             serial_in: Default::default(),
             firmware_log: None,
+            intnet_dir: None,
         }
     }
 
@@ -670,31 +675,40 @@ impl Machine {
             let io_base = Arc::new(AtomicU32::new(0));
             pci.add(dev, 0, e1000::pci_function(sink, io_base.clone()));
             let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), dev, 0);
-            let nat = n.attachment == NetAttachment::Nat;
-            let (to_nat, from_guest) = std::sync::mpsc::channel::<Vec<u8>>();
+            let linked = n.attachment != NetAttachment::None;
+            let (to_net, from_guest) = std::sync::mpsc::channel::<Vec<u8>>();
             let card = E1000::new(
                 mem.clone(),
                 irq,
                 mac,
-                nat,
+                linked,
                 Box::new(move |f: &[u8]| {
-                    let _ = to_nat.send(f.to_vec());
+                    let _ = to_net.send(f.to_vec());
                 }),
             );
-            if nat {
-                let handle = card.handle();
-                let r = nat::spawn(
+            let handle = card.handle();
+            let deliver: nat::Deliver = Box::new(move |f: &[u8]| handle.deliver(f));
+            let r = match n.attachment {
+                NetAttachment::Nat => nat::spawn(
                     NatConfig {
                         index: i as u8,
                         guest_mac: mac,
                         forwards: n.port_forwards.clone(),
                     },
                     from_guest,
-                    Box::new(move |f: &[u8]| handle.deliver(f)),
-                );
-                if let Err(e) = r {
-                    log::warn!("network adapter {}: cannot start the NAT: {e}", i + 1);
+                    deliver,
+                ),
+                NetAttachment::Internal => {
+                    let dir = opts
+                        .intnet_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::temp_dir().join("cardbox-intnet"));
+                    crate::net::intnet::spawn(&dir, &n.internal_network, from_guest, deliver)
                 }
+                NetAttachment::None => Ok(()),
+            };
+            if let Err(e) = r {
+                log::warn!("network adapter {}: cannot connect it: {e}", i + 1);
             }
             let id = bus.add(Box::new(card.clone()));
             bus.map_dynamic(id, e1000::IO_SIZE as u16, io_base);
@@ -787,7 +801,14 @@ impl Machine {
     }
 
     /// Opens the disks and CD image of a registered machine and builds it.
-    pub fn from_config(manager: &VmManager, cfg: &VmConfig, opts: MachineOptions) -> Result<Self> {
+    pub fn from_config(
+        manager: &VmManager,
+        cfg: &VmConfig,
+        mut opts: MachineOptions,
+    ) -> Result<Self> {
+        if opts.intnet_dir.is_none() {
+            opts.intnet_dir = Some(manager.home().join(".intnet"));
+        }
         let disks = open_disks(manager, cfg)?;
         let cdrom = match &cfg.cdrom {
             Some(p) => {

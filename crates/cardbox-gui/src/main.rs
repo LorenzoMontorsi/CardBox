@@ -160,8 +160,9 @@ impl State {
             .filter(|(_, n)| n.enabled)
             .map(|(i, n)| {
                 let att = match n.attachment {
-                    NetAttachment::Nat => "NAT",
-                    NetAttachment::None => "non connessa",
+                    NetAttachment::Nat => "NAT".to_string(),
+                    NetAttachment::None => "non connessa".to_string(),
+                    NetAttachment::Internal => format!("rete interna '{}'", n.internal_network),
                 };
                 format!("Scheda {}: Intel PRO/1000 MT ({att}, {})", i + 1, n.mac)
             })
@@ -644,10 +645,10 @@ fn main() -> Result<()> {
     settings_handler!(on_net_attachment, |st, ui, i: i32, a: i32| {
         edit!(st, ui, |d| {
             if let Some(n) = d.cfg.network.get_mut(i as usize) {
-                n.attachment = if a == 1 {
-                    NetAttachment::None
-                } else {
-                    NetAttachment::Nat
+                n.attachment = match a {
+                    1 => NetAttachment::None,
+                    2 => NetAttachment::Internal,
+                    _ => NetAttachment::Nat,
                 };
             }
             Ok(())
@@ -661,6 +662,16 @@ fn main() -> Result<()> {
             .and_then(|d| d.cfg.network.get_mut(i as usize))
         {
             n.mac = mac.to_string();
+        }
+        settings::mark_dirty(&ui);
+    });
+    settings_handler!(on_net_intnet, |st, ui, i: i32, name: SharedString| {
+        if let Some(n) = st
+            .draft
+            .as_mut()
+            .and_then(|d| d.cfg.network.get_mut(i as usize))
+        {
+            n.internal_network = name.trim().to_string();
         }
         settings::mark_dirty(&ui);
     });

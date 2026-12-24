@@ -125,6 +125,9 @@ pub enum NetAttachment {
     /// (DHCP, DNS, TCP and UDP), like VirtualBox's "NAT".
     #[default]
     Nat,
+    /// VirtualBox's "internal network": the machines on the same named
+    /// network see each other and nothing else (no DHCP server).
+    Internal,
     /// Cable unplugged.
     None,
 }
@@ -165,6 +168,9 @@ pub struct NetAdapter {
     pub mac: String,
     #[serde(default)]
     pub port_forwards: Vec<PortForward>,
+    /// Name of the internal network (attachment `internal`).
+    #[serde(default = "default_internal_network")]
+    pub internal_network: String,
 }
 
 fn yes() -> bool {
@@ -182,6 +188,7 @@ impl NetAdapter {
             model: NicModel::E1000,
             mac: random_mac(),
             port_forwards: Vec::new(),
+            internal_network: default_internal_network(),
         }
     }
 
@@ -189,6 +196,21 @@ impl NetAdapter {
     pub fn mac_bytes(&self) -> Option<[u8; 6]> {
         parse_mac(&self.mac)
     }
+}
+
+pub fn default_internal_network() -> String {
+    "intnet".into()
+}
+
+/// Whether `name` can name an internal network: 1-64 letters, digits,
+/// `-`, `_` or `.`, not starting with a dot.
+pub fn valid_network_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// A locally administered unicast MAC with the 52:54:00 prefix.
@@ -359,6 +381,13 @@ impl VmConfig {
             )));
         }
         for (i, n) in self.network.iter().enumerate() {
+            if n.attachment == NetAttachment::Internal && !valid_network_name(&n.internal_network) {
+                return Err(crate::Error::Invalid(format!(
+                    "adapter {}: invalid internal network name '{}' (letters, digits, '-', '_', '.')",
+                    i + 1,
+                    n.internal_network
+                )));
+            }
             if n.mac_bytes().is_none() {
                 return Err(crate::Error::Invalid(format!(
                     "adapter {}: invalid MAC address '{}'",

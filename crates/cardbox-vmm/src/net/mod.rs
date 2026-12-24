@@ -7,7 +7,9 @@
 
 pub mod dhcp;
 pub mod dns;
+pub mod intnet;
 pub mod nat;
+pub mod ping;
 
 use std::net::Ipv4Addr;
 

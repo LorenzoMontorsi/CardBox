@@ -5,7 +5,7 @@ use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
-    SerialMode, VmConfig, VmManager,
+    SerialMode, VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
@@ -93,9 +93,12 @@ enum Command {
         vm: String,
         #[arg(long, default_value_t = 1)]
         adapter: usize,
-        /// nat, none (cable unplugged) or off (adapter disabled).
+        /// nat, internal, none (cable unplugged) or off (adapter disabled).
         #[arg(long)]
         attach: Option<String>,
+        /// Name of the internal network (implies --attach internal).
+        #[arg(long)]
+        intnet: Option<String>,
         /// A MAC address, or "random".
         #[arg(long)]
         mac: Option<String>,
@@ -300,6 +303,7 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             (false, _) => "disabled".to_string(),
             (true, NetAttachment::Nat) => "NAT".to_string(),
             (true, NetAttachment::None) => "not connected".to_string(),
+            (true, NetAttachment::Internal) => format!("internal network '{}'", n.internal_network),
         };
         println!(
             "NIC {}:         Intel PRO/1000 MT, {att}, MAC {}",
@@ -560,6 +564,7 @@ fn run(cli: Cli) -> Result<i32> {
             vm,
             adapter,
             attach,
+            intnet,
             mac,
             forward,
             unforward,
@@ -587,8 +592,20 @@ fn run(cli: Cli) -> Result<i32> {
                     n.enabled = true;
                     n.attachment = NetAttachment::None;
                 }
+                Some("internal") => {
+                    n.enabled = true;
+                    n.attachment = NetAttachment::Internal;
+                }
                 Some("off") => n.enabled = false,
-                Some(other) => bail!("unknown attachment '{other}' (nat, none, off)"),
+                Some(other) => bail!("unknown attachment '{other}' (nat, internal, none, off)"),
+            }
+            if let Some(name) = intnet {
+                if !valid_network_name(&name) {
+                    bail!("invalid network name '{name}' (letters, digits, '-', '_', '.')");
+                }
+                n.enabled = true;
+                n.attachment = NetAttachment::Internal;
+                n.internal_network = name;
             }
             match mac.as_deref() {
                 None => {}

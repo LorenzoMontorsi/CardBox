@@ -214,9 +214,11 @@ pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
                 attachment: match n.attachment {
                     NetAttachment::Nat => 0,
                     NetAttachment::None => 1,
+                    NetAttachment::Internal => 2,
                 },
                 model: 0,
                 mac: n.mac.as_str().into(),
+                intnet: n.internal_network.as_str().into(),
                 forwards: ModelRc::new(VecModel::from(fwd)),
             }
         })

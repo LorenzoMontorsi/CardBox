@@ -8,6 +8,8 @@
 //! | .3      | DNS server (answered with the host's resolver)    |
 //! | .15     | the guest, handed out by DHCP                     |
 //!
+//! Pings to other addresses are sent by the host (see [`super::ping`]).
+//!
 //! Everything runs on one thread per adapter. Guest TCP connections end
 //! in a smoltcp stack and continue as ordinary host sockets; UDP flows map
 //! to host UDP sockets. Port forwarding listens on the host's loopback
@@ -25,6 +27,8 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -34,6 +38,9 @@ const TCP_BUFFER: usize = 256 * 1024;
 const UDP_IDLE: Duration = Duration::from_secs(120);
 /// Host connection attempts give up after this long.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Echo requests waiting for a host reply at once, at most.
+const PINGS_IN_FLIGHT: usize = 32;
+const PING_TIMEOUT: Duration = Duration::from_secs(4);
 /// First port the gateway uses for forwarded connections.
 const FORWARD_PORT_BASE: u16 = 49152;
 
@@ -195,8 +202,10 @@ struct Nat {
     connected_tx: Sender<(Key, io::Result<TcpStream>)>,
     connected_rx: Receiver<(Key, io::Result<TcpStream>)>,
     udp: HashMap<u16, UdpFlow>,
+    /// IP packets for the guest from helper threads (DNS, ping).
     dns_tx: Sender<Vec<u8>>,
     dns_rx: Receiver<Vec<u8>>,
+    pings: Arc<AtomicUsize>,
     tcp_listeners: Vec<(TcpListener, u16)>,
     udp_forwards: Vec<UdpForward>,
     /// Gateway port of forwarded UDP peers: (forward, peer).
@@ -276,6 +285,7 @@ impl Nat {
             udp: HashMap::new(),
             dns_tx,
             dns_rx,
+            pings: Arc::new(AtomicUsize::new(0)),
             tcp_listeners,
             udp_forwards,
             udp_peers: HashMap::new(),
@@ -379,18 +389,44 @@ impl Nat {
 
     fn icmp(&mut self, ip: &Ipv4) {
         let p = ip.payload;
-        // Echo requests to the gateway and the DNS server.
-        if p.len() < 8 || p[0] != 8 || (ip.dst != self.net.gateway && ip.dst != self.net.dns) {
+        if p.len() < 8 || p[0] != 8 {
+            return; // not an echo request
+        }
+        // The gateway and the DNS server answer themselves.
+        if ip.dst == self.net.gateway || ip.dst == self.net.dns {
+            let id = self.next_id();
+            self.send_ip(&echo_reply(ip.dst, ip.src, id, &p[..8], &p[8..]));
             return;
         }
-        let mut reply = p.to_vec();
-        reply[0] = 0;
-        reply[2..4].fill(0);
-        let sum = finish(sum16(&reply));
-        reply[2..4].copy_from_slice(&sum.to_be_bytes());
-        let id = self.next_id();
-        let packet = super::ipv4(ip.dst, ip.src, PROTO_ICMP, id, &reply);
-        self.send_ip(&packet);
+        let Some(target) = self.net.host_target(ip.dst) else {
+            return;
+        };
+        if self.pings.fetch_add(1, Ordering::SeqCst) >= PINGS_IN_FLIGHT {
+            self.pings.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        let (header, data) = (p[..8].to_vec(), p[8..].to_vec());
+        let (tx, pings, from, to) = (self.dns_tx.clone(), self.pings.clone(), ip.dst, ip.src);
+        let spawned = std::thread::Builder::new()
+            .name("cardbox-ping".into())
+            .spawn(move || {
+                match super::ping::echo(target, &data, PING_TIMEOUT) {
+                    Ok(Some(reply)) => {
+                        let _ = tx.send(echo_reply(from, to, 0, &header, &reply));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        static WARNED: AtomicBool = AtomicBool::new(false);
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            log::warn!("NAT: the host cannot send pings: {e}");
+                        }
+                    }
+                }
+                pings.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.pings.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     fn udp_from_guest(&mut self, ip: &Ipv4) {
@@ -831,6 +867,18 @@ impl Nat {
             self.udp_peers.clear();
         }
     }
+}
+
+/// An echo reply from `src` to `dst` answering the request whose header
+/// (type, code, checksum, identifier, sequence) is `request`.
+fn echo_reply(src: Ipv4Addr, dst: Ipv4Addr, ip_id: u16, request: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(8 + data.len());
+    reply.extend_from_slice(&[0, 0, 0, 0]);
+    reply.extend_from_slice(&request[4..8]);
+    reply.extend_from_slice(data);
+    let sum = finish(sum16(&reply));
+    reply[2..4].copy_from_slice(&sum.to_be_bytes());
+    super::ipv4(src, dst, PROTO_ICMP, ip_id, &reply)
 }
 
 #[cfg(test)]

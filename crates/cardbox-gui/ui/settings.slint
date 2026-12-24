@@ -25,6 +25,7 @@ export struct NetItem {
     model: int,
     mac: string,
     forwards: [StandardListViewItem],
+    intnet: string,
 }
 
 export global Settings {
@@ -64,6 +65,7 @@ export global Settings {
     callback net-enabled(int, bool);
     callback net-attachment(int, int);
     callback net-mac(int, string);
+    callback net-intnet(int, string);
     callback net-new-mac(int);
     callback net-add-forward(int, int, int, int);
     callback net-remove-forward(int, int);
@@ -435,10 +437,20 @@ export component SettingsPanel inherits Rectangle {
                                 Label { text: "Connessa a"; }
                                 ComboBox {
                                     horizontal-stretch: 1;
-                                    model: ["NAT", "Non connessa"];
+                                    model: ["NAT", "Non connessa", "Rete interna"];
                                     enabled: Settings.adapters[net-index].enabled;
                                     current-index: Settings.adapters[net-index].attachment;
                                     selected => { Settings.net-attachment(net-index, self.current-index); }
+                                }
+                            }
+                            if Settings.adapters[net-index].attachment == 2: HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Nome della rete"; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    enabled: Settings.adapters[net-index].enabled;
+                                    text: Settings.adapters[net-index].intnet;
+                                    edited(t) => { Settings.net-intnet(net-index, t); }
                                 }
                             }
                             HorizontalLayout {
@@ -466,35 +478,41 @@ export component SettingsPanel inherits Rectangle {
                                     clicked => { Settings.net-new-mac(net-index); }
                                 }
                             }
-                            Text { text: "Inoltro delle porte (NAT)"; font-weight: 600; }
-                            fwd-list := StandardListView {
-                                height: 110px;
-                                model: Settings.adapters[net-index].forwards;
+                            if Settings.adapters[net-index].attachment == 2: Hint {
+                                text: "Le macchine collegate alla stessa rete interna si vedono tra loro e con nient'altro, nemmeno con l'host. Non c'è un server DHCP: assegna gli indirizzi a mano (es. 192.168.50.1, .2, …).";
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                proto := ComboBox { model: ["TCP", "UDP"]; width: 90px; }
-                                Text { text: "host"; vertical-alignment: center; }
-                                host-port := SpinBox { minimum: 1; maximum: 65535; value: 2222; horizontal-stretch: 1; }
-                                Text { text: "→ guest"; vertical-alignment: center; }
-                                guest-port := SpinBox { minimum: 1; maximum: 65535; value: 22; horizontal-stretch: 1; }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: end;
-                                Button {
-                                    text: "Aggiungi";
-                                    enabled: Settings.adapters[net-index].enabled;
-                                    clicked => { Settings.net-add-forward(net-index, proto.current-index, host-port.value, guest-port.value); }
+                            if Settings.adapters[net-index].attachment == 0: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Inoltro delle porte (NAT)"; font-weight: 600; }
+                                fwd-list := StandardListView {
+                                    height: 110px;
+                                    model: Settings.adapters[net-index].forwards;
                                 }
-                                Button {
-                                    text: "Rimuovi";
-                                    enabled: fwd-list.current-item >= 0;
-                                    clicked => { Settings.net-remove-forward(net-index, fwd-list.current-item); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    proto := ComboBox { model: ["TCP", "UDP"]; width: 90px; }
+                                    Text { text: "host"; vertical-alignment: center; }
+                                    host-port := SpinBox { minimum: 1; maximum: 65535; value: 2222; horizontal-stretch: 1; }
+                                    Text { text: "→ guest"; vertical-alignment: center; }
+                                    guest-port := SpinBox { minimum: 1; maximum: 65535; value: 22; horizontal-stretch: 1; }
                                 }
-                            }
-                            Hint {
-                                text: "Con la NAT il sistema ospite ottiene l'indirizzo 10.0.2.15 via DHCP e raggiunge Internet attraverso l'host; dall'host lo si raggiunge con l'inoltro delle porte (es. host 2222 → guest 22 per SSH).";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+                                    Button {
+                                        text: "Aggiungi";
+                                        enabled: Settings.adapters[net-index].enabled;
+                                        clicked => { Settings.net-add-forward(net-index, proto.current-index, host-port.value, guest-port.value); }
+                                    }
+                                    Button {
+                                        text: "Rimuovi";
+                                        enabled: fwd-list.current-item >= 0;
+                                        clicked => { Settings.net-remove-forward(net-index, fwd-list.current-item); }
+                                    }
+                                }
+                                Hint {
+                                    text: "Con la NAT il sistema ospite ottiene l'indirizzo 10.0.2.15 via DHCP e raggiunge Internet attraverso l'host; dall'host lo si raggiunge con l'inoltro delle porte (es. host 2222 → guest 22 per SSH).";
+                                }
                             }
                         }
                     }
