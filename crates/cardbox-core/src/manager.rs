@@ -8,15 +8,21 @@
 //!     nvram.fd                 UEFI variables (UEFI machines)
 //!     Saved.cbstate            saved machine state (resumed on start)
 //!     Snapshots/<uuid>/
-//!       machine.cbox           definition at snapshot time
-//!       slot<N>.disk           copy of each attached disk
+//!       machine.cbox           definition at snapshot time; its disks
+//!                              are not written any more
+//!       slot<N>.disk           copies of the disks (old snapshots only)
 //!       nvram.fd               copy of the UEFI variables
 //!       state.cbstate          machine state, for snapshots of a running
 //!                              (or saved) machine
 //! ```
+//! A snapshot copies no disk: the images in use become read-only and the
+//! machine goes on with differential images over them. Deleting a snapshot
+//! merges the images that only it needed.
+//!
 //! `<home>` is `$CARDBOX_HOME`, or `CardBox VMs` in the user's home folder.
 
-use crate::config::{SnapshotInfo, VmConfig};
+use crate::config::{DiskAttachment, SnapshotInfo, VmConfig};
+use crate::disk::{self, BlockDevice, CbdDisk, DiskFormat, LiveDisks};
 use crate::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -211,7 +217,12 @@ impl VmManager {
                 cfg.name
             )));
         }
-        write_config(&path, cfg)
+        self.check_disks(cfg)?;
+        // Snapshots come and go only through the functions below: `cfg` may
+        // date from before one taken in the machine's window.
+        let mut cfg = cfg.clone();
+        cfg.snapshots = read_config(&path)?.snapshots;
+        write_config(&path, &cfg)
     }
 
     /// Marks the machine as running; fails if it already is.
@@ -280,7 +291,11 @@ impl VmManager {
                     .file_name()
                     .map(|f| f.to_owned())
                     .unwrap_or_else(|| format!("disk{}", disk.slot).into());
-                fs::copy(&from, dir.join(&file))?;
+                if disk::disk_parent(&from)?.is_some() {
+                    disk::convert_disk(&from, &dir.join(&file), DiskFormat::Cbd)?;
+                } else {
+                    fs::copy(&from, dir.join(&file))?;
+                }
                 disk.path = PathBuf::from(file);
             }
             mirror_file(&self.nvram_path(&src.name), &dir.join(NVRAM))?;
@@ -331,8 +346,8 @@ impl VmManager {
         }
     }
 
-    /// Saves the machine definition and a copy of every attached disk (and
-    /// the saved state, if the machine has one). The machine must not be
+    /// Saves the machine definition and freezes its disks (and copies the
+    /// saved state, if the machine has one). The machine must not be
     /// running: see [`begin_snapshot`](Self::begin_snapshot) for that.
     pub fn take_snapshot(&self, vm: &str, name: &str, description: &str) -> Result<SnapshotInfo> {
         let cfg = self.get(vm)?;
@@ -346,7 +361,7 @@ impl VmManager {
             }
             info.running = true;
         }
-        self.finish_snapshot(vm, &info)?;
+        self.finish_snapshot(vm, &info, None)?;
         Ok(info)
     }
 
@@ -387,68 +402,356 @@ impl VmManager {
         }
     }
 
-    /// Copies the disks and records the snapshot. `info.running` says
-    /// whether the machine state was written.
-    pub fn finish_snapshot(&self, vm: &str, info: &SnapshotInfo) -> Result<()> {
+    /// Freezes the disks, on which the machine goes on through new
+    /// differential images, and records the snapshot. `info.running` says
+    /// whether the machine state was written; `live` are the disks of the
+    /// running (paused) machine, which switch to the new images.
+    pub fn finish_snapshot(
+        &self,
+        vm: &str,
+        info: &SnapshotInfo,
+        live: Option<&LiveDisks>,
+    ) -> Result<()> {
         let mut cfg = self.get(vm)?;
         let dir = self.snapshot_dir(&cfg, info.id);
+        let mut diffs = Vec::new();
         let result = (|| {
-            for disk in &cfg.disks {
-                fs::copy(
-                    self.resolve_disk(&cfg, &disk.path),
-                    dir.join(format!("slot{}.disk", disk.slot)),
-                )?;
-            }
             mirror_file(&self.nvram_path(&cfg.name), &dir.join(NVRAM))?;
             let mut frozen = cfg.clone();
             frozen.snapshots.clear();
-            write_config(&dir.join(format!("machine.{CONFIG_EXT}")), &frozen)
+            write_config(&dir.join(format!("machine.{CONFIG_EXT}")), &frozen)?;
+            let bases: Vec<PathBuf> = cfg
+                .disks
+                .iter()
+                .map(|d| self.resolve_disk(&cfg, &d.path))
+                .collect();
+            let open = self.add_diffs(&mut cfg, &bases, &mut diffs)?;
+            cfg.snapshots.push(info.clone());
+            write_config(&self.config_path(&cfg.name), &cfg)?;
+            Ok(open)
         })();
-        if let Err(e) = result {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(e);
+        match result {
+            Ok(open) => {
+                for (slot, disk) in open {
+                    if let Some((_, l)) = live.and_then(|l| l.iter().find(|l| l.0 == slot)) {
+                        l.switch(disk);
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                for d in diffs {
+                    let _ = fs::remove_file(d);
+                }
+                let _ = fs::remove_dir_all(&dir);
+                Err(e)
+            }
         }
-        cfg.snapshots.push(info.clone());
-        self.save(&cfg)?;
-        Ok(())
     }
 
-    /// Returns the machine to the state saved in a snapshot. Current disk
-    /// contents are overwritten. The snapshot itself is kept.
+    /// Gives every disk of `cfg` a new differential image over its base in
+    /// `bases`. The files made are added to `created`; returns them open.
+    fn add_diffs(
+        &self,
+        cfg: &mut VmConfig,
+        bases: &[PathBuf],
+        created: &mut Vec<PathBuf>,
+    ) -> Result<Vec<(u8, Box<dyn BlockDevice>)>> {
+        let mut open = Vec::new();
+        for (d, base) in cfg.disks.iter_mut().zip(bases) {
+            let file = PathBuf::from(format!("{}.cbd", unique_stem(&d.path)));
+            let path = self.vm_dir(&cfg.name).join(&file);
+            let r = disk::create_diff(&path, base);
+            if path.exists() {
+                created.push(path);
+            }
+            open.push((d.slot, r?));
+            d.path = file;
+        }
+        Ok(open)
+    }
+
+    /// The image of `disk` in a snapshot whose folder is `dir`.
+    fn snapshot_disk(&self, dir: &Path, frozen: &VmConfig, disk: &DiskAttachment) -> PathBuf {
+        let copy = dir.join(format!("slot{}.disk", disk.slot));
+        if copy.is_file() {
+            copy
+        } else {
+            self.resolve_disk(frozen, &disk.path)
+        }
+    }
+
+    /// The definition stored with a snapshot, under the machine's name.
+    fn snapshot_config(&self, dir: &Path, name: &str) -> Result<VmConfig> {
+        let mut c = read_config(&dir.join(format!("machine.{CONFIG_EXT}")))?;
+        c.name = name.to_string();
+        Ok(c)
+    }
+
+    /// Returns the machine to the state saved in a snapshot: the changes
+    /// made to its disks since then are dropped. The snapshot is kept.
     pub fn restore_snapshot(&self, vm: &str, snapshot: &str) -> Result<VmConfig> {
         let cfg = self.get(vm)?;
         self.ensure_stopped(&cfg.name)?;
         let info = Self::find_snapshot(&cfg, snapshot)?;
         let dir = self.snapshot_dir(&cfg, info.id);
-        let mut restored = read_config(&dir.join(format!("machine.{CONFIG_EXT}")))?;
-        for disk in &restored.disks {
-            fs::copy(
-                dir.join(format!("slot{}.disk", disk.slot)),
-                self.resolve_disk(&restored, &disk.path),
-            )?;
-        }
-        // The machine resumes where the snapshot was taken, or boots.
-        mirror_file(&dir.join(SNAPSHOT_STATE), &self.saved_state_path(&cfg.name))?;
-        mirror_file(&dir.join(NVRAM), &self.nvram_path(&cfg.name))?;
-        restored.name = cfg.name.clone();
+        let mut restored = self.snapshot_config(&dir, &cfg.name)?;
         restored.uuid = cfg.uuid;
-        restored.snapshots = cfg.snapshots;
+        restored.snapshots = cfg.snapshots.clone();
         restored.validate()?;
-        write_config(&self.config_path(&cfg.name), &restored)?;
-        Ok(restored)
+        let original: Vec<PathBuf> = restored
+            .disks
+            .iter()
+            .map(|d| self.resolve_disk(&restored, &d.path))
+            .collect();
+        let bases: Vec<PathBuf> = restored
+            .disks
+            .iter()
+            .map(|d| self.snapshot_disk(&dir, &restored, d))
+            .collect();
+        let mut diffs = Vec::new();
+        let result = (|| {
+            self.add_diffs(&mut restored, &bases, &mut diffs)?;
+            // The machine resumes where the snapshot was taken, or boots.
+            mirror_file(&dir.join(SNAPSHOT_STATE), &self.saved_state_path(&cfg.name))?;
+            mirror_file(&dir.join(NVRAM), &self.nvram_path(&cfg.name))?;
+            write_config(&self.config_path(&cfg.name), &restored)
+        })();
+        if let Err(e) = result {
+            for d in diffs {
+                let _ = fs::remove_file(d);
+            }
+            return Err(e);
+        }
+        // The images the machine used until now.
+        for d in &cfg.disks {
+            let old = self.resolve_disk(&cfg, &d.path);
+            let r = (|| {
+                // Restoring a snapshot made of copies replaces the disk.
+                let replaced = original.contains(&old)
+                    && !bases.contains(&old)
+                    && self.is_inside(&cfg.name, &old)
+                    && disk::disk_parent(&old)?.is_none()
+                    && self.image_children(&old)?.is_empty()
+                    && self.image_users(&cfg.name, &old)?.is_empty();
+                if replaced {
+                    fs::remove_file(&old)?;
+                    return Ok(());
+                }
+                self.release_image(&cfg.name, old.clone())
+            })();
+            if let Err(e) = r {
+                log::warn!("cannot clean up {}: {e}", old.display());
+            }
+        }
+        self.get(&cfg.name)
     }
 
+    /// Deletes a snapshot, merging the disk images only it needed.
     pub fn delete_snapshot(&self, vm: &str, snapshot: &str) -> Result<()> {
         let mut cfg = self.get(vm)?;
+        self.ensure_stopped(&cfg.name)?;
         let info = Self::find_snapshot(&cfg, snapshot)?;
-        cfg.snapshots.retain(|s| s.id != info.id);
-        self.save(&cfg)?;
         let dir = self.snapshot_dir(&cfg, info.id);
+        let images: Vec<PathBuf> = match self.snapshot_config(&dir, &cfg.name) {
+            Ok(frozen) => frozen
+                .disks
+                .iter()
+                .map(|d| self.snapshot_disk(&dir, &frozen, d))
+                .collect(),
+            Err(e) => {
+                log::warn!("snapshot '{}': {e}", info.name);
+                Vec::new()
+            }
+        };
+        cfg.snapshots.retain(|s| s.id != info.id);
+        write_config(&self.config_path(&cfg.name), &cfg)?;
+        for image in images {
+            if !image.is_file() {
+                continue;
+            }
+            let image = if image.starts_with(&dir) && !self.image_children(&image)?.is_empty() {
+                self.move_out(&cfg.name, &image)?
+            } else {
+                image
+            };
+            self.release_image(&cfg.name, image)?;
+        }
         if dir.exists() {
             fs::remove_dir_all(dir)?;
         }
         Ok(())
     }
+
+    fn is_inside(&self, name: &str, path: &Path) -> bool {
+        match (fs::canonicalize(self.vm_dir(name)), fs::canonicalize(path)) {
+            (Ok(dir), Ok(p)) => p.starts_with(dir),
+            _ => false,
+        }
+    }
+
+    /// Moves an image with children from a snapshot folder to the machine
+    /// folder.
+    fn move_out(&self, name: &str, image: &Path) -> Result<PathBuf> {
+        let ext = match disk::detect_format(image)? {
+            DiskFormat::Raw => "img",
+            DiskFormat::Cbd => "cbd",
+        };
+        let to = self
+            .vm_dir(name)
+            .join(format!("{}.{ext}", unique_stem(Path::new("disk"))));
+        // Both names exist until every child points to the new one.
+        let linked = fs::hard_link(image, &to).is_ok();
+        let children = self.image_children(image)?;
+        if !linked {
+            fs::rename(image, &to)?;
+        }
+        for c in children {
+            CbdDisk::set_parent(&c, &to)?;
+        }
+        if linked {
+            fs::remove_file(image)?;
+        }
+        Ok(to)
+    }
+
+    /// The differential images made directly over `image`, in the folders
+    /// of all machines.
+    fn image_children(&self, image: &Path) -> Result<Vec<PathBuf>> {
+        let Ok(image) = fs::canonicalize(image) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for dir in fs::read_dir(&self.home)? {
+            let dir = dir?.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            for f in fs::read_dir(dir)? {
+                let f = f?.path();
+                if f.extension().is_none_or(|e| e != "cbd") {
+                    continue;
+                }
+                if let Ok(Some(p)) = disk::disk_parent(&f) {
+                    if fs::canonicalize(p).is_ok_and(|p| p == image) {
+                        out.push(f);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The definition files of the machine (its own and its snapshots')
+    /// with a disk on `image`.
+    fn image_users(&self, name: &str, image: &Path) -> Result<Vec<(PathBuf, VmConfig)>> {
+        let image = fs::canonicalize(image)?;
+        let current = read_config(&self.config_path(name))?;
+        let mut files = vec![self.config_path(name)];
+        for s in &current.snapshots {
+            files.push(
+                self.snapshot_dir(&current, s.id)
+                    .join(format!("machine.{CONFIG_EXT}")),
+            );
+        }
+        let mut out = Vec::new();
+        for (i, f) in files.into_iter().enumerate() {
+            let mut c = read_config(&f)?;
+            c.name = name.to_string();
+            let dir = f.parent().unwrap_or(Path::new(""));
+            let uses = c.disks.iter().any(|d| {
+                let p = if i == 0 {
+                    self.resolve_disk(&c, &d.path)
+                } else {
+                    self.snapshot_disk(dir, &c, d)
+                };
+                fs::canonicalize(p).is_ok_and(|p| p == image)
+            });
+            if uses {
+                out.push((f, c));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `image` lost a user: deletes it if nothing needs it any more, or
+    /// merges its only child into it.
+    fn release_image(&self, name: &str, mut image: PathBuf) -> Result<()> {
+        loop {
+            if !image.is_file() || !self.image_users(name, &image)?.is_empty() {
+                return Ok(());
+            }
+            let children = self.image_children(&image)?;
+            match &children[..] {
+                [] => {
+                    // Images that are not differential were attached by the
+                    // user, who may want them back.
+                    let Some(parent) = disk::disk_parent(&image)? else {
+                        return Ok(());
+                    };
+                    if !self.is_inside(name, &image) {
+                        return Ok(());
+                    }
+                    fs::remove_file(&image)?;
+                    image = parent;
+                }
+                [child] if self.is_inside(name, child) => {
+                    disk::merge_into_parent(child)?;
+                    // Both read the same now: everything can move to `image`.
+                    for c in self.image_children(child)? {
+                        CbdDisk::set_parent(&c, &image)?;
+                    }
+                    let gone = fs::canonicalize(child)?;
+                    for (file, mut c) in self.image_users(name, child)? {
+                        for d in &mut c.disks {
+                            let p = if d.path.is_absolute() {
+                                d.path.clone()
+                            } else {
+                                self.vm_dir(name).join(&d.path)
+                            };
+                            if fs::canonicalize(p).is_ok_and(|p| p == gone) {
+                                d.path = match image.strip_prefix(self.vm_dir(name)) {
+                                    Ok(rel) => rel.to_path_buf(),
+                                    Err(_) => image.clone(),
+                                };
+                            }
+                        }
+                        write_config(&file, &c)?;
+                    }
+                    fs::remove_file(child)?;
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Fails if a disk of `cfg` is an image that snapshots depend on:
+    /// writing to it would corrupt them.
+    pub fn check_disks(&self, cfg: &VmConfig) -> Result<()> {
+        for d in &cfg.disks {
+            let path = self.resolve_disk(cfg, &d.path);
+            if !self.image_children(&path)?.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "{} cannot be used directly: snapshots depend on it",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A new file name for an image made from the one at `path`.
+fn unique_stem(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("disk");
+    // Drop the suffix a previous call added.
+    let base = match stem.rsplit_once('-') {
+        Some((b, x)) if x.len() == 8 && x.bytes().all(|c| c.is_ascii_hexdigit()) => b,
+        _ => stem,
+    };
+    let id = Uuid::new_v4().simple().to_string();
+    format!("{base}-{}", &id[..8])
 }
 
 /// Whether `new` differs from `old` in what a saved machine state
@@ -476,8 +779,7 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DiskAttachment;
-    use crate::disk::{DiskFormat, create_disk, open_disk};
+    use crate::disk::{LiveDisk, create_disk, open_disk};
 
     #[test]
     fn old_definitions_keep_their_mac() {
@@ -530,11 +832,13 @@ mod tests {
         fs::write(m.nvram_path("test"), b"vars").unwrap();
         m.take_snapshot("test", "clean", "").unwrap();
         fs::write(m.nvram_path("test"), b"changed").unwrap();
-        open_disk(&disk, false)
+        let mut c = m.get("test").unwrap();
+        let now = m.resolve_disk(&c, &c.disks[0].path);
+        assert_ne!(now, disk);
+        open_disk(&now, false)
             .unwrap()
             .write_sectors(0, &[2; 512])
             .unwrap();
-        let mut c = m.get("test").unwrap();
         c.memory_mb = 256;
         m.save(&c).unwrap();
 
@@ -543,7 +847,8 @@ mod tests {
         assert_eq!(fs::read(m.nvram_path("test")).unwrap(), b"vars");
         assert_eq!(r.snapshots.len(), 1);
         let mut s = [0u8; 512];
-        open_disk(&disk, true)
+        assert!(!now.exists(), "the discarded changes");
+        open_disk(&m.resolve_disk(&r, &r.disks[0].path), true)
             .unwrap()
             .read_sectors(0, &mut s)
             .unwrap();
@@ -552,7 +857,8 @@ mod tests {
         let cl = m.clone_vm("test", "copy").unwrap();
         assert_ne!(cl.uuid, cfg.uuid);
         assert!(cl.snapshots.is_empty());
-        assert!(m.vm_dir("copy").join("test.cbd").is_file());
+        let copy = m.resolve_disk(&cl, &cl.disks[0].path);
+        assert!(disk::disk_parent(&copy).unwrap().is_none(), "standalone");
         assert!(m.nvram_path("copy").is_file());
 
         {
@@ -586,5 +892,126 @@ mod tests {
         assert_eq!(m.list().unwrap().len(), 2);
         m.delete("test").unwrap();
         assert!(matches!(m.get("test"), Err(Error::VmNotFound(_))));
+    }
+
+    fn first_byte(path: &Path, lba: u64) -> u8 {
+        let mut s = [0u8; 512];
+        open_disk(path, true)
+            .unwrap()
+            .read_sectors(lba, &mut s)
+            .unwrap();
+        s[0]
+    }
+
+    fn cbd_files(m: &VmManager, vm: &str) -> usize {
+        fs::read_dir(m.vm_dir(vm))
+            .unwrap()
+            .filter(|f| {
+                let p = f.as_ref().unwrap().path();
+                p.extension().is_some_and(|e| e == "cbd")
+            })
+            .count()
+    }
+
+    /// Snapshots of a disk outside the machine folder, one of them live.
+    #[test]
+    fn snapshot_chains_merge() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let m = VmManager::new(home.path()).unwrap();
+        let base = other.path().join("mine.img");
+        create_disk(&base, 4 << 20, DiskFormat::Raw).unwrap();
+        let mut cfg = m.create(VmConfig::new("vm")).unwrap();
+        cfg.disks.push(DiskAttachment {
+            slot: 0,
+            path: base.clone(),
+        });
+        m.save(&cfg).unwrap();
+        let disk = || {
+            let c = m.get("vm").unwrap();
+            m.resolve_disk(&c, &c.disks[0].path)
+        };
+        let write = |lba: u64, v: u8| {
+            let mut d = open_disk(&disk(), false).unwrap();
+            d.write_sectors(lba, &[v; 512]).unwrap();
+        };
+        write(0, 1);
+        m.take_snapshot("vm", "one", "").unwrap();
+        write(0, 2);
+        // A live snapshot: the machine's handle moves to the new image.
+        let mut live = LiveDisk::new(open_disk(&disk(), false).unwrap());
+        let (info, _) = m.begin_snapshot("vm", "two", "").unwrap();
+        m.finish_snapshot("vm", &info, Some(&vec![(0, live.clone())]))
+            .unwrap();
+        live.write_sectors(0, &[3; 512]).unwrap();
+        drop(live);
+        assert_eq!(first_byte(&disk(), 0), 3);
+        m.take_snapshot("vm", "three", "").unwrap();
+        write(4096, 4);
+        assert_eq!(cbd_files(&m, "vm"), 3);
+
+        // The base must not be written behind the snapshots.
+        cfg.description = "stale".into();
+        assert!(m.save(&cfg).is_err());
+
+        // Deleting the first merges the second one's image into the base.
+        m.delete_snapshot("vm", "one").unwrap();
+        assert_eq!(cbd_files(&m, "vm"), 2);
+        assert_eq!(first_byte(&base, 0), 2);
+        assert_eq!((first_byte(&disk(), 0), first_byte(&disk(), 4096)), (3, 4));
+        // Restoring branches off; the image of "three" stays.
+        m.restore_snapshot("vm", "two").unwrap();
+        assert_eq!((first_byte(&disk(), 0), first_byte(&disk(), 4096)), (2, 0));
+        write(8, 5);
+        m.restore_snapshot("vm", "three").unwrap();
+        assert_eq!((first_byte(&disk(), 0), first_byte(&disk(), 8)), (3, 0));
+        write(8, 6);
+        // Without snapshots the machine is back on its own file.
+        m.delete_snapshot("vm", "two").unwrap();
+        m.delete_snapshot("vm", "three").unwrap();
+        assert_eq!(cbd_files(&m, "vm"), 0);
+        assert_eq!(disk(), base);
+        assert_eq!((first_byte(&base, 0), first_byte(&base, 8)), (3, 6));
+        assert!(m.get("vm").unwrap().snapshots.is_empty());
+    }
+
+    /// Snapshots from before differential images hold copies of the disks.
+    #[test]
+    fn snapshots_with_disk_copies() {
+        let home = tempfile::tempdir().unwrap();
+        let m = VmManager::new(home.path()).unwrap();
+        let mut cfg = m.create(VmConfig::new("vm")).unwrap();
+        let file = m.vm_dir("vm").join("d.cbd");
+        let mut d = create_disk(&file, 4 << 20, DiskFormat::Cbd).unwrap();
+        d.write_sectors(0, &[2; 512]).unwrap();
+        drop(d);
+        cfg.disks.push(DiskAttachment {
+            slot: 0,
+            path: "d.cbd".into(),
+        });
+        m.save(&cfg).unwrap();
+        let (info, state) = m.begin_snapshot("vm", "old", "").unwrap();
+        let dir = state.parent().unwrap().to_path_buf();
+        write_config(&dir.join("machine.cbox"), &cfg).unwrap();
+        let mut d = create_disk(&dir.join("slot0.disk"), 4 << 20, DiskFormat::Cbd).unwrap();
+        d.write_sectors(0, &[1; 512]).unwrap();
+        drop(d);
+        cfg.snapshots.push(info);
+        write_config(&m.config_path("vm"), &cfg).unwrap();
+
+        let r = m.restore_snapshot("vm", "old").unwrap();
+        assert!(!file.exists(), "replaced");
+        let now = m.resolve_disk(&r, &r.disks[0].path);
+        assert_eq!(first_byte(&now, 0), 1);
+        open_disk(&now, false)
+            .unwrap()
+            .write_sectors(1, &[7; 512])
+            .unwrap();
+        m.delete_snapshot("vm", "old").unwrap();
+        assert!(!dir.exists());
+        let c = m.get("vm").unwrap();
+        let now = m.resolve_disk(&c, &c.disks[0].path);
+        assert_eq!((first_byte(&now, 0), first_byte(&now, 1)), (1, 7));
+        assert_eq!(cbd_files(&m, "vm"), 1);
     }
 }

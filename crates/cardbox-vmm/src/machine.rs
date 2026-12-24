@@ -31,7 +31,7 @@ use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
 use crate::net::nat::{self, NatConfig};
 use crate::state::{StateIn, StateOut, StateReader, StateWriter};
 use crate::{Result, VmmError};
-use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
+use cardbox_core::disk::{BlockDevice, LiveDisk, LiveDisks, SECTOR_SIZE, open_disk};
 use cardbox_core::{
     Accel, BootDevice, Firmware, NetAttachment, NicModel, StorageController, VmConfig, VmManager,
 };
@@ -146,8 +146,9 @@ pub enum AfterSave {
 }
 
 /// Runs while the machine is paused after its state was written, before
-/// it resumes (to copy the disk images that go with the state).
-pub type PausedHook = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
+/// it resumes (to freeze the disk images that go with the state). It gets
+/// the disks, to make the machine go on with other images.
+pub type PausedHook = Box<dyn FnOnce(&LiveDisks) -> std::result::Result<(), String> + Send>;
 
 struct SaveRequest {
     path: PathBuf,
@@ -613,16 +614,19 @@ pub struct Machine {
     serial: Serial,
     pm: AcpiPm,
     tablet: TabletHandle,
+    /// The images behind the disks, if opened by [`Machine::from_config`].
+    disks: LiveDisks,
 }
 
 /// Opens the disks attached to a machine (by slot).
-pub fn open_disks(manager: &VmManager, cfg: &VmConfig) -> Result<Vec<(u8, Box<dyn BlockDevice>)>> {
+pub fn open_disks(manager: &VmManager, cfg: &VmConfig) -> Result<LiveDisks> {
+    manager.check_disks(cfg)?;
     cfg.disks
         .iter()
         .map(|d| {
             let path = manager.resolve_disk(cfg, &d.path);
             open_disk(&path, false)
-                .map(|disk| (d.slot, disk))
+                .map(|disk| (d.slot, LiveDisk::new(disk)))
                 .map_err(|e| match e {
                     cardbox_core::Error::Io(io) => {
                         VmmError::NotBootable(format!("{}: {io}", path.display()))
@@ -999,6 +1003,7 @@ impl Machine {
             serial,
             pm,
             tablet,
+            disks: Vec::new(),
         })
     }
 
@@ -1025,7 +1030,13 @@ impl Machine {
             }
             None => None,
         };
-        Self::new(cfg, disks, cdrom, opts)
+        let attached = disks
+            .iter()
+            .map(|(slot, d)| (*slot, Box::new(d.clone()) as Box<dyn BlockDevice>))
+            .collect();
+        let mut machine = Self::new(cfg, attached, cdrom, opts)?;
+        machine.disks = disks;
+        Ok(machine)
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -1213,7 +1224,7 @@ impl Machine {
                 started.elapsed().as_secs_f64()
             );
             if let Some(hook) = hook {
-                hook().map_err(VmmError::State)?;
+                hook(&self.disks).map_err(VmmError::State)?;
             }
             Ok(())
         })();

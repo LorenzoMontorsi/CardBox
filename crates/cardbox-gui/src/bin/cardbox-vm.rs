@@ -91,7 +91,7 @@ fn machine_thread(
     input: SerialInput,
 ) {
     let result = (|| -> Result<String> {
-        let cfg = manager.get(&name)?;
+        let mut cfg = manager.get(&name)?;
         let _lock = manager.lock(&cfg.name)?;
         loop {
             let mut opts = MachineOptions::new(Box::new(std::io::stdout()));
@@ -145,6 +145,8 @@ fn machine_thread(
             match report.reason {
                 StopReason::Reset if !host_stop => {
                     eprintln!("[cardbox] restarting '{}'", cfg.name);
+                    // A snapshot may have changed the disk images.
+                    cfg = manager.get(&name)?;
                     continue;
                 }
                 StopReason::Saved => return Ok("SAVED".into()),
@@ -432,8 +434,9 @@ impl KeyboardState {
     }
 }
 
-/// Snapshot of the running machine, named "Snapshot N": its state and a
-/// copy of its disks, taken while it is paused. Returns the name.
+/// Snapshot of the running machine, named "Snapshot N": its state is
+/// written while it is paused, then it goes on with new differential
+/// disks. Returns the name.
 fn live_snapshot(stop: &StopHandle, home: &std::path::Path, vm: &str) -> Result<String> {
     let manager = VmManager::new(home)?;
     let taken: HashSet<String> = manager
@@ -449,9 +452,9 @@ fn live_snapshot(stop: &StopHandle, home: &std::path::Path, vm: &str) -> Result<
     let (mut info, state) = manager.begin_snapshot(vm, &name, "")?;
     info.running = true;
     let (home, vm_name, done) = (home.to_path_buf(), vm.to_string(), info.clone());
-    let hook: PausedHook = Box::new(move || {
+    let hook: PausedHook = Box::new(move |disks| {
         let m = VmManager::new(home).map_err(|e| e.to_string())?;
-        m.finish_snapshot(&vm_name, &done)
+        m.finish_snapshot(&vm_name, &done, Some(disks))
             .map_err(|e| e.to_string())
     });
     let r = stop

@@ -837,6 +837,9 @@ fn run(cli: Cli) -> Result<i32> {
                     img.sector_count()
                 );
                 println!("Host usage:   {}", human(img.allocated_bytes()));
+                if let Some(parent) = disk::disk_parent(&path)? {
+                    println!("Differential: over {}", parent.display());
+                }
             }
             DiskCmd::Convert { src, dst, format } => {
                 disk::convert_disk(&src, &dst, format)?;
@@ -883,7 +886,7 @@ struct StartOptions {
 type SharedStop = std::sync::Arc<std::sync::Mutex<Option<cardbox_vmm::StopHandle>>>;
 
 fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
-    let cfg = manager.get(vm)?;
+    let mut cfg = manager.get(vm)?;
     let _lock = manager.lock(&cfg.name)?;
     let input: cardbox_vmm::SerialInput = Default::default();
     if !o.no_input {
@@ -1094,6 +1097,8 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
         return Ok(match report.reason {
             StopReason::Reset if !quit.load(std::sync::atomic::Ordering::SeqCst) => {
                 eprintln!("[cardbox] restarting '{}'", cfg.name);
+                // A snapshot may have changed the disk images.
+                cfg = manager.get(&cfg.name)?;
                 continue;
             }
             StopReason::GuestExit(c) => c as i32,
@@ -1103,8 +1108,8 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
     }
 }
 
-/// Snapshot of the running machine: its state and a copy of its disks,
-/// taken while it is paused.
+/// Snapshot of the running machine: its state is written while it is
+/// paused, then it goes on with new differential disks.
 fn live_snapshot(
     stop: &cardbox_vmm::StopHandle,
     home: &std::path::Path,
@@ -1115,9 +1120,9 @@ fn live_snapshot(
     let (mut info, state) = manager.begin_snapshot(vm, name, "")?;
     info.running = true;
     let (home, vm_name, done) = (home.to_path_buf(), vm.to_string(), info.clone());
-    let hook: PausedHook = Box::new(move || {
+    let hook: PausedHook = Box::new(move |disks| {
         let m = VmManager::new(home).map_err(|e| e.to_string())?;
-        m.finish_snapshot(&vm_name, &done)
+        m.finish_snapshot(&vm_name, &done, Some(disks))
             .map_err(|e| e.to_string())
     });
     let r = stop

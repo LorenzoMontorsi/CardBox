@@ -853,6 +853,10 @@ fn main() -> Result<()> {
             }
             if !ended.is_empty() || backend_changed {
                 st.reload(&ui, None);
+                // The machine may have changed its disks (live snapshots).
+                if !ended.is_empty() && !ui.global::<Settings>().get_dirty() {
+                    st.on_selected(&ui);
+                }
             }
             if let Some(msg) = ended.last() {
                 status(&ui, msg, false);

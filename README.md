@@ -58,6 +58,10 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - **CBD** (`.cbd`, CardBox Disk): allocazione dinamica a blocchi da 1 MiB, simile a VDI;
   occupa spazio solo per i blocchi scritti. `cardbox disk convert` converte tra i due formati.
 
+  Le immagini **differenziali** registrano solo le modifiche rispetto a un'altra immagine:
+  uno snapshot congela il disco e la macchina prosegue su un nuovo file differenziale (senza
+  copiare nulla); eliminandolo i file vengono riuniti.
+
 ## Compilazione
 
 ```sh
@@ -110,7 +114,7 @@ cardbox nic Ubuntu --adapter 2 --intnet lab       # rete interna 'lab' tra macch
 cardbox nic Ubuntu --adapter 3 --attach off      # nat | internal | none | off; --mac random
 cardbox cdrom Ubuntu --eject
 cardbox attach Ubuntu ./altro.cbd --slot 1      # 0, 1 o 3 (il 2 è il CD/DVD)
-cardbox snapshot Ubuntu take pulito
+cardbox snapshot Ubuntu take pulito               # immediato: usa dischi differenziali
 cardbox snapshot Ubuntu restore pulito
 cardbox start Ubuntu --save-after 120             # salva lo stato: il prossimo start riprende da lì
 cardbox start Ubuntu --snapshot-after 60:acceso   # snapshot della macchina accesa
@@ -153,7 +157,7 @@ della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
 naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 "Arresta" della finestra). Con "Salva stato" la macchina si ferma e riprende
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
-Prossimi passi: dischi differenziali e le ultime rifiniture della fase 3.
+Prossimi passi: le ultime rifiniture della fase 3.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

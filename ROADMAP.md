@@ -79,8 +79,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    finestra della VM, ripresa automatica all'avvio, "Scarta stato" nel manager
 9. ✅ UEFI a 64 bit (OVMF) per macchina: flash CFI con variabili persistenti (anche in
    snapshot e cloni), funzione PIIX4 PM, ordine di avvio via fw_cfg per IDE, SATA e virtio
-10. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- Dischi differenziali (snapshot a caldo senza copiare i dischi durante la pausa)
+10. ✅ Dischi differenziali: snapshot senza copie (anche a macchina accesa), catene,
+   fusione quando si elimina uno snapshot
+11. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio moderno (1.0, MSI-X), multiqueue, audio
 - Secure Boot e TPM (servono a Windows 11)
 
