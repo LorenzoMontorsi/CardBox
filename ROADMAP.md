@@ -67,8 +67,10 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    (4 schede, NAT/non connessa, MAC, inoltro delle porte), USB (tablet), porta seriale
 2. ✅ Scheda di rete Intel e1000 (82540EM, checksum offload, TSO) e NAT in modalità utente
    (ARP, DHCP, DNS con il resolver dell'host, TCP con smoltcp, UDP, ping del gateway, inoltro delle porte)
-3. ⏳ Ping verso Internet, rete con bridge/host-only
-- Più vCPU (SMP), virtio-net, audio
+3. ✅ Più vCPU (SMP): un thread per processore, avvio delle AP via INIT/SIPI nell'APIC
+   dell'hypervisor, topologia CPUID per ogni vCPU, MADT e processori ACPI
+4. ⏳ Ping verso Internet, rete con bridge/host-only
+- virtio-net, audio
 - Controller AHCI/virtio-blk, dischi più veloci
 - Snapshot "a caldo" (stato della RAM e dei dispositivi)
 - UEFI (OVMF)

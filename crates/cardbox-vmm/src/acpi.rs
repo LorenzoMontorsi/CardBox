@@ -27,6 +27,8 @@ pub struct AcpiConfig {
     pub low_ram_end: u64,
     /// The guest has a local APIC and an I/O APIC (adds the MADT).
     pub apic: bool,
+    /// Processors (APIC IDs 0 to cpus-1).
+    pub cpus: u8,
 }
 
 /// Adds the ACPI tables and their loader script to `fw`.
@@ -40,7 +42,7 @@ pub fn install(fw: &mut FwCfg, cfg: &AcpiConfig) {
     b.pointer(fadt_off + 140, 8, dsdt); // X_DSDT
     let mut entries = vec![fadt_off];
     if cfg.apic {
-        entries.push(b.add_table(&madt(), 16));
+        entries.push(b.add_table(&madt(cfg.cpus), 16));
     }
     let mut rsdt = header(b"RSDT", 1);
     for _ in &entries {
@@ -231,11 +233,14 @@ fn fadt() -> Vec<u8> {
     f
 }
 
-fn madt() -> Vec<u8> {
+fn madt(cpus: u8) -> Vec<u8> {
     let mut m = header(b"APIC", 1);
     m.extend_from_slice(&0xFEE0_0000u32.to_le_bytes());
     m.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT: 8259s present
-    m.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]); // local APIC 0, enabled
+    for i in 0..cpus.max(1) {
+        // Local APIC: processor UID i, APIC ID i, enabled.
+        m.extend_from_slice(&[0, 8, i, i, 1, 0, 0, 0]);
+    }
     m.extend_from_slice(&[1, 12, 0, 0]); // I/O APIC id 0
     m.extend_from_slice(&(IOAPIC_BASE as u32).to_le_bytes());
     m.extend_from_slice(&0u32.to_le_bytes()); // GSI base
@@ -311,8 +316,21 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
         ]
         .concat(),
     );
+    // Processor devices, matched to the MADT by _UID.
+    let cpus: Vec<u8> = (0..cfg.cpus.max(1))
+        .flat_map(|i| {
+            device(
+                &format!("C{i:03X}"),
+                &[
+                    name("_HID", &string("ACPI0007")),
+                    name("_UID", &int(i as u64)),
+                ]
+                .concat(),
+            )
+        })
+        .collect();
     let body = [
-        scope_root("_SB_", &pci0),
+        scope_root("_SB_", &[pci0, cpus].concat()),
         // \_S5: SLP_TYPa, SLP_TYPb.
         name(
             "_S5_",
@@ -370,6 +388,10 @@ mod aml {
             0x1_0000..=0xFFFF_FFFF => [&[0x0C][..], &(v as u32).to_le_bytes()].concat(),
             _ => [&[0x0E][..], &v.to_le_bytes()].concat(),
         }
+    }
+
+    pub fn string(v: &str) -> Vec<u8> {
+        [&[0x0D][..], v.as_bytes(), &[0]].concat()
     }
 
     pub fn name(n: &str, value: &[u8]) -> Vec<u8> {
@@ -482,6 +504,7 @@ mod tests {
             &AcpiConfig {
                 low_ram_end: 64 << 20,
                 apic: true,
+                cpus: 4,
             },
         );
         let file = |n: &str| fw.file(n).unwrap().to_vec();
@@ -535,6 +558,17 @@ mod tests {
             .map(|p| &table(u32::from_le_bytes(p.try_into().unwrap()) as u64 - tables_at)[..4])
             .collect();
         assert_eq!(sigs, [b"FACP", b"APIC"]);
+        let madt_at = u32::from_le_bytes(r[40..44].try_into().unwrap()) as u64 - tables_at;
+        let madt = table(madt_at);
+        let mut at = 44;
+        let mut ids = Vec::new();
+        while at < madt.len() {
+            if madt[at] == 0 {
+                ids.push(madt[at + 3]);
+            }
+            at += madt[at + 1] as usize;
+        }
+        assert_eq!(ids, [0, 1, 2, 3]);
         let fadt_at = u32::from_le_bytes(r[36..40].try_into().unwrap()) as u64 - tables_at;
         let fadt = table(fadt_at);
         assert_eq!(sum(fadt), 0);

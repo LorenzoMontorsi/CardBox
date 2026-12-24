@@ -15,6 +15,7 @@ use crate::{Result, VmmError};
 use kvm_bindings::{kvm_regs, kvm_segment, kvm_userspace_memory_region};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 /// Signal used to knock the vCPU thread out of KVM_RUN.
@@ -47,16 +48,47 @@ pub fn probe() -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub struct KvmVcpu {
-    vcpu: VcpuFd,
+/// The VM, shared by its vCPUs.
+struct KvmVm {
     vm: Arc<VmFd>,
-    /// The kernel emulates the local APIC (split irqchip).
-    apic: bool,
     _kvm: Kvm,
     mem: Arc<GuestMemory>,
     /// Where each memory region (slot) is mapped in the VM.
-    mapped: Vec<Option<u64>>,
-    mem_generation: u64,
+    mapped: Mutex<Vec<Option<u64>>>,
+    mem_generation: AtomicU64,
+}
+
+impl KvmVm {
+    /// Follows movable regions (PCI BARs) the guest has moved.
+    fn sync_memory(&self) -> Result<()> {
+        let generation = self.mem.generation();
+        if generation == self.mem_generation.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut mapped = self.mapped.lock().unwrap();
+        for (slot, r) in self.mem.regions().iter().enumerate() {
+            let now = r.gpa();
+            if now == mapped[slot] {
+                continue;
+            }
+            if let Some(old) = mapped[slot].take() {
+                set_slot(&self.vm, slot, r, old, 0)?;
+            }
+            if let Some(gpa) = now {
+                set_slot(&self.vm, slot, r, gpa, r.size)?;
+                mapped[slot] = Some(gpa);
+            }
+        }
+        self.mem_generation.store(generation, Ordering::Release);
+        Ok(())
+    }
+}
+
+pub struct KvmVcpu {
+    vcpu: VcpuFd,
+    vm: Arc<KvmVm>,
+    /// The kernel emulates the local APIC (split irqchip).
+    apic: bool,
     /// pthread_t of the thread inside `run`, or 0. Locked while signalling
     /// so the thread cannot leave `run` (and possibly exit) mid-kick.
     thread: Arc<Mutex<u64>>,
@@ -95,7 +127,9 @@ enum Event {
 }
 
 impl KvmVcpu {
-    pub fn new(mem: Arc<GuestMemory>) -> Result<Self> {
+    /// Creates the VM and `count` vCPUs (one without the in-kernel local
+    /// APIC, which multiprocessing needs).
+    pub fn create(mem: Arc<GuestMemory>, count: u32) -> Result<Vec<Self>> {
         probe().map_err(VmmError::HwUnavailable)?;
         let kvm = Kvm::new().map_err(|e| err("open /dev/kvm", e))?;
         let vm = kvm.create_vm().map_err(|e| err("KVM_CREATE_VM", e))?;
@@ -118,53 +152,79 @@ impl KvmVcpu {
             }
         };
         log::debug!("KVM in-kernel local APIC: {apic}");
+        let count = if apic {
+            count.clamp(1, kvm.get_nr_vcpus().max(1) as u32)
+        } else {
+            if count > 1 {
+                log::warn!("no local APIC: running 1 vCPU instead of {count}");
+            }
+            1
+        };
         for (slot, r) in mem.regions().iter().enumerate() {
             if let Some(gpa) = r.gpa() {
                 set_slot(&vm, slot, r, gpa, r.size)?;
             }
         }
-        let vcpu = vm.create_vcpu(0).map_err(|e| err("KVM_CREATE_VCPU", e))?;
-        // Expose what KVM supports, minus x2APIC, TSC deadline and
-        // MONITOR/MWAIT (and the local APIC without split irqchip); a
-        // single core with APIC ID 0.
-        let mut cpuid = kvm
+        let supported = kvm
             .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| err("KVM_GET_SUPPORTED_CPUID", e))?;
-        for e in cpuid.as_mut_slice() {
-            if e.function == 1 {
-                e.ecx &= !(1 << 3 | 1 << 21 | 1 << 24);
-                e.edx &= !(1 << 28);
-                if !apic {
-                    e.edx &= !(1 << 9);
-                }
-                e.ebx = (e.ebx & 0x0000_FFFF) | 1 << 16;
-            }
-        }
-        vcpu.set_cpuid2(&cpuid)
-            .map_err(|e| err("KVM_SET_CPUID2", e))?;
-        if !apic {
-            // KVM derives CPUID.1:EDX.APIC from the APIC base MSR, which
-            // comes out of reset enabled: disable it (keep the BSP flag).
-            const MSR_IA32_APICBASE: u32 = 0x1B;
-            let msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
-                index: MSR_IA32_APICBASE,
-                data: 0xFEE0_0000 | 1 << 8,
-                ..Default::default()
-            }])
-            .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
-            vcpu.set_msrs(&msrs).map_err(|e| err("KVM_SET_MSRS", e))?;
-        }
-        install_kick_handler();
-        Ok(KvmVcpu {
-            vcpu,
+        let shared = Arc::new(KvmVm {
             vm: Arc::new(vm),
-            apic,
             _kvm: kvm,
-            mapped: mem.regions().iter().map(|r| r.gpa()).collect(),
-            mem_generation: mem.generation(),
+            mapped: Mutex::new(mem.regions().iter().map(|r| r.gpa()).collect()),
+            mem_generation: AtomicU64::new(mem.generation()),
             mem,
-            thread: Arc::new(Mutex::new(0)),
-        })
+        });
+        install_kick_handler();
+        let mut vcpus = Vec::new();
+        for id in 0..count {
+            // vCPU 0 is the bootstrap processor; the others wait for
+            // INIT/SIPI in the in-kernel local APIC.
+            let vcpu = shared
+                .vm
+                .create_vcpu(id as u64)
+                .map_err(|e| err("KVM_CREATE_VCPU", e))?;
+            // Expose what KVM supports, minus x2APIC, TSC deadline and
+            // MONITOR/MWAIT (and the local APIC without split irqchip),
+            // with this vCPU's place in the topology.
+            let mut cpuid = supported.clone();
+            for e in cpuid.as_mut_slice() {
+                if e.function == 1 {
+                    e.ecx &= !(1 << 3 | 1 << 21 | 1 << 24);
+                    if !apic {
+                        e.edx &= !(1 << 9);
+                    }
+                }
+                [e.eax, e.ebx, e.ecx, e.edx] = crate::cpu::cpuid_topology(
+                    e.function,
+                    e.index,
+                    id,
+                    count,
+                    [e.eax, e.ebx, e.ecx, e.edx],
+                );
+            }
+            vcpu.set_cpuid2(&cpuid)
+                .map_err(|e| err("KVM_SET_CPUID2", e))?;
+            if !apic {
+                // KVM derives CPUID.1:EDX.APIC from the APIC base MSR, which
+                // comes out of reset enabled: disable it (keep the BSP flag).
+                const MSR_IA32_APICBASE: u32 = 0x1B;
+                let msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+                    index: MSR_IA32_APICBASE,
+                    data: 0xFEE0_0000 | 1 << 8,
+                    ..Default::default()
+                }])
+                .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
+                vcpu.set_msrs(&msrs).map_err(|e| err("KVM_SET_MSRS", e))?;
+            }
+            vcpus.push(KvmVcpu {
+                vcpu,
+                vm: shared.clone(),
+                apic,
+                thread: Arc::new(Mutex::new(0)),
+            });
+        }
+        Ok(vcpus)
     }
 
     fn next_event(&mut self) -> Result<Event> {
@@ -193,30 +253,6 @@ impl KvmVcpu {
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Event::Interrupted,
             Err(e) => return Err(err("KVM_RUN", e)),
         })
-    }
-
-    /// Follows movable regions (PCI BARs) the guest has moved.
-    fn sync_memory(&mut self) -> Result<()> {
-        let generation = self.mem.generation();
-        if generation == self.mem_generation {
-            return Ok(());
-        }
-        self.mem_generation = generation;
-        let mem = self.mem.clone();
-        for (slot, r) in mem.regions().iter().enumerate() {
-            let now = r.gpa();
-            if now == self.mapped[slot] {
-                continue;
-            }
-            if let Some(old) = self.mapped[slot].take() {
-                set_slot(&self.vm, slot, r, old, 0)?;
-            }
-            if let Some(gpa) = now {
-                set_slot(&self.vm, slot, r, gpa, r.size)?;
-                self.mapped[slot] = Some(gpa);
-            }
-        }
-        Ok(())
     }
 
     /// Element size of the current I/O exit (string I/O moves several).
@@ -253,7 +289,7 @@ impl KvmVcpu {
             if io.should_stop() {
                 return Ok(CpuExit::StopRequested);
             }
-            self.sync_memory()?;
+            self.vm.sync_memory()?;
             self.inject_interrupt(io);
             match self.next_event()? {
                 Event::In { port, len } => {
@@ -368,7 +404,7 @@ impl Vcpu for KvmVcpu {
     fn apic_sink(&self) -> Option<ApicSink> {
         self.apic.then(|| {
             Arc::new(KvmLapic {
-                vm: self.vm.clone(),
+                vm: self.vm.vm.clone(),
                 routes: Mutex::new([None; PINS]),
             }) as ApicSink
         })

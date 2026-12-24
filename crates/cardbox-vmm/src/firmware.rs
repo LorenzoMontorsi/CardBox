@@ -45,7 +45,7 @@ pub fn vga_font() -> Option<&'static [u8]> {
 
 /// fw_cfg contents for SeaBIOS.
 pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool, acpi: &AcpiConfig) -> FwCfg {
-    let mut f = FwCfg::new(ram_bytes, 1);
+    let mut f = FwCfg::new(ram_bytes, acpi.cpus.max(1) as u16);
     crate::acpi::install(&mut f, acpi);
     // The option ROM of the PCI VGA, found by SeaBIOS by vendor/device.
     f.add_file("pci1234,1111.rom", VGABIOS.to_vec());

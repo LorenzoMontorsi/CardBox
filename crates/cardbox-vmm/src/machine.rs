@@ -1,7 +1,7 @@
 //! A virtual PC: RAM, firmware, chipset, devices and one vCPU.
 
 use crate::acpi::{self, AcpiConfig};
-use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpu, hardware_backend_status};
+use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpus, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
 use crate::devices::acpi_pm::{AcpiPm, PM_BASE, PM_LEN};
 use crate::devices::ata::{
@@ -262,11 +262,14 @@ struct StopFlags {
     reset: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
     keyboard: I8042,
+    /// One vCPU stopped: the others must stop too.
+    halt_all: Arc<AtomicBool>,
 }
 
 impl StopFlags {
     fn any(&self) -> bool {
-        self.power_off.load(Ordering::SeqCst)
+        self.halt_all.load(Ordering::SeqCst)
+            || self.power_off.load(Ordering::SeqCst)
             || self.guest_off.load(Ordering::SeqCst)
             || self.reset.load(Ordering::SeqCst)
             || self.exit_code.load(Ordering::SeqCst) >= 0
@@ -282,9 +285,9 @@ struct MmioRange {
     dev: Box<dyn MmioDevice>,
 }
 
+/// The devices, shared by the vCPU threads.
 struct Monitor {
     bus: IoBus,
-    flags: StopFlags,
     chipset: ChipsetHandle,
     vga: Vga,
     mmio: Vec<MmioRange>,
@@ -301,7 +304,7 @@ impl Monitor {
     }
 }
 
-impl IoHandler for Monitor {
+impl Monitor {
     fn io_in(&mut self, port: u16, size: u8) -> u32 {
         let v = self.bus.read(port, size);
         log::trace!("in  {port:#06x}/{size} -> {v:#x}");
@@ -365,17 +368,63 @@ impl IoHandler for Monitor {
             log::debug!("MMIO write at {addr:#x} ({data:02x?}): no device");
         }
     }
+}
+
+/// What one vCPU thread sees: the shared devices, behind a lock taken
+/// only for device accesses, and the interrupt controllers. The PIC
+/// output goes to the bootstrap processor only.
+struct CpuIo {
+    monitor: Arc<Mutex<Monitor>>,
+    flags: StopFlags,
+    chipset: ChipsetHandle,
+    bsp: bool,
+}
+
+impl CpuIo {
+    fn monitor(&self) -> std::sync::MutexGuard<'_, Monitor> {
+        self.monitor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl IoHandler for CpuIo {
+    fn io_in(&mut self, port: u16, size: u8) -> u32 {
+        self.monitor().io_in(port, size)
+    }
+
+    fn io_out(&mut self, port: u16, size: u8, value: u32) {
+        self.monitor().io_out(port, size, value)
+    }
+
+    fn io_in_bulk(&mut self, port: u16, size: u8, out: &mut [u8]) {
+        self.monitor().io_in_bulk(port, size, out)
+    }
+
+    fn io_out_bulk(&mut self, port: u16, size: u8, data: &[u8]) {
+        self.monitor().io_out_bulk(port, size, data)
+    }
+
+    fn mmio_read(&mut self, addr: u64, data: &mut [u8]) {
+        self.monitor().mmio_read(addr, data)
+    }
+
+    fn mmio_write(&mut self, addr: u64, data: &[u8]) {
+        self.monitor().mmio_write(addr, data)
+    }
 
     fn should_stop(&self) -> bool {
         self.flags.any()
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.chipset.interrupt_pending()
+        self.bsp && self.chipset.interrupt_pending()
     }
 
     fn acknowledge_interrupt(&mut self) -> Option<u8> {
-        self.chipset.acknowledge()
+        if self.bsp {
+            self.chipset.acknowledge()
+        } else {
+            None
+        }
     }
 
     fn apic_eoi(&mut self, vector: u8) {
@@ -424,8 +473,11 @@ fn ioapic_offset(addr: u64) -> Option<u64> {
 
 pub struct Machine {
     mem: Arc<GuestMemory>,
-    vcpu: Box<dyn Vcpu>,
-    monitor: Monitor,
+    /// The bootstrap processor first.
+    vcpus: Vec<Box<dyn Vcpu>>,
+    monitor: Arc<Mutex<Monitor>>,
+    flags: StopFlags,
+    chipset: ChipsetHandle,
     running: Arc<AtomicBool>,
     vga: Vga,
     firmware: Firmware,
@@ -477,9 +529,6 @@ impl Machine {
         opts: MachineOptions,
     ) -> Result<Self> {
         cfg.validate()?;
-        if cfg.cpus > 1 {
-            log::warn!("{} vCPUs requested; this version runs 1", cfg.cpus);
-        }
         let accel = opts.accel.unwrap_or(cfg.accel);
         let firmware = resolve_firmware(opts.firmware.unwrap_or(cfg.firmware), accel);
         let mut mem = GuestMemory::new(cfg.memory_mb)?;
@@ -519,9 +568,12 @@ impl Machine {
         let vram_size = (cfg.display.vram_mb.clamp(1, 256) << 20).next_power_of_two();
         let vram = mem.add_movable(vram_size as u64)?;
         let mem = Arc::new(mem);
-        let mut vcpu = create_vcpu(accel, mem.clone())?;
-        vcpu.set_boot_state(&boot)?;
-        let apic_sink = vcpu.apic_sink();
+        let mut vcpus = create_vcpus(accel, mem.clone(), cfg.cpus.clamp(1, 64))?;
+        let cpus = vcpus.len() as u8;
+        // The bootstrap processor starts at the reset vector; the others
+        // wait for the startup IPIs the firmware sends.
+        vcpus[0].set_boot_state(&boot)?;
+        let apic_sink = vcpus[0].apic_sink();
 
         let chipset = ChipsetHandle::new();
         let keyboard = I8042::new(chipset.clone());
@@ -532,6 +584,7 @@ impl Machine {
             reset: Arc::new(AtomicBool::new(false)),
             exit_code: Arc::new(AtomicI32::new(-1)),
             keyboard: keyboard.clone(),
+            halt_all: Arc::new(AtomicBool::new(false)),
         };
 
         let mut bus = IoBus::new();
@@ -544,7 +597,7 @@ impl Machine {
         let high = mem.ram_bytes() - mem.low_ram_bytes();
         cmos.set_memory(mem.low_ram_bytes(), high);
         cmos.set(0x14, 0x06); // equipment: FPU, PS/2 mouse, EGA/VGA
-        cmos.set(0x5F, 0); // CPUs - 1
+        cmos.set(0x5F, cpus - 1);
         // Boot order for SeaBIOS: nibbles 1=floppy 2=hdd 3=cdrom.
         let has_cd = cdrom.is_some();
         let order = boot_order_nibbles(&cfg.boot_order);
@@ -575,6 +628,7 @@ impl Machine {
             let acpi = AcpiConfig {
                 low_ram_end: mem.low_ram_bytes(),
                 apic: apic_sink.is_some(),
+                cpus,
             };
             let id = bus.add(Box::new(firmware::fw_cfg(mem.ram_bytes(), has_cd, &acpi)));
             bus.map(id, fwcfg::SELECTOR_PORT, 2);
@@ -703,25 +757,26 @@ impl Machine {
             chipset.attach_ioapic(sink);
         }
         log::info!(
-            "machine '{}' ready: {} MB RAM (high {} MB at {:#x}), firmware {firmware}, backend {}",
+            "machine '{}' ready: {cpus} vCPU, {} MB RAM (high {} MB at {:#x}), firmware {firmware}, backend {}",
             cfg.name,
             cfg.memory_mb,
             high >> 20,
             HIGH_RAM_BASE,
-            vcpu.backend_name()
+            vcpus[0].backend_name()
         );
 
         Ok(Machine {
             mem,
-            vcpu,
-            monitor: Monitor {
+            vcpus,
+            monitor: Arc::new(Mutex::new(Monitor {
                 bus,
-                flags,
-                chipset,
+                chipset: chipset.clone(),
                 vga: vga.clone(),
                 mmio,
                 mmio_warned: 0,
-            },
+            })),
+            flags,
+            chipset,
             running: Arc::new(AtomicBool::new(false)),
             vga,
             firmware,
@@ -748,7 +803,23 @@ impl Machine {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        self.vcpu.backend_name()
+        self.vcpus[0].backend_name()
+    }
+
+    /// Processors the machine runs (fewer than configured where the
+    /// backend cannot run more).
+    pub fn cpu_count(&self) -> usize {
+        self.vcpus.len()
+    }
+
+    /// Kicks every vCPU back to the monitor.
+    fn kick_all(&self) -> Kicker {
+        let kickers: Vec<Kicker> = self.vcpus.iter().map(|v| v.kicker()).collect();
+        Arc::new(move || {
+            for k in &kickers {
+                k();
+            }
+        })
     }
 
     pub fn firmware(&self) -> Firmware {
@@ -757,11 +828,11 @@ impl Machine {
 
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
-            power_off: self.monitor.flags.power_off.clone(),
+            power_off: self.flags.power_off.clone(),
             pm: self.pm.clone(),
             running: self.running.clone(),
-            kicker: self.vcpu.kicker(),
-            chipset: self.monitor.chipset.clone(),
+            kicker: self.kick_all(),
+            chipset: self.chipset.clone(),
         }
     }
 
@@ -774,13 +845,13 @@ impl Machine {
 
     /// Keyboard input (set-1 scan codes).
     pub fn keyboard(&self) -> I8042 {
-        self.monitor.flags.keyboard.clone()
+        self.flags.keyboard.clone()
     }
 
     pub fn pointer(&self) -> Pointer {
         Pointer {
             tablet: self.tablet.clone(),
-            mouse: self.monitor.flags.keyboard.clone(),
+            mouse: self.flags.keyboard.clone(),
             display: self.display(),
             last: Default::default(),
         }
@@ -792,8 +863,9 @@ impl Machine {
     fn start_ticker(&self) -> (Arc<AtomicBool>, JoinHandle<()>) {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let chipset = self.monitor.chipset.clone();
-        let kicker = self.vcpu.kicker();
+        let chipset = self.chipset.clone();
+        // PIC interrupts go to the bootstrap processor.
+        let kicker = self.vcpus[0].kicker();
         let serial = self.serial.clone();
         let handle = std::thread::Builder::new()
             .name("cardbox-timer".into())
@@ -812,19 +884,85 @@ impl Machine {
         (stop, handle)
     }
 
+    /// Runs every vCPU, the bootstrap processor on this thread, until one
+    /// stops; then stops the others. Returns the exit that ended the run.
+    fn run_vcpus(&mut self) -> Result<CpuExit> {
+        let kick_all = self.kick_all();
+        let io = |bsp| CpuIo {
+            monitor: self.monitor.clone(),
+            flags: self.flags.clone(),
+            chipset: self.chipset.clone(),
+            bsp,
+        };
+        let mut bsp_io = io(true);
+        let ap_ios: Vec<CpuIo> = (1..self.vcpus.len()).map(|_| io(false)).collect();
+        let halt_all = self.flags.halt_all.clone();
+        halt_all.store(false, Ordering::SeqCst);
+        let (bsp, aps) = self.vcpus.split_first_mut().expect("at least one vCPU");
+        let (first, others) = std::thread::scope(|sc| {
+            let handles: Vec<_> = aps
+                .iter_mut()
+                .zip(ap_ios)
+                .enumerate()
+                .map(|(i, (vcpu, mut io))| {
+                    let halt_all = halt_all.clone();
+                    let kick_all = kick_all.clone();
+                    std::thread::Builder::new()
+                        .name(format!("cardbox-vcpu{}", i + 1))
+                        .spawn_scoped(sc, move || {
+                            let r = vcpu.run(&mut io);
+                            halt_all.store(true, Ordering::SeqCst);
+                            kick_all();
+                            r
+                        })
+                        .expect("cannot start a vCPU thread")
+                })
+                .collect();
+            let first = bsp.run(&mut bsp_io);
+            halt_all.store(true, Ordering::SeqCst);
+            // A kick can land just before a vCPU enters the guest: repeat
+            // until all have returned.
+            while !handles.iter().all(|h| h.is_finished()) {
+                kick_all();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let others: Vec<Result<CpuExit>> = handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(VmmError::Backend("vCPU thread panicked".into())))
+                })
+                .collect();
+            (first, others)
+        });
+        halt_all.store(false, Ordering::SeqCst);
+        // The exit that ended the run: an error, else whatever was not just
+        // the stop request the others received.
+        let all = std::iter::once(first).chain(others).collect::<Vec<_>>();
+        if let Some(e) = all.iter().position(|r| r.is_err()) {
+            return all.into_iter().nth(e).unwrap();
+        }
+        let exits: Vec<CpuExit> = all.into_iter().map(|r| r.unwrap()).collect();
+        Ok(exits
+            .iter()
+            .find(|e| **e != CpuExit::StopRequested)
+            .cloned()
+            .unwrap_or(CpuExit::StopRequested))
+    }
+
     /// Runs the guest until it stops. Blocks the calling thread.
     pub fn run(&mut self) -> Result<RunReport> {
         let start = Instant::now();
         let _timer_resolution = TimerResolution::fine();
         self.running.store(true, Ordering::SeqCst);
         let (ticker_stop, ticker) = self.start_ticker();
-        let result = self.vcpu.run(&mut self.monitor);
+        let result = self.run_vcpus();
         ticker_stop.store(true, Ordering::SeqCst);
-        self.monitor.chipset.notify();
+        self.chipset.notify();
         let _ = ticker.join();
         self.running.store(false, Ordering::SeqCst);
         let exit = result?;
-        let flags = &self.monitor.flags;
+        let flags = &self.flags;
         let code = flags.exit_code.load(Ordering::SeqCst);
         let reason = if code >= 0 {
             StopReason::GuestExit(code as u8)
@@ -843,8 +981,8 @@ impl Machine {
         };
         Ok(RunReport {
             reason,
-            registers: self.vcpu.registers().ok(),
-            backend: self.vcpu.backend_name(),
+            registers: self.vcpus[0].registers().ok(),
+            backend: self.vcpus[0].backend_name(),
             elapsed: start.elapsed(),
         })
     }

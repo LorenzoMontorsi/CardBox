@@ -21,7 +21,7 @@ use crate::cpu::{BootState, Registers};
 use crate::memory::{GuestMemory, Region};
 use crate::{Result, VmmError};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::System::Hypervisor::*;
@@ -196,6 +196,12 @@ pub fn probe() -> std::result::Result<(), String> {
 struct Shared {
     alive: Mutex<bool>,
     partition: PartitionHandle,
+    /// Virtual processors not yet deleted: the last one deletes the
+    /// partition.
+    live_vps: AtomicUsize,
+    /// Where each memory region is mapped in the partition.
+    mapped: Mutex<Vec<Option<u64>>>,
+    mem_generation: AtomicU64,
 }
 
 unsafe impl Send for Shared {}
@@ -204,6 +210,12 @@ unsafe impl Sync for Shared {}
 pub struct WhpVcpu {
     api: &'static Api,
     shared: Arc<Shared>,
+    /// Virtual processor index (= APIC ID).
+    vp: u32,
+    /// Processors in the partition.
+    count: u32,
+    /// CPUID leaves with topology information exit to us.
+    cpuid_exits: bool,
     mem: Arc<GuestMemory>,
     emulator: Emulator,
     stats: Stats,
@@ -211,10 +223,11 @@ pub struct WhpVcpu {
     apic: bool,
     /// An interrupt-window exit said the guest can take an ExtINT now.
     pic_window: bool,
-    /// Where each memory region is mapped in the partition.
-    mapped: Vec<Option<u64>>,
-    mem_generation: u64,
 }
+
+// SAFETY: the emulator handle is only used by the thread running this
+// vCPU; WHP partition and VP handles may be used from any thread.
+unsafe impl Send for WhpVcpu {}
 
 fn map_region(api: &Api, part: PartitionHandle, r: &Region, gpa: u64) -> Result<()> {
     let mut flags = WHvMapGpaRangeFlagRead.0 | WHvMapGpaRangeFlagExecute.0;
@@ -247,8 +260,6 @@ struct Stats {
     injected: u64,
     apic_eoi: u64,
 }
-
-const VP: u32 = 0;
 
 /// WHP allows only one live partition per process: a second one fails in
 /// WHvMapGpaRange with "another partition with the same name already
@@ -332,7 +343,13 @@ unsafe extern "system" fn emu_get_regs(
 ) -> HRESULT {
     let ctx = unsafe { &*(ctx as *const EmuContext) };
     unsafe {
-        (ctx.vcpu.api.GetVirtualProcessorRegisters)(ctx.vcpu.part(), VP, names, count, values)
+        (ctx.vcpu.api.GetVirtualProcessorRegisters)(
+            ctx.vcpu.part(),
+            ctx.vcpu.vp,
+            names,
+            count,
+            values,
+        )
     }
 }
 
@@ -344,7 +361,13 @@ unsafe extern "system" fn emu_set_regs(
 ) -> HRESULT {
     let ctx = unsafe { &*(ctx as *const EmuContext) };
     unsafe {
-        (ctx.vcpu.api.SetVirtualProcessorRegisters)(ctx.vcpu.part(), VP, names, count, values)
+        (ctx.vcpu.api.SetVirtualProcessorRegisters)(
+            ctx.vcpu.part(),
+            ctx.vcpu.vp,
+            names,
+            count,
+            values,
+        )
     }
 }
 
@@ -357,7 +380,9 @@ unsafe extern "system" fn emu_translate(
 ) -> HRESULT {
     let ctx = unsafe { &*(ctx as *const EmuContext) };
     let mut r = WHV_TRANSLATE_GVA_RESULT::default();
-    let hr = unsafe { (ctx.vcpu.api.TranslateGva)(ctx.vcpu.part(), VP, gva, flags, &mut r, gpa) };
+    let hr = unsafe {
+        (ctx.vcpu.api.TranslateGva)(ctx.vcpu.part(), ctx.vcpu.vp, gva, flags, &mut r, gpa)
+    };
     if hr.is_ok() {
         unsafe { *result = r.ResultCode };
     }
@@ -434,8 +459,13 @@ static CALLBACKS: WHV_EMULATOR_CALLBACKS = WHV_EMULATOR_CALLBACKS {
     WHvEmulatorTranslateGvaPage: Some(emu_translate),
 };
 
+/// CPUID leaves that exit so that each processor sees its own topology.
+const CPUID_EXIT_LEAVES: [u32; 4] = [1, 4, 0xB, 0x1F];
+
 impl WhpVcpu {
-    pub fn new(mem: Arc<GuestMemory>) -> Result<Self> {
+    /// Creates the partition and `count` virtual processors (one without
+    /// the hypervisor's local APIC, which multiprocessing needs).
+    pub fn create(mem: Arc<GuestMemory>, count: u32) -> Result<Vec<Self>> {
         probe().map_err(VmmError::HwUnavailable)?;
         let api = api().map_err(VmmError::HwUnavailable)?;
         if PARTITION_LIVE.swap(true, Ordering::SeqCst) {
@@ -444,24 +474,45 @@ impl WhpVcpu {
                     .into(),
             ));
         }
-        let r = Self::create(api, mem);
+        let r = Self::create_partition(api, mem, count);
         if r.is_err() {
             PARTITION_LIVE.store(false, Ordering::SeqCst);
         }
         r
     }
 
-    fn create(api: &'static Api, mem: Arc<GuestMemory>) -> Result<Self> {
+    fn create_partition(api: &'static Api, mem: Arc<GuestMemory>, count: u32) -> Result<Vec<Self>> {
         let apic = local_apic_available(api) && std::env::var("CARDBOX_APIC").as_deref() != Ok("0");
         log::debug!("WHP local APIC emulation: {apic}");
+        let mut count = if apic { count.clamp(1, 64) } else { 1 };
         let mut part = PartitionHandle::default();
+        let cpuid_exits;
         unsafe {
             check("WHvCreatePartition", (api.CreatePartition)(&mut part))?;
             let cleanup = |e| {
                 let _ = (api.DeletePartition)(part);
                 e
             };
-            let count: u32 = 1;
+            // CPUID exits give each processor its APIC ID and topology.
+            let exits = WHV_EXTENDED_VM_EXITS { AsUINT64: 1 }; // X64CpuidExit
+            cpuid_exits = (api.SetPartitionProperty)(
+                part,
+                WHvPartitionPropertyCodeExtendedVmExits,
+                &exits as *const _ as *const c_void,
+                8,
+            )
+            .is_ok()
+                && (api.SetPartitionProperty)(
+                    part,
+                    WHvPartitionPropertyCodeCpuidExitList,
+                    CPUID_EXIT_LEAVES.as_ptr() as *const c_void,
+                    std::mem::size_of_val(&CPUID_EXIT_LEAVES) as u32,
+                )
+                .is_ok();
+            if !cpuid_exits && count > 1 {
+                log::warn!("WHP CPUID exits unavailable: running 1 vCPU instead of {count}");
+                count = 1;
+            }
             check(
                 "WHvSetPartitionProperty",
                 (api.SetPartitionProperty)(
@@ -485,76 +536,132 @@ impl WhpVcpu {
                 )
                 .map_err(cleanup)?;
             }
-            let cpuid = cpuid_overrides(apic);
-            check(
-                "WHvSetPartitionProperty(CpuidResultList)",
-                (api.SetPartitionProperty)(
-                    part,
-                    WHvPartitionPropertyCodeCpuidResultList,
-                    cpuid.as_ptr() as *const c_void,
-                    std::mem::size_of_val(&cpuid) as u32,
-                ),
-            )
-            .map_err(cleanup)?;
+            if !cpuid_exits {
+                let cpuid = cpuid_overrides(apic);
+                check(
+                    "WHvSetPartitionProperty(CpuidResultList)",
+                    (api.SetPartitionProperty)(
+                        part,
+                        WHvPartitionPropertyCodeCpuidResultList,
+                        cpuid.as_ptr() as *const c_void,
+                        std::mem::size_of_val(&cpuid) as u32,
+                    ),
+                )
+                .map_err(cleanup)?;
+            }
             check("WHvSetupPartition", (api.SetupPartition)(part)).map_err(cleanup)?;
             for r in mem.regions() {
                 if let Some(gpa) = r.gpa() {
                     map_region(api, part, r, gpa).map_err(cleanup)?;
                 }
             }
-            check(
-                "WHvCreateVirtualProcessor",
-                (api.CreateVirtualProcessor)(part, VP, 0),
-            )
-            .map_err(cleanup)?;
         }
-        let mut emulator: Emulator = std::ptr::null_mut();
-        let hr = unsafe { (api.EmulatorCreate)(&CALLBACKS, &mut emulator) };
-        // Built before checking `hr` so that Drop releases the partition.
-        let vcpu = WhpVcpu {
-            api,
-            shared: Arc::new(Shared {
-                alive: Mutex::new(true),
-                partition: part,
-            }),
-            emulator,
-            stats: Stats::default(),
-            apic,
-            pic_window: false,
-            mapped: mem.regions().iter().map(|r| r.gpa()).collect(),
-            mem_generation: mem.generation(),
-            mem,
-        };
-        check("WHvEmulatorCreateEmulator", hr)?;
-        Ok(vcpu)
+        let shared = Arc::new(Shared {
+            alive: Mutex::new(true),
+            partition: part,
+            live_vps: AtomicUsize::new(0),
+            mapped: Mutex::new(mem.regions().iter().map(|r| r.gpa()).collect()),
+            mem_generation: AtomicU64::new(mem.generation()),
+        });
+        let mut vcpus = Vec::new();
+        for vp in 0..count {
+            let hr = unsafe { (api.CreateVirtualProcessor)(part, vp, 0) };
+            if let Err(e) = check("WHvCreateVirtualProcessor", hr) {
+                if vcpus.is_empty() {
+                    unsafe {
+                        let _ = (api.DeletePartition)(part);
+                    }
+                }
+                return Err(e); // dropping `vcpus` deletes the partition
+            }
+            shared.live_vps.fetch_add(1, Ordering::SeqCst);
+            let mut emulator: Emulator = std::ptr::null_mut();
+            let hr = unsafe { (api.EmulatorCreate)(&CALLBACKS, &mut emulator) };
+            // Built before checking `hr` so that Drop releases the VP.
+            vcpus.push(WhpVcpu {
+                api,
+                shared: shared.clone(),
+                vp,
+                count,
+                cpuid_exits,
+                emulator,
+                stats: Stats::default(),
+                apic,
+                pic_window: false,
+                mem: mem.clone(),
+            });
+            check("WHvEmulatorCreateEmulator", hr)?;
+        }
+        Ok(vcpus)
+    }
+
+    /// Answers a CPUID exit: the hypervisor's result with the leaf-1
+    /// masks of [`cpuid_overrides`] and this processor's topology.
+    fn handle_cpuid(&mut self, ctx: &WHV_RUN_VP_EXIT_CONTEXT) -> Result<()> {
+        let c = unsafe { ctx.Anonymous.CpuidAccess };
+        let leaf = c.Rax as u32;
+        let mut r = [
+            c.DefaultResultRax as u32,
+            c.DefaultResultRbx as u32,
+            c.DefaultResultRcx as u32,
+            c.DefaultResultRdx as u32,
+        ];
+        if leaf == 1 {
+            r[2] &= !(1 << 3 | 1 << 21 | 1 << 24);
+            if !self.apic {
+                r[3] &= !(1 << 9);
+            }
+        }
+        let r = crate::cpu::cpuid_topology(leaf, c.Rcx as u32, self.vp, self.count, r);
+        let len = (ctx.VpContext._bitfield & 0xF) as u64;
+        self.set_regs(
+            [
+                WHvX64RegisterRax,
+                WHvX64RegisterRbx,
+                WHvX64RegisterRcx,
+                WHvX64RegisterRdx,
+                WHvX64RegisterRip,
+            ],
+            [
+                reg64(r[0] as u64),
+                reg64(r[1] as u64),
+                reg64(r[2] as u64),
+                reg64(r[3] as u64),
+                reg64(ctx.VpContext.Rip + if len == 0 { 2 } else { len }),
+            ],
+        )
     }
 
     fn part(&self) -> PartitionHandle {
         self.shared.partition
     }
 
-    /// Follows movable regions (PCI BARs) the guest has moved.
+    /// Follows movable regions (PCI BARs) the guest has moved; the
+    /// mappings belong to the partition, shared by all processors.
     fn sync_memory(&mut self) -> Result<()> {
         let generation = self.mem.generation();
-        if generation == self.mem_generation {
+        if generation == self.shared.mem_generation.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.mem_generation = generation;
+        let mut mapped = self.shared.mapped.lock().unwrap();
         for (i, r) in self.mem.regions().iter().enumerate() {
             let now = r.gpa();
-            if now == self.mapped[i] {
+            if now == mapped[i] {
                 continue;
             }
-            if let Some(old) = self.mapped[i].take() {
+            if let Some(old) = mapped[i].take() {
                 check("WHvUnmapGpaRange", unsafe {
                     (self.api.UnmapGpaRange)(self.part(), old, r.size)
                 })?;
             }
             if let Some(gpa) = now {
                 map_region(self.api, self.part(), r, gpa)?;
-                self.mapped[i] = Some(gpa);
+                mapped[i] = Some(gpa);
             }
         }
+        self.shared
+            .mem_generation
+            .store(generation, Ordering::Release);
         Ok(())
     }
 
@@ -566,7 +673,7 @@ impl WhpVcpu {
         check("WHvGetVirtualProcessorRegisters", unsafe {
             (self.api.GetVirtualProcessorRegisters)(
                 self.part(),
-                VP,
+                self.vp,
                 names.as_ptr(),
                 N as u32,
                 vals.0.as_mut_ptr(),
@@ -584,7 +691,7 @@ impl WhpVcpu {
         check("WHvSetVirtualProcessorRegisters", unsafe {
             (self.api.SetVirtualProcessorRegisters)(
                 self.part(),
-                VP,
+                self.vp,
                 names.as_ptr(),
                 N as u32,
                 vals.0.as_ptr(),
@@ -785,7 +892,7 @@ impl WhpVcpu {
             let mut r = WHV_TRANSLATE_GVA_RESULT::default();
             let mut gpa = 0u64;
             let hr = unsafe {
-                (self.api.TranslateGva)(self.part(), VP, linear, flags, &mut r, &mut gpa)
+                (self.api.TranslateGva)(self.part(), self.vp, linear, flags, &mut r, &mut gpa)
             };
             let bytes = (n * size) as usize;
             if hr.is_err()
@@ -935,7 +1042,7 @@ impl Vcpu for WhpVcpu {
             check("WHvRunVirtualProcessor", unsafe {
                 (self.api.RunVirtualProcessor)(
                     self.part(),
-                    VP,
+                    self.vp,
                     ctx as *mut _ as *mut c_void,
                     std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
                 )
@@ -965,6 +1072,7 @@ impl Vcpu for WhpVcpu {
                     self.stats.interrupt_window += 1;
                     self.pic_window = true;
                 }
+                WHvRunVpExitReasonX64Cpuid if self.cpuid_exits => self.handle_cpuid(ctx)?,
                 WHvRunVpExitReasonCanceled => self.stats.canceled += 1,
                 WHvRunVpExitReasonUnrecoverableException => return Ok(CpuExit::Shutdown),
                 other => {
@@ -1017,11 +1125,12 @@ impl Vcpu for WhpVcpu {
     fn kicker(&self) -> Kicker {
         let shared = self.shared.clone();
         let api = self.api;
+        let vp = self.vp;
         Arc::new(move || {
             let alive = shared.alive.lock().unwrap();
             if *alive {
                 unsafe {
-                    let _ = (api.CancelRunVirtualProcessor)(shared.partition, VP, 0);
+                    let _ = (api.CancelRunVirtualProcessor)(shared.partition, vp, 0);
                 }
             }
         })
@@ -1054,14 +1163,18 @@ impl Drop for WhpVcpu {
             log::debug!("final vCPU state rip/rflags/activity/event/cr8: {v:?}");
         }
         let mut alive = self.shared.alive.lock().unwrap();
-        *alive = false;
         unsafe {
             if !self.emulator.is_null() {
                 let _ = (self.api.EmulatorDestroy)(self.emulator);
             }
-            let _ = (self.api.DeleteVirtualProcessor)(self.part(), VP);
-            let _ = (self.api.DeletePartition)(self.part());
+            let _ = (self.api.DeleteVirtualProcessor)(self.part(), self.vp);
         }
-        PARTITION_LIVE.store(false, Ordering::SeqCst);
+        if self.shared.live_vps.fetch_sub(1, Ordering::SeqCst) == 1 {
+            *alive = false;
+            unsafe {
+                let _ = (self.api.DeletePartition)(self.part());
+            }
+            PARTITION_LIVE.store(false, Ordering::SeqCst);
+        }
     }
 }

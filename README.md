@@ -29,7 +29,7 @@ firmware/        SeaBIOS e SeaVGABIOS (LGPL-3.0), incorporati nell'eseguibile
 
 Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 
-- CPU x86 (1 vCPU): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
+- CPU x86, **fino a 64 vCPU (SMP)** con WHP/KVM (1 con l'interprete): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
 - Firmware **SeaBIOS** + SeaVGABIOS dal vettore di reset, oppure avvio diretto del settore di boot
 - Chipset i440FX/PIIX3 sul bus PCI (routing PIRQ e `_PRT` ACPI), PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92
 - Controller PS/2 i8042: tastiera e mouse (protocollo IntelliMouse con rotellina)
@@ -137,7 +137,7 @@ Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
 naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
-"Arresta" della finestra). Prossimi passi: più CPU, AHCI/virtio, snapshot a
+"Arresta" della finestra). Prossimi passi: AHCI/virtio, snapshot a
 caldo, UEFI e le ultime rifiniture della fase 3.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su

@@ -64,7 +64,7 @@ pub trait IoHandler {
 /// monitor and checks [`IoHandler::should_stop`].
 pub type Kicker = Arc<dyn Fn() + Send + Sync>;
 
-pub trait Vcpu {
+pub trait Vcpu: Send {
     fn backend_name(&self) -> &'static str;
     fn set_boot_state(&mut self, state: &BootState) -> Result<()>;
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit>;
@@ -76,27 +76,42 @@ pub trait Vcpu {
     }
 }
 
-/// Creates the vCPU for the requested accelerator.
-pub fn create_vcpu(accel: Accel, mem: Arc<GuestMemory>) -> Result<Box<dyn Vcpu>> {
+/// Creates the vCPUs of a machine for the requested accelerator: up to
+/// `count`, fewer if the backend cannot run that many (the interpreter and
+/// machines without a local APIC run one). The first is the bootstrap
+/// processor.
+pub fn create_vcpus(accel: Accel, mem: Arc<GuestMemory>, count: u32) -> Result<Vec<Box<dyn Vcpu>>> {
+    let interp = |mem| -> Result<Vec<Box<dyn Vcpu>>> {
+        if count > 1 {
+            log::warn!("the interpreter runs 1 vCPU instead of {count}");
+        }
+        Ok(vec![Box::new(interp::Interpreter::new(mem))])
+    };
     match accel {
-        Accel::Interp => Ok(Box::new(interp::Interpreter::new(mem))),
-        Accel::Hw => create_hw(mem),
-        Accel::Auto => match create_hw(mem.clone()) {
+        Accel::Interp => interp(mem),
+        Accel::Hw => create_hw(mem, count),
+        Accel::Auto => match create_hw(mem.clone(), count) {
             Ok(v) => Ok(v),
             Err(e) => {
                 log::info!("{e}; falling back to the interpreter");
-                Ok(Box::new(interp::Interpreter::new(mem)))
+                interp(mem)
             }
         },
     }
 }
 
 #[allow(unused_variables)]
-fn create_hw(mem: Arc<GuestMemory>) -> Result<Box<dyn Vcpu>> {
+fn create_hw(mem: Arc<GuestMemory>, count: u32) -> Result<Vec<Box<dyn Vcpu>>> {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    return Ok(Box::new(whp::WhpVcpu::new(mem)?));
+    return Ok(whp::WhpVcpu::create(mem, count)?
+        .into_iter()
+        .map(|v| Box::new(v) as Box<dyn Vcpu>)
+        .collect());
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Ok(Box::new(kvm::KvmVcpu::new(mem)?));
+    return Ok(kvm::KvmVcpu::create(mem, count)?
+        .into_iter()
+        .map(|v| Box::new(v) as Box<dyn Vcpu>)
+        .collect());
     #[allow(unreachable_code)]
     Err(VmmError::HwUnavailable(format!(
         "no x86 hardware virtualization backend for {}-{}",
