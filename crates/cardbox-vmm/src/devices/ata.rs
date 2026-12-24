@@ -1089,7 +1089,7 @@ impl PortDevice for AtaChannel {
     /// Offsets 0..=7 are the command block; offset 8 is the control port.
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         if self.empty() {
-            return 0xFF; // floating bus: no devices on this channel
+            return 0; // BSY clear (pulled down) and no signature: no devices
         }
         match offset {
             0 => match size {
@@ -1276,9 +1276,9 @@ mod tests {
         c.write(6, 1, 0xB0);
         assert_eq!(c.read(7, 1), 0, "absent slave");
         let mut empty = AtaChannel::new(None, None, 15, None);
-        assert_eq!(empty.read(7, 1), 0xFF);
+        assert_eq!(empty.read(7, 1), 0);
         empty.write(2, 1, 0x55);
-        assert_eq!(empty.read(2, 1), 0xFF);
+        assert_eq!(empty.read(2, 1), 0);
     }
 
     fn packet(c: &mut AtaChannel, cdb: [u8; 12], limit: u16) {

@@ -1,14 +1,21 @@
-//! Built-in PC firmware: SeaBIOS and SeaVGABIOS (LGPL-3.0, see
-//! `firmware/README.md`), and the BIOS memory layout.
+//! Built-in PC firmware: SeaBIOS and SeaVGABIOS (LGPL-3.0) for BIOS
+//! machines, OVMF (BSD-2-Clause-Patent) for UEFI ones, and their memory
+//! layout. See `firmware/README.md`.
 
 use crate::acpi::AcpiConfig;
 use crate::devices::fwcfg::FwCfg;
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, RegionId};
 use crate::{Result, VmmError};
+use std::fs::File;
+use std::path::Path;
 
 pub static SEABIOS: &[u8] = include_bytes!("../../../firmware/bios-256k.bin");
 /// SeaVGABIOS for the Bochs/QEMU standard VGA (PCI 1234:1111, with VBE).
 pub static VGABIOS: &[u8] = include_bytes!("../../../firmware/vgabios-stdvga.bin");
+/// OVMF for x86-64, without the variable store.
+pub static OVMF_CODE: &[u8] = include_bytes!("../../../firmware/ovmf-x86_64-code.fd");
+/// An empty variable store: the start of a new machine's NVRAM file.
+pub static OVMF_VARS: &[u8] = include_bytes!("../../../firmware/ovmf-vars.fd");
 
 /// Maps the BIOS ROM at the top of the 4 GiB space (where the CPU fetches
 /// the reset vector) and copies it (up to 256 KiB) below 1 MiB in RAM, as
@@ -30,6 +37,52 @@ pub fn load_bios(mem: &mut GuestMemory, image: &[u8]) -> Result<()> {
     let low = &image[image.len() - 0x40000.min(image.len())..];
     mem.load(0x100000 - low.len() as u64, low);
     Ok(())
+}
+
+/// The variable store of a UEFI machine, in guest memory.
+pub struct Nvram {
+    pub region: RegionId,
+    pub gpa: u64,
+    pub size: u64,
+    /// Receives the changes (None: they are lost at power off).
+    pub file: Option<File>,
+}
+
+/// Maps OVMF as QEMU's two flash chips: the code at the top of the 4 GiB
+/// space and the variables right below it. The variables come from the
+/// `nvram` file, created empty for a new machine.
+pub fn load_uefi(mem: &mut GuestMemory, nvram: Option<&Path>) -> Result<Nvram> {
+    let code = (1u64 << 32) - OVMF_CODE.len() as u64;
+    mem.add_region(code, OVMF_CODE.len() as u64, true)?;
+    mem.load(code, OVMF_CODE);
+
+    let size = OVMF_VARS.len() as u64;
+    let gpa = code - size;
+    let region = mem.add_flash(gpa, size)?;
+    let mut vars = OVMF_VARS.to_vec();
+    let mut file = None;
+    if let Some(path) = nvram {
+        let fail = |e: std::io::Error| VmmError::Backend(format!("{}: {e}", path.display()));
+        if path.exists() {
+            vars = std::fs::read(path).map_err(fail)?;
+            if vars.len() != OVMF_VARS.len() {
+                return Err(VmmError::Backend(format!(
+                    "{}: not a UEFI variable store (delete it to start with an empty one)",
+                    path.display()
+                )));
+            }
+        } else {
+            std::fs::write(path, OVMF_VARS).map_err(fail)?;
+        }
+        file = Some(File::options().write(true).open(path).map_err(fail)?);
+    }
+    mem.load(gpa, &vars);
+    Ok(Nvram {
+        region,
+        gpa,
+        size,
+        file,
+    })
 }
 
 /// Locates the 8x16 VGA font inside the VGA BIOS (used to draw text mode).
@@ -55,9 +108,41 @@ pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool, acpi: &AcpiConfig) -> FwCfg {
     f
 }
 
+/// fw_cfg contents for OVMF. `boot_order` lists OpenFirmware device paths,
+/// the first to boot first.
+pub fn fw_cfg_uefi(ram_bytes: u64, boot_order: &[String], acpi: &AcpiConfig) -> FwCfg {
+    let mut f = FwCfg::new(ram_bytes, acpi.cpus.max(1) as u16);
+    crate::acpi::install(&mut f, acpi);
+    let mut order = boot_order.join("\n").into_bytes();
+    order.push(0);
+    f.add_file("bootorder", order);
+    // Time to press Esc for the firmware settings.
+    f.enable_boot_menu();
+    f.add_file("etc/boot-menu-wait", 2000u16.to_le_bytes().to_vec());
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uefi_layout_and_nvram_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nvram.fd");
+        for byte in [OVMF_VARS[100], 0x5A] {
+            let mut mem = GuestMemory::new(2).unwrap();
+            let nv = load_uefi(&mut mem, Some(&path)).unwrap();
+            assert_eq!(nv.gpa, 0xFFC0_0000, "4 MiB in all");
+            assert_ne!(mem.read_u8(0xFFFF_FFF0), 0xFF, "reset vector");
+            assert_eq!(mem.read_u8(nv.gpa + 100), byte);
+            let mut v = std::fs::read(&path).unwrap();
+            v[100] = 0x5A;
+            std::fs::write(&path, v).unwrap();
+        }
+        std::fs::write(&path, b"short").unwrap();
+        assert!(load_uefi(&mut GuestMemory::new(2).unwrap(), Some(&path)).is_err());
+    }
 
     #[test]
     fn bios_layout_and_font() {

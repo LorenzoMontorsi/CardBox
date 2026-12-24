@@ -149,9 +149,14 @@ impl KvmVcpu {
         probe().map_err(VmmError::HwUnavailable)?;
         let kvm = Kvm::new().map_err(|e| err("open /dev/kvm", e))?;
         let vm = kvm.create_vm().map_err(|e| err("KVM_CREATE_VM", e))?;
-        // Intel VMX needs three pages for its real-mode TSS; put them just
-        // below the BIOS ROM (0xFFFC0000), as QEMU does.
-        vm.set_tss_address(0xFFFB_D000)
+        // Intel VMX needs a page for its real-mode page table and three for
+        // its TSS; put them below 0xFF000000, clear of the firmware (up to
+        // 16 MB), as QEMU does.
+        if kvm.check_extension(kvm_ioctls::Cap::SetIdentityMapAddr) {
+            vm.set_identity_map_address(0xFEFF_C000)
+                .map_err(|e| err("KVM_SET_IDENTITY_MAP_ADDR", e))?;
+        }
+        vm.set_tss_address(0xFEFF_D000)
             .map_err(|e| err("KVM_SET_TSS_ADDR", e))?;
         let apic = std::env::var("CARDBOX_APIC").as_deref() != Ok("0") && {
             let mut cap = kvm_bindings::kvm_enable_cap {

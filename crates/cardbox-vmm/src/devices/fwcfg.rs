@@ -1,5 +1,6 @@
 //! QEMU firmware configuration interface (ports 0x510 selector, 0x511
-//! data), used by SeaBIOS to find option ROMs, boot order and settings.
+//! data), used by SeaBIOS and OVMF to find option ROMs, ACPI tables, the boot order
+//! and settings.
 
 use super::PortDevice;
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ const SIGNATURE: u16 = 0x0000;
 const ID: u16 = 0x0001;
 const RAM_SIZE: u16 = 0x0003;
 const NB_CPUS: u16 = 0x0005;
+const BOOT_MENU: u16 = 0x000E;
 const MAX_CPUS: u16 = 0x000F;
 const FILE_DIR: u16 = 0x0019;
 const FILE_FIRST: u16 = 0x0020;
@@ -32,6 +34,11 @@ impl FwCfg {
         f.items.insert(MAX_CPUS, cpus.to_le_bytes().to_vec());
         f.rebuild_dir();
         f
+    }
+
+    /// Asks the firmware to wait for its boot menu key.
+    pub fn enable_boot_menu(&mut self) {
+        self.items.insert(BOOT_MENU, 1u16.to_le_bytes().to_vec());
     }
 
     pub fn add_file(&mut self, name: &str, data: Vec<u8>) {

@@ -157,6 +157,15 @@ impl GuestMemory {
         Ok(RegionId(self.regions.len() - 1))
     }
 
+    /// Adds a flash chip mapped at `gpa`: read-only memory that its device
+    /// unmaps while a command runs; see [`Self::relocate`].
+    pub fn add_flash(&mut self, gpa: u64, size: u64) -> Result<RegionId> {
+        self.add_region(gpa, size, true)?;
+        let id = self.regions.len() - 1;
+        self.regions[id].movable = true;
+        Ok(RegionId(id))
+    }
+
     fn push(&mut self, gpa: u64, size: u64, read_only: bool, movable: bool) -> Result<()> {
         let oom = || VmmError::OutOfMemory((size >> 20) as u32);
         let size_usize = usize::try_from(size).map_err(|_| oom())?;
@@ -225,6 +234,11 @@ impl GuestMemory {
     /// RAM below 4 GiB.
     pub fn low_ram_bytes(&self) -> u64 {
         self.ram_bytes.min(LOW_RAM_LIMIT)
+    }
+
+    /// True if `addr..addr+len` is mapped read-only (ROM, flash).
+    pub fn is_read_only(&self, addr: u64, len: usize) -> bool {
+        self.find(addr, len).is_some_and(|(r, _)| r.read_only)
     }
 
     fn find(&self, addr: u64, len: usize) -> Option<(&Region, usize)> {

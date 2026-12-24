@@ -1,4 +1,4 @@
-//! ACPI tables for the guest, handed to SeaBIOS through fw_cfg with QEMU's
+//! ACPI tables for the guest, handed to SeaBIOS or OVMF through fw_cfg with QEMU's
 //! "table loader" protocol: the tables live in the fw_cfg file
 //! `etc/acpi/tables` (and the RSDP in `etc/acpi/rsdp`), and the commands in
 //! `etc/table-loader` tell the firmware where to place them, which fields

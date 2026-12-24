@@ -141,3 +141,53 @@ fn protected_mode_direct_boot() {
 fn protected_mode_through_bios() {
     run(Firmware::Bios);
 }
+
+/// OVMF finds its variable store and reaches the boot device selection.
+#[test]
+fn uefi_reaches_boot_selection() {
+    let _g = HW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (name, status) = hardware_backend_status();
+    if let Err(e) = status {
+        eprintln!("skipping: {name} unavailable: {e}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let nvram = dir.path().join("nvram.fd");
+    let mut cfg = VmConfig::new("uefi");
+    cfg.memory_mb = 128;
+    cfg.network.clear();
+    let log = Capture::default();
+    let mut opts = MachineOptions::new(Box::new(std::io::sink()))
+        .with_accel(Accel::Hw)
+        .with_firmware(Firmware::Uefi)
+        .with_nvram(nvram.clone());
+    opts.firmware_log = Some(Box::new(log.clone()));
+    let mut m = Machine::new(&cfg, Vec::new(), None, opts).unwrap();
+    let stop = m.stop_handle();
+    let text = move || String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let seen = text.clone();
+    let watchdog = std::thread::spawn(move || {
+        for _ in 0..600 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if seen().contains("[Bds]") {
+                break;
+            }
+        }
+        stop.power_off();
+    });
+    let report = m.run().unwrap();
+    let _ = watchdog.join();
+    assert_eq!(report.reason, StopReason::PoweredOff);
+    let text = text();
+    let tail = &text[text.len().saturating_sub(500)..];
+    assert!(text.contains("[Bds]"), "firmware log ends with: {tail}");
+    assert!(
+        text.contains("QemuFlashDetected => Yes"),
+        "variables in RAM"
+    );
+    assert_ne!(
+        std::fs::read(nvram).unwrap(),
+        cardbox_vmm::firmware::OVMF_VARS,
+        "the firmware stored its variables"
+    );
+}

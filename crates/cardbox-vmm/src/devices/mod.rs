@@ -12,6 +12,7 @@ pub mod chipset;
 pub mod cmos;
 pub mod debug_exit;
 pub mod e1000;
+pub mod flash;
 pub mod fwcfg;
 pub mod i8042;
 pub mod ioapic;

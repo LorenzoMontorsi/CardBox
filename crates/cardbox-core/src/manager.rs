@@ -5,10 +5,12 @@
 //!   <name>/
 //!     <name>.cbox              machine definition (TOML)
 //!     *.cbd / *.img            disks created for the machine
+//!     nvram.fd                 UEFI variables (UEFI machines)
 //!     Saved.cbstate            saved machine state (resumed on start)
 //!     Snapshots/<uuid>/
 //!       machine.cbox           definition at snapshot time
 //!       slot<N>.disk           copy of each attached disk
+//!       nvram.fd               copy of the UEFI variables
 //!       state.cbstate          machine state, for snapshots of a running
 //!                              (or saved) machine
 //! ```
@@ -23,8 +25,19 @@ use uuid::Uuid;
 
 pub const CONFIG_EXT: &str = "cbox";
 const SNAPSHOT_DIR: &str = "Snapshots";
+const NVRAM: &str = "nvram.fd";
 const SAVED_STATE: &str = "Saved.cbstate";
 const SNAPSHOT_STATE: &str = "state.cbstate";
+
+/// Makes `to` a copy of `from`, or removes it if `from` does not exist.
+fn mirror_file(from: &Path, to: &Path) -> Result<()> {
+    if from.is_file() {
+        fs::copy(from, to)?;
+    } else if to.is_file() {
+        fs::remove_file(to)?;
+    }
+    Ok(())
+}
 
 pub struct VmManager {
     home: PathBuf,
@@ -270,6 +283,7 @@ impl VmManager {
                 fs::copy(&from, dir.join(&file))?;
                 disk.path = PathBuf::from(file);
             }
+            mirror_file(&self.nvram_path(&src.name), &dir.join(NVRAM))?;
             write_config(&self.config_path(new_name), &cfg)?;
             Ok(cfg)
         })();
@@ -291,6 +305,11 @@ impl VmManager {
             .find(|s| s.name == name_or_id || s.id.to_string() == name_or_id)
             .cloned()
             .ok_or_else(|| Error::SnapshotNotFound(name_or_id.to_string()))
+    }
+
+    /// Where the UEFI variables of a machine are kept.
+    pub fn nvram_path(&self, name: &str) -> PathBuf {
+        self.vm_dir(name).join(NVRAM)
     }
 
     /// Where the state of a saved machine is kept until it resumes.
@@ -380,6 +399,7 @@ impl VmManager {
                     dir.join(format!("slot{}.disk", disk.slot)),
                 )?;
             }
+            mirror_file(&self.nvram_path(&cfg.name), &dir.join(NVRAM))?;
             let mut frozen = cfg.clone();
             frozen.snapshots.clear();
             write_config(&dir.join(format!("machine.{CONFIG_EXT}")), &frozen)
@@ -408,13 +428,8 @@ impl VmManager {
             )?;
         }
         // The machine resumes where the snapshot was taken, or boots.
-        let saved = self.saved_state_path(&cfg.name);
-        let state = dir.join(SNAPSHOT_STATE);
-        if state.is_file() {
-            fs::copy(&state, &saved)?;
-        } else if saved.is_file() {
-            fs::remove_file(&saved)?;
-        }
+        mirror_file(&dir.join(SNAPSHOT_STATE), &self.saved_state_path(&cfg.name))?;
+        mirror_file(&dir.join(NVRAM), &self.nvram_path(&cfg.name))?;
         restored.name = cfg.name.clone();
         restored.uuid = cfg.uuid;
         restored.snapshots = cfg.snapshots;
@@ -512,7 +527,9 @@ mod tests {
         cfg.memory_mb = 128;
         m.save(&cfg).unwrap();
 
+        fs::write(m.nvram_path("test"), b"vars").unwrap();
         m.take_snapshot("test", "clean", "").unwrap();
+        fs::write(m.nvram_path("test"), b"changed").unwrap();
         open_disk(&disk, false)
             .unwrap()
             .write_sectors(0, &[2; 512])
@@ -523,6 +540,7 @@ mod tests {
 
         let r = m.restore_snapshot("test", "clean").unwrap();
         assert_eq!(r.memory_mb, 128);
+        assert_eq!(fs::read(m.nvram_path("test")).unwrap(), b"vars");
         assert_eq!(r.snapshots.len(), 1);
         let mut s = [0u8; 512];
         open_disk(&disk, true)
@@ -535,6 +553,7 @@ mod tests {
         assert_ne!(cl.uuid, cfg.uuid);
         assert!(cl.snapshots.is_empty());
         assert!(m.vm_dir("copy").join("test.cbd").is_file());
+        assert!(m.nvram_path("copy").is_file());
 
         {
             let _l = m.lock("test").unwrap();

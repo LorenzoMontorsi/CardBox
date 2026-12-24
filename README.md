@@ -22,7 +22,7 @@ crates/
   cardbox-vmm    hypervisor: RAM guest, bus I/O, dispositivi, backend WHP/KVM/interprete
   cardbox-cli    comando `cardbox` (equivalente di VBoxManage)
   cardbox-gui    CardBox Manager (cardbox-gui) e finestra della VM (cardbox-vm), in Slint
-firmware/        SeaBIOS e SeaVGABIOS (LGPL-3.0), incorporati nell'eseguibile
+firmware/        SeaBIOS, SeaVGABIOS (LGPL-3.0) e OVMF (BSD), incorporati nell'eseguibile
 ```
 
 ### Hardware emulato
@@ -30,7 +30,9 @@ firmware/        SeaBIOS e SeaVGABIOS (LGPL-3.0), incorporati nell'eseguibile
 Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 
 - CPU x86, **fino a 64 vCPU (SMP)** con WHP/KVM (1 con l'interprete): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
-- Firmware **SeaBIOS** + SeaVGABIOS dal vettore di reset, oppure avvio diretto del settore di boot
+- Firmware a scelta per macchina: **BIOS** (SeaBIOS + SeaVGABIOS), **UEFI** a 64 bit (OVMF, con le
+  variabili in una flash CFI salvata in `nvram.fd` nella cartella della VM; richiede WHP/KVM e
+  almeno 128 MB di RAM; senza Secure Boot), oppure avvio diretto del settore di boot
 - Chipset i440FX/PIIX3 sul bus PCI (routing PIRQ e `_PRT` ACPI), PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92
 - Controller PS/2 i8042: tastiera e mouse (protocollo IntelliMouse con rotellina)
 - Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
@@ -99,7 +101,7 @@ cardbox create Ubuntu --memory 2048 --cpus 2 --disk-size 20480
 cardbox list --long
 cardbox info Ubuntu
 cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
-cardbox modify Ubuntu --firmware direct          # auto | bios | direct
+cardbox modify Ubuntu --firmware uefi            # auto (BIOS) | bios | uefi | direct
 cardbox modify Ubuntu --vram 32 --usb-tablet off --boot disk,cdrom
 cardbox modify Ubuntu --storage sata              # ide | sata (AHCI) | virtio
 cardbox nic Ubuntu --adapter 1 --model virtio     # e1000 | virtio
@@ -132,7 +134,8 @@ partizione attiva per processo.
 Un lock sul file (`.running.lock`) indica che una VM è in esecuzione; se il
 processo termina, il sistema operativo lo rilascia da solo.
 
-Con l'accelerazione hardware la macchina parte come un PC vero, da SeaBIOS.
+Con l'accelerazione hardware la macchina parte come un PC vero, da SeaBIOS o da OVMF
+(UEFI: premi Esc sul logo TianoCore per le impostazioni del firmware).
 L'interprete (usato sugli host a 32 bit e dove manca WHP/KVM) esegue per ora
 solo codice 8086/186, quindi avvia direttamente il settore di boot.
 
@@ -143,14 +146,14 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 
 Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete, la fase 3 è a
 buon punto e la fase 4 è a buon punto (impostazioni per macchina, rete NAT e interna, SMP,
-SATA, virtio, salvataggio dello stato e snapshot a caldo): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
+SATA, virtio, UEFI, salvataggio dello stato e snapshot a caldo): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
 Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
 naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 "Arresta" della finestra). Con "Salva stato" la macchina si ferma e riprende
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
-Prossimi passi: UEFI, dischi differenziali e le ultime rifiniture della fase 3.
+Prossimi passi: dischi differenziali e le ultime rifiniture della fase 3.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).
@@ -160,5 +163,5 @@ GitHub parte solo a mano).
 CardBox è distribuito con doppia licenza, a scelta:
 [MIT](LICENSE-MIT) oppure [Apache 2.0](LICENSE-APACHE).
 
-Il firmware nella cartella `firmware/` (SeaBIOS e SeaVGABIOS) è di terzi ed è
-distribuito con licenza LGPL-3.0: vedi [firmware/README.md](firmware/README.md).
+Il firmware nella cartella `firmware/` è di terzi: SeaBIOS e SeaVGABIOS hanno licenza
+LGPL-3.0, OVMF (edk2) BSD-2-Clause-Patent. Vedi [firmware/README.md](firmware/README.md).

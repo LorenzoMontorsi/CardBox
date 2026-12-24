@@ -260,7 +260,7 @@ export component SettingsPanel inherits Rectangle {
                                 Label { text: "Firmware"; }
                                 ComboBox {
                                     horizontal-stretch: 1;
-                                    model: ["Automatico", "BIOS (SeaBIOS)", "Avvio diretto dal disco"];
+                                    model: ["Automatico", "BIOS (SeaBIOS)", "Avvio diretto dal disco", "UEFI (OVMF)"];
                                     current-index <=> Settings.firmware;
                                     selected => { Settings.changed(); }
                                 }

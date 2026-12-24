@@ -350,7 +350,7 @@ unsafe extern "system" fn emu_memory(
         if !mem.read(a.GpaAddress, data) {
             ctx.io.mmio_read(a.GpaAddress, data);
         }
-    } else if mem.is_mapped(a.GpaAddress, n) {
+    } else if mem.is_mapped(a.GpaAddress, n) && !mem.is_read_only(a.GpaAddress, n) {
         mem.write(a.GpaAddress, data);
     } else {
         ctx.io.mmio_write(a.GpaAddress, data);

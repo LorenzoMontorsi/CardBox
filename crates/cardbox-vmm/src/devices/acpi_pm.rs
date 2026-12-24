@@ -16,6 +16,8 @@ pub const PM_BASE: u16 = 0x600;
 pub const PM_LEN: u16 = 12;
 /// Sleep type the DSDT's `\_S5` reports: writing it with SLP_EN powers off.
 pub const SLP_TYP_S5: u8 = 5;
+/// The PIIX4 value for S5, which UEFI firmware writes to power off.
+const SLP_TYP_PIIX4_S5: u8 = 0;
 
 const PM_TIMER_HZ: u128 = 3_579_545;
 const PWRBTN: u16 = 1 << 8;
@@ -125,7 +127,8 @@ impl PortDevice for AcpiPm {
                 4 => r.control = (r.control & 0xFF00) | b | SCI_EN,
                 5 => {
                     let v = (r.control & 0x00FF) | b << 8;
-                    if v & SLP_EN != 0 && (v >> 10) as u8 & 7 == SLP_TYP_S5 {
+                    let sleep_type = (v >> 10) as u8 & 7;
+                    if v & SLP_EN != 0 && matches!(sleep_type, SLP_TYP_S5 | SLP_TYP_PIIX4_S5) {
                         log::info!("guest entered ACPI S5: powering off");
                         self.powered_off.store(true, Ordering::SeqCst);
                     }

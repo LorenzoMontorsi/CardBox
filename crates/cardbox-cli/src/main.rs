@@ -72,7 +72,7 @@ enum Command {
         os: Option<String>,
         #[arg(long)]
         accel: Option<Accel>,
-        /// auto, bios, direct
+        /// auto, bios, uefi, direct
         #[arg(long)]
         firmware: Option<Firmware>,
         #[arg(long)]
@@ -162,7 +162,7 @@ enum Command {
         /// Print the CPU registers when the machine stops.
         #[arg(long)]
         regs: bool,
-        /// Override the firmware: auto, bios, direct.
+        /// Override the firmware: auto, bios, uefi, direct.
         #[arg(long)]
         firmware: Option<Firmware>,
         /// Write the firmware debug log (port 0x402) to this file ("-" = stderr).

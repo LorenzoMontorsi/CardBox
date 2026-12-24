@@ -7,6 +7,7 @@
 //! | 01.0   | PIIX3 PCI-to-ISA bridge        | 8086:7000 |
 //! | 01.1   | PIIX3 IDE (legacy ports/IRQs)  | 8086:7010 |
 //! | 01.2   | PIIX3 USB UHCI                 | 8086:7020 |
+//! | 01.3   | PIIX4 power management (UEFI)  | 8086:7113 |
 //! | 02.0   | standard VGA (Bochs/QEMU)      | 1234:1111 |
 //! | 03-06  | network cards: Intel 82540EM   | 8086:100E |
 //! |        | or virtio-net                  | 1AF4:1000 |
@@ -21,15 +22,15 @@
 //!
 //! PCI interrupts: pin INTx of device `d` drives PIIX3 line PIRQ
 //! `(x + d - 1) mod 4`, which the PIIX3 steers to the ISA IRQ in its
-//! register 0x60+n (SeaBIOS programs 10, 10, 11, 11) and which reaches the
-//! I/O APIC on the pin of the same number; the ACPI `_PRT` says so.
+//! register 0x60+n (SeaBIOS and OVMF program 10, 10, 11, 11) and which
+//! reaches the I/O APIC on the pin of the same number; the ACPI `_PRT` says so.
 
 use super::PortDevice;
 use super::chipset::ChipsetHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-/// ISA IRQs / GSIs of PIRQA-D (as SeaBIOS assigns them).
+/// ISA IRQs / GSIs of PIRQA-D (as SeaBIOS and OVMF assign them).
 pub const PIRQ_IRQS: [u8; 4] = [10, 10, 11, 11];
 
 /// PIRQ line of pin `pin` (0 = INTA) of device `dev` (1-31).
@@ -269,6 +270,18 @@ pub fn piix3_uhci(base: Arc<AtomicU32>) -> PciFunction {
     f.set8(0x60, 0x10); // USB release 1.0
     f.set16(0xC0, 0x2000); // legacy support: PIRQ enable
     f.add_io_bar(4, 32, base);
+    f
+}
+
+/// PIIX4 power management (function 01.3), where UEFI firmware looks for
+/// the ACPI registers: already enabled at the fixed I/O base `pm_base`.
+pub fn piix4_pm(pm_base: u16) -> PciFunction {
+    let mut f = PciFunction::new(0x8086, 0x7113, 0x03, 0x06_80_00, 0x00);
+    f.set16(0x40, pm_base | 1); // PMBA
+    f.wmask[0x40..0x44].fill(0);
+    f.set8(0x5B, 0x02); // DEVACTB: SMM set up already (there is none)
+    f.set8(0x80, 0x01); // PMREGMISC: registers decoded
+    f.wmask[0x80] = 0;
     f
 }
 

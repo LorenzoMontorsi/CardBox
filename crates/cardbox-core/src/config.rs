@@ -47,6 +47,8 @@ pub enum Firmware {
     Auto,
     /// Always boot through the BIOS.
     Bios,
+    /// Boot through UEFI (OVMF, 64-bit; needs hardware acceleration).
+    Uefi,
     /// Load the boot sector of disk 0 directly at 0000:7C00, without
     /// firmware (works on every backend, no BIOS services).
     Direct,
@@ -58,8 +60,9 @@ impl std::str::FromStr for Firmware {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(Firmware::Auto),
             "bios" | "seabios" => Ok(Firmware::Bios),
+            "uefi" | "efi" | "ovmf" => Ok(Firmware::Uefi),
             "direct" | "none" => Ok(Firmware::Direct),
-            _ => Err(format!("unknown firmware '{s}' (auto, bios, direct)")),
+            _ => Err(format!("unknown firmware '{s}' (auto, bios, uefi, direct)")),
         }
     }
 }
@@ -69,6 +72,7 @@ impl std::fmt::Display for Firmware {
         f.write_str(match self {
             Firmware::Auto => "auto",
             Firmware::Bios => "bios",
+            Firmware::Uefi => "uefi",
             Firmware::Direct => "direct",
         })
     }
@@ -355,6 +359,7 @@ fn default_os() -> String {
 }
 
 impl VmConfig {
+    pub const MIN_UEFI_MEMORY_MB: u32 = 128;
     pub const MIN_MEMORY_MB: u32 = 1;
     pub const MAX_MEMORY_MB: u32 = 65536;
     pub const MAX_CPUS: u32 = 64;
@@ -396,6 +401,12 @@ impl VmConfig {
                 "memory must be between {} and {} MB",
                 Self::MIN_MEMORY_MB,
                 Self::MAX_MEMORY_MB
+            )));
+        }
+        if self.firmware == Firmware::Uefi && self.memory_mb < Self::MIN_UEFI_MEMORY_MB {
+            return Err(crate::Error::Invalid(format!(
+                "UEFI needs at least {} MB of memory",
+                Self::MIN_UEFI_MEMORY_MB
             )));
         }
         if self.cpus == 0 || self.cpus > Self::MAX_CPUS {

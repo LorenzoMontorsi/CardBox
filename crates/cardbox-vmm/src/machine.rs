@@ -13,6 +13,7 @@ use crate::devices::chipset::{ChipsetHandle, ChipsetPorts};
 use crate::devices::cmos::Cmos;
 use crate::devices::debug_exit::{self, DebugExit};
 use crate::devices::e1000::{self, E1000};
+use crate::devices::flash::Flash;
 use crate::devices::fwcfg;
 use crate::devices::i8042::I8042;
 use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
@@ -53,6 +54,8 @@ pub struct MachineOptions {
     pub accel: Option<Accel>,
     /// Overrides the firmware chosen in the machine's configuration.
     pub firmware: Option<Firmware>,
+    /// File that keeps the UEFI variables (created if missing).
+    pub nvram: Option<PathBuf>,
     pub serial_out: Box<dyn Write + Send>,
     pub serial_in: SerialInput,
     /// Receives the firmware debug log (port 0x402).
@@ -68,6 +71,7 @@ impl MachineOptions {
         MachineOptions {
             accel: None,
             firmware: None,
+            nvram: None,
             serial_out,
             serial_in: Default::default(),
             firmware_log: None,
@@ -77,6 +81,11 @@ impl MachineOptions {
 
     pub fn with_accel(mut self, accel: Accel) -> Self {
         self.accel = Some(accel);
+        self
+    }
+
+    pub fn with_nvram(mut self, path: PathBuf) -> Self {
+        self.nvram = Some(path);
         self
     }
 
@@ -547,6 +556,39 @@ fn boot_order_nibbles(order: &[BootDevice]) -> u16 {
     if v == 0 { 0x0023 } else { v }
 }
 
+/// The boot order for OVMF: OpenFirmware paths of the attached disks (by
+/// slot) and of the CD drive, as QEMU names them.
+fn uefi_boot_order(cfg: &VmConfig, disks: &[u8], cdrom: bool) -> Vec<String> {
+    let path = |slot: u8| match cfg.storage {
+        StorageController::Sata => {
+            format!("/pci@i0cf8/pci8086,2922@{AHCI_DEV:x}/drive@{slot}/disk@0")
+        }
+        StorageController::Virtio if slot != 2 => format!(
+            "/pci@i0cf8/scsi@{:x}/disk@0,0",
+            VIRTIO_BLK_DEV + virtio_index(slot)
+        ),
+        _ => format!("/pci@i0cf8/ide@1,1/drive@{}/disk@{}", slot / 2, slot % 2),
+    };
+    let mut slots = Vec::new();
+    for d in &cfg.boot_order {
+        match d {
+            BootDevice::Disk => slots.extend(disks.iter().filter(|s| **s != 2)),
+            BootDevice::Cdrom if cdrom => slots.push(2),
+            _ => {}
+        }
+    }
+    slots.into_iter().map(path).collect()
+}
+
+/// PCI slot of the AHCI controller and of the first virtio-blk disk.
+const AHCI_DEV: u8 = 7;
+const VIRTIO_BLK_DEV: u8 = 8;
+
+/// Disk slots 0, 1 and 3 are virtio-blk devices 0, 1 and 2.
+fn virtio_index(slot: u8) -> u8 {
+    if slot > 1 { slot - 1 } else { slot }
+}
+
 /// The legacy VGA window traps while the card is in a planar mode.
 fn is_vga_window(addr: u64) -> bool {
     (VGA_WINDOW..VGA_WINDOW + VGA_WINDOW_SIZE).contains(&addr)
@@ -620,6 +662,8 @@ impl Machine {
         let firmware = resolve_firmware(opts.firmware.unwrap_or(cfg.firmware), accel);
         let mut mem = GuestMemory::new(cfg.memory_mb)?;
 
+        let mut disk_slots: Vec<u8> = disks.iter().map(|d| d.0).collect();
+        disk_slots.sort_unstable();
         let mut master = None;
         let mut slave = None;
         let mut secondary_slave = None;
@@ -631,6 +675,7 @@ impl Machine {
             }
         }
 
+        let mut nvram = None;
         let boot = match firmware {
             Firmware::Direct => {
                 let boot = master.as_mut().ok_or_else(|| {
@@ -645,6 +690,10 @@ impl Machine {
                 }
                 mem.write(BOOT_ADDR as u64, &sector);
                 BootState::real_mode(0, BOOT_ADDR, BOOT_ADDR, 0x0080)
+            }
+            Firmware::Uefi => {
+                nvram = Some(firmware::load_uefi(&mut mem, opts.nvram.as_deref())?);
+                BootState::reset()
             }
             _ => {
                 firmware::load_bios(&mut mem, firmware::SEABIOS)?;
@@ -704,7 +753,8 @@ impl Machine {
         bus.map(id, 0x92, 1);
         let id = match opts.firmware_log {
             Some(log) => bus.add(Box::new(DebugCon::new(log))),
-            None => bus.add(Box::new(Ignore(0xE9))),
+            // Not 0xE9: the firmware sees no console and skips its log.
+            None => bus.add(Box::new(Ignore(0xFF))),
         };
         bus.map(id, DebugCon::PORT, 1);
         // Written by firmware but not emulated: POST codes, DMA controllers
@@ -714,18 +764,28 @@ impl Machine {
             bus.map(id, base, len);
         }
 
+        let uefi = firmware == Firmware::Uefi;
         if firmware != Firmware::Direct {
             let acpi = AcpiConfig {
                 low_ram_end: mem.low_ram_bytes(),
                 apic: apic_sink.is_some(),
                 cpus,
             };
-            let id = bus.add(Box::new(firmware::fw_cfg(mem.ram_bytes(), has_cd, &acpi)));
+            let fw = if uefi {
+                let order = uefi_boot_order(cfg, &disk_slots, has_cd);
+                firmware::fw_cfg_uefi(mem.ram_bytes(), &order, &acpi)
+            } else {
+                firmware::fw_cfg(mem.ram_bytes(), has_cd, &acpi)
+            };
+            let id = bus.add(Box::new(fw));
             bus.map(id, fwcfg::SELECTOR_PORT, 2);
         }
 
         let ide_bm = Arc::new(AtomicU32::new(0));
         let mut pci = PciBus::new(pci::i440fx_piix3(ide_bm.clone()), flags.reset.clone());
+        if uefi {
+            pci.add(1, 3, pci::piix4_pm(PM_BASE));
+        }
         let fb_mem = mem.clone();
         pci.add(
             2,
@@ -751,6 +811,13 @@ impl Machine {
         );
         // Network cards (Intel 82540EM or virtio-net) in slots 3-6.
         let mut mmio = Vec::new();
+        if let Some(nv) = nvram {
+            mmio.push(MmioRange {
+                base: Arc::new(AtomicU64::new(nv.gpa)),
+                size: nv.size,
+                dev: Box::new(Flash::new(mem.clone(), nv.region, nv.gpa, nv.file)),
+            });
+        }
         for (i, n) in cfg.network.iter().enumerate().filter(|(_, n)| n.enabled) {
             let dev = 3 + i as u8;
             let mac = n
@@ -817,7 +884,6 @@ impl Machine {
         // SATA: an AHCI controller in slot 7 takes the disks and the CD
         // drive, one port per slot; the IDE channels stay empty.
         let (master, slave, cdrom, secondary_slave) = if cfg.storage == StorageController::Sata {
-            const AHCI_DEV: u8 = 7;
             let (base, sink) = e1000::bar_address();
             pci.add(AHCI_DEV, 0, ahci::pci_function(sink));
             let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), AHCI_DEV, 0);
@@ -842,7 +908,7 @@ impl Machine {
             // CD drive stays on the secondary IDE channel.
             for (n, disk) in [master, slave, secondary_slave].into_iter().enumerate() {
                 let Some(disk) = disk else { continue };
-                let dev = 8 + n as u8;
+                let dev = VIRTIO_BLK_DEV + n as u8;
                 let io_base = Arc::new(AtomicU32::new(0));
                 pci.add(dev, 0, virtio::blk_pci_function(io_base.clone()));
                 let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), dev, 0);
@@ -944,6 +1010,9 @@ impl Machine {
     ) -> Result<Self> {
         if opts.intnet_dir.is_none() {
             opts.intnet_dir = Some(manager.home().join(".intnet"));
+        }
+        if opts.nvram.is_none() {
+            opts.nvram = Some(manager.nvram_path(&cfg.name));
         }
         let disks = open_disks(manager, cfg)?;
         let cdrom = match &cfg.cdrom {
@@ -1318,5 +1387,35 @@ impl Machine {
             backend: self.vcpus[0].backend_name(),
             elapsed: start.elapsed(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uefi_boot_order_paths() {
+        let mut cfg = VmConfig::new("t");
+        cfg.boot_order = vec![BootDevice::Cdrom, BootDevice::Floppy, BootDevice::Disk];
+        let ide = "/pci@i0cf8/ide@1,1/drive@";
+        assert_eq!(
+            uefi_boot_order(&cfg, &[0, 1, 3], true),
+            ["1/disk@0", "0/disk@0", "0/disk@1", "1/disk@1"].map(|p| format!("{ide}{p}"))
+        );
+        cfg.storage = StorageController::Virtio;
+        assert_eq!(
+            uefi_boot_order(&cfg, &[0, 3], true),
+            [
+                format!("{ide}1/disk@0"),
+                "/pci@i0cf8/scsi@8/disk@0,0".into(),
+                "/pci@i0cf8/scsi@a/disk@0,0".into(),
+            ]
+        );
+        cfg.storage = StorageController::Sata;
+        assert_eq!(
+            uefi_boot_order(&cfg, &[3], false),
+            ["/pci@i0cf8/pci8086,2922@7/drive@3/disk@0"]
+        );
     }
 }

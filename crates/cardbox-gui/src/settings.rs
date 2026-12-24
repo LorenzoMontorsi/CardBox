@@ -113,6 +113,7 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
         Firmware::Auto => 0,
         Firmware::Bios => 1,
         Firmware::Direct => 2,
+        Firmware::Uefi => 3,
     });
     let vram = VRAM_CHOICES
         .iter()
@@ -378,6 +379,7 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     c.firmware = match s.get_firmware() {
         1 => Firmware::Bios,
         2 => Firmware::Direct,
+        3 => Firmware::Uefi,
         _ => Firmware::Auto,
     };
     c.display.vram_mb =

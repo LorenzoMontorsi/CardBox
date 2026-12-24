@@ -77,10 +77,12 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 8. ✅ Salvataggio dello stato e snapshot a caldo (WHP e KVM): RAM, registri e APIC
    di ogni vCPU, stato di tutti i dispositivi; "Salva stato" e "Snapshot" nella
    finestra della VM, ripresa automatica all'avvio, "Scarta stato" nel manager
-9. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+9. ✅ UEFI a 64 bit (OVMF) per macchina: flash CFI con variabili persistenti (anche in
+   snapshot e cloni), funzione PIIX4 PM, ordine di avvio via fw_cfg per IDE, SATA e virtio
+10. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - Dischi differenziali (snapshot a caldo senza copiare i dischi durante la pausa)
 - virtio moderno (1.0, MSI-X), multiqueue, audio
-- UEFI (OVMF)
+- Secure Boot e TPM (servono a Windows 11)
 
 ## Fase 5: altri host ⏳
 - macOS Intel: backend Hypervisor.framework
