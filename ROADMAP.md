@@ -65,7 +65,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    sistema (RAM, CPU, accelerazione, firmware, ordine di avvio), schermo (VRAM),
    archiviazione (dischi su 3 posizioni IDE: scegli, crea, rimuovi; ISO), rete
    (4 schede, NAT/non connessa, MAC, inoltro delle porte), USB (tablet), porta seriale
-2. ⏳ Scheda di rete Intel e1000 (82540EM) e NAT in modalità utente (DHCP, DNS, TCP, UDP, inoltro delle porte)
+2. ✅ Scheda di rete Intel e1000 (82540EM, checksum offload, TSO) e NAT in modalità utente
+   (ARP, DHCP, DNS con il resolver dell'host, TCP con smoltcp, UDP, ping del gateway, inoltro delle porte)
+3. ⏳ Ping verso Internet, rete con bridge/host-only
 - Più vCPU (SMP), virtio-net, audio
 - Controller AHCI/virtio-blk, dischi più veloci
 - Snapshot "a caldo" (stato della RAM e dei dispositivi)

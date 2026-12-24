@@ -8,6 +8,7 @@ pub mod ata;
 pub mod chipset;
 pub mod cmos;
 pub mod debug_exit;
+pub mod e1000;
 pub mod fwcfg;
 pub mod i8042;
 pub mod ioapic;
@@ -19,6 +20,13 @@ pub mod pit;
 pub mod serial;
 pub mod usb;
 pub mod vga;
+
+/// A device decoded in guest-physical memory (a PCI memory BAR).
+/// `offset` is relative to the start of the range.
+pub trait MmioDevice: Send {
+    fn mmio_read(&mut self, offset: u64, data: &mut [u8]);
+    fn mmio_write(&mut self, offset: u64, data: &[u8]);
+}
 
 /// A device occupying a range of I/O ports. `offset` is relative to the
 /// start of the range; `size` is 1, 2 or 4 bytes.

@@ -23,6 +23,7 @@ pub mod firmware;
 pub mod host;
 pub mod machine;
 pub mod memory;
+pub mod net;
 
 pub use backend::{Kicker, hardware_backend_status};
 pub use cpu::{BootState, Registers};

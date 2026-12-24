@@ -39,6 +39,10 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
   VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`
 - **USB UHCI** (PIIX3) con un **tablet USB HID**: il puntatore dell'host si muove nel guest senza
   doverlo catturare; in assenza di driver USB si usa il mouse PS/2
+- Fino a 4 schede di rete **Intel PRO/1000 MT (82540EM, e1000)** con offload dei checksum e TSO,
+  collegate a una **NAT in modalità utente** come quella di VirtualBox: rete 10.0.2.0/24 con DHCP,
+  DNS (risolto dall'host), TCP/UDP verso Internet, ping del gateway e **inoltro delle porte**
+  (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso
 - IDE PIIX3 con DMA bus-master: dischi ATA sul canale primario, **CD-ROM ATAPI** sul secondario (boot El Torito)
 - UART 16550A su COM1 (`0x3F8`, IRQ 4), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
 
@@ -127,14 +131,14 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 
 ## Stato e prossimi passi
 
-Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete e la fase 3 è a
-buon punto: CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
+Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete, la fase 3 è a
+buon punto e la fase 4 è iniziata (impostazioni per macchina, rete NAT): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
 Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
-si spegne in modo pulito (pulsante "Arresta" della finestra). Prossimi passi:
-le ultime rifiniture della fase 3, poi la fase 4 (rete, più CPU, AHCI/virtio,
-snapshot a caldo, UEFI).
+naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
+"Arresta" della finestra). Prossimi passi: più CPU, AHCI/virtio, snapshot a
+caldo, UEFI e le ultime rifiniture della fase 3.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

@@ -11,6 +11,7 @@ use crate::devices::ata::{
 use crate::devices::chipset::{ChipsetHandle, ChipsetPorts};
 use crate::devices::cmos::Cmos;
 use crate::devices::debug_exit::{self, DebugExit};
+use crate::devices::e1000::{self, E1000};
 use crate::devices::fwcfg;
 use crate::devices::i8042::I8042;
 use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
@@ -21,15 +22,16 @@ use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
-use crate::devices::{IoBus, Shared};
+use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
+use crate::net::nat::{self, NatConfig};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
-use cardbox_core::{Accel, BootDevice, Firmware, VmConfig, VmManager};
+use cardbox_core::{Accel, BootDevice, Firmware, NetAttachment, VmConfig, VmManager};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -272,12 +274,31 @@ impl StopFlags {
     }
 }
 
+/// A device in a PCI memory BAR: where it is decoded (u64::MAX: not),
+/// its size and the device.
+struct MmioRange {
+    base: Arc<AtomicU64>,
+    size: u64,
+    dev: Box<dyn MmioDevice>,
+}
+
 struct Monitor {
     bus: IoBus,
     flags: StopFlags,
     chipset: ChipsetHandle,
     vga: Vga,
+    mmio: Vec<MmioRange>,
     mmio_warned: u32,
+}
+
+impl Monitor {
+    fn mmio_device(&mut self, addr: u64) -> Option<(&mut Box<dyn MmioDevice>, u64)> {
+        self.mmio.iter_mut().find_map(|r| {
+            let base = r.base.load(Ordering::Acquire);
+            (base != u64::MAX && addr >= base && addr - base < r.size)
+                .then(|| (&mut r.dev, addr - base))
+        })
+    }
 }
 
 impl IoHandler for Monitor {
@@ -304,6 +325,9 @@ impl IoHandler for Monitor {
         if is_vga_window(addr) {
             return self.vga.mmio_read(addr, data);
         }
+        if let Some((dev, off)) = self.mmio_device(addr) {
+            return dev.mmio_read(off, data);
+        }
         if let Some(off) = ioapic_offset(addr) {
             if let Some(io) = &mut self.chipset.lock().ioapic {
                 let v = io.mmio_read(off & !3).to_le_bytes();
@@ -322,6 +346,9 @@ impl IoHandler for Monitor {
     fn mmio_write(&mut self, addr: u64, data: &[u8]) {
         if is_vga_window(addr) {
             return self.vga.mmio_write(addr, data);
+        }
+        if let Some((dev, off)) = self.mmio_device(addr) {
+            return dev.mmio_write(off, data);
         }
         if let Some(off) = ioapic_offset(addr) {
             let mut c = self.chipset.lock();
@@ -578,6 +605,51 @@ impl Machine {
                 None,
             ],
         );
+        // Network cards: Intel 82540EM in slots 3-6.
+        let mut mmio = Vec::new();
+        for (i, n) in cfg.network.iter().enumerate().filter(|(_, n)| n.enabled) {
+            let dev = 3 + i as u8;
+            let mac = n
+                .mac_bytes()
+                .unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56 + i as u8]);
+            let (base, sink) = e1000::bar_address();
+            let io_base = Arc::new(AtomicU32::new(0));
+            pci.add(dev, 0, e1000::pci_function(sink, io_base.clone()));
+            let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), dev, 0);
+            let nat = n.attachment == NetAttachment::Nat;
+            let (to_nat, from_guest) = std::sync::mpsc::channel::<Vec<u8>>();
+            let card = E1000::new(
+                mem.clone(),
+                irq,
+                mac,
+                nat,
+                Box::new(move |f: &[u8]| {
+                    let _ = to_nat.send(f.to_vec());
+                }),
+            );
+            if nat {
+                let handle = card.handle();
+                let r = nat::spawn(
+                    NatConfig {
+                        index: i as u8,
+                        guest_mac: mac,
+                        forwards: n.port_forwards.clone(),
+                    },
+                    from_guest,
+                    Box::new(move |f: &[u8]| handle.deliver(f)),
+                );
+                if let Err(e) = r {
+                    log::warn!("network adapter {}: cannot start the NAT: {e}", i + 1);
+                }
+            }
+            let id = bus.add(Box::new(card.clone()));
+            bus.map_dynamic(id, e1000::IO_SIZE as u16, io_base);
+            mmio.push(MmioRange {
+                base,
+                size: e1000::MMIO_SIZE,
+                dev: Box::new(card),
+            });
+        }
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
         let id = bus.add(Box::new(uhci));
@@ -647,6 +719,7 @@ impl Machine {
                 flags,
                 chipset,
                 vga: vga.clone(),
+                mmio,
                 mmio_warned: 0,
             },
             running: Arc::new(AtomicBool::new(false)),

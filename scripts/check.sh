@@ -40,7 +40,9 @@ if command -v wsl.exe >/dev/null 2>&1 && [ "${CHECK_WSL:-1}" = 1 ]; then
     step "Linux (WSL $distro): tests with KVM"
     repo="$(wsl.exe -d "$distro" -- wslpath -a "$(pwd -W)" | tr -d '\r')"
     MSYS_NO_PATHCONV=1 wsl.exe -d "$distro" -- bash -lc \
-        "cd '$repo' && CARGO_TARGET_DIR=\$HOME/cardbox-target ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-vmm -p cardbox --locked"
+        "cd '$repo' && CARGO_TARGET_DIR=\$HOME/cardbox-target ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-vmm -p cardbox --locked \
+        && if command -v pkg-config >/dev/null; then ~/.cargo/bin/cargo check -q -p cardbox-gui --locked; \
+           else echo 'pkg-config missing: GUI not checked'; fi"
 fi
 
 step "all checks passed"

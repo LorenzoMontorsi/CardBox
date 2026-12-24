@@ -6,7 +6,9 @@
 //! | 00.0   | i440FX host bridge             | 8086:1237 |
 //! | 01.0   | PIIX3 PCI-to-ISA bridge        | 8086:7000 |
 //! | 01.1   | PIIX3 IDE (legacy ports/IRQs)  | 8086:7010 |
+//! | 01.2   | PIIX3 USB UHCI                 | 8086:7020 |
 //! | 02.0   | standard VGA (Bochs/QEMU)      | 1234:1111 |
+//! | 03-06  | Intel 82540EM network cards    | 8086:100E |
 //!
 //! The IDE function runs in compatibility mode: the channels stay at
 //! 0x1F0/0x170 with IRQ 14/15 (emulated by `ata`); BAR4 holds the
