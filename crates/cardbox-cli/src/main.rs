@@ -124,6 +124,10 @@ enum Command {
         /// Print the VGA text screen when the machine stops.
         #[arg(long)]
         screen: bool,
+        /// Type on the guest keyboard after a delay: "SECONDS:TEXT", with
+        /// keys such as {enter} {tab} {esc} {down} (repeatable).
+        #[arg(long = "type", value_name = "SECONDS:TEXT")]
+        type_keys: Vec<String>,
     },
     /// Manage snapshots.
     Snapshot {
@@ -454,6 +458,7 @@ fn run(cli: Cli) -> Result<i32> {
             firmware,
             firmware_log,
             screen,
+            type_keys,
         } => {
             let opts = StartOptions {
                 accel,
@@ -463,6 +468,7 @@ fn run(cli: Cli) -> Result<i32> {
                 firmware,
                 firmware_log,
                 screen,
+                type_keys,
             };
             return start(&manager, &vm, opts);
         }
@@ -552,6 +558,7 @@ struct StartOptions {
     firmware: Option<Firmware>,
     firmware_log: Option<PathBuf>,
     screen: bool,
+    type_keys: Vec<String>,
 }
 
 type SharedStop = std::sync::Arc<std::sync::Mutex<Option<cardbox_vmm::StopHandle>>>;
@@ -575,6 +582,18 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
     }
     // The machine is rebuilt on a guest reset, so Ctrl+C and the timeout
     // act on whichever instance is current.
+    let mut scripted = Vec::new();
+    for t in &o.type_keys {
+        let (secs, text) = t
+            .split_once(':')
+            .with_context(|| format!("--type {t:?}: expected SECONDS:TEXT"))?;
+        let secs: f64 = secs
+            .trim()
+            .parse()
+            .with_context(|| format!("--type {t:?}: bad delay"))?;
+        let strokes = cardbox_vmm::devices::keymap::type_text(text).map_err(anyhow::Error::msg)?;
+        scripted.push((Duration::from_secs_f64(secs), strokes));
+    }
     let current: SharedStop = Default::default();
     let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let power_off = {
@@ -649,6 +668,17 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             return Ok(0);
         }
         let display = machine.display();
+        // Scripted typing (first boot only).
+        for (delay, strokes) in std::mem::take(&mut scripted) {
+            let kb = machine.keyboard();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                for s in strokes {
+                    kb.push_scancodes(&s);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+        }
         let result = machine.run();
         *current.lock().unwrap() = None;
         std::io::stdout().flush().ok();

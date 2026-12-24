@@ -18,12 +18,17 @@ pub struct Chipset {
 impl Chipset {
     /// Raises IRQ0 if the PIT has fired.
     pub fn update_timers(&mut self, now: Instant) {
-        if self.pit.tick(now) {
+        // One tick at a time: the next one is raised once the guest has
+        // taken the previous interrupt (an edge on a latched IRR is lost).
+        if !self.pic.requested(0) && self.pit.tick(now) {
             self.pic.pulse(0);
         }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
+        if self.pic.requested(0) {
+            return None; // waiting for the guest to take IRQ0
+        }
         self.pit.next_deadline()
     }
 }

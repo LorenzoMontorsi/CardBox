@@ -2,9 +2,9 @@
 
 use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpu, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
-use crate::devices::IoBus;
 use crate::devices::ata::{
-    AtaChannel, AtaDevice, Cdrom, PRIMARY_CMD, PRIMARY_CTRL, SECONDARY_CMD, SECONDARY_CTRL,
+    AtaChannel, AtaDevice, BusMaster, Cdrom, PRIMARY_CMD, PRIMARY_CTRL, SECONDARY_CMD,
+    SECONDARY_CTRL,
 };
 use crate::devices::chipset::{ChipsetHandle, ChipsetPorts};
 use crate::devices::cmos::Cmos;
@@ -12,8 +12,10 @@ use crate::devices::debug_exit::{self, DebugExit};
 use crate::devices::fwcfg;
 use crate::devices::i8042::I8042;
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
+use crate::devices::pci::{self, PciBus};
 use crate::devices::serial::{COM1, Serial};
 use crate::devices::vga::{TextScreen, Vga};
+use crate::devices::{IoBus, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE};
 use crate::{Result, VmmError};
@@ -21,7 +23,7 @@ use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
 use cardbox_core::{Accel, Firmware, VmConfig, VmManager};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -134,6 +136,32 @@ impl StopHandle {
     }
 }
 
+/// While alive, asks the host for 1 ms timer resolution: Windows rounds
+/// sleeps and timed waits to 15.6 ms by default, which would deliver the
+/// guest's 1 kHz timer interrupt at ~64 Hz.
+struct TimerResolution;
+
+impl TimerResolution {
+    fn fine() -> Self {
+        #[cfg(windows)]
+        // SAFETY: plain Win32 call, balanced in Drop.
+        unsafe {
+            windows::Win32::Media::timeBeginPeriod(1);
+        }
+        TimerResolution
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: balances timeBeginPeriod above.
+        unsafe {
+            windows::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
 /// Read access to the screen from another thread (the VM window).
 #[derive(Clone)]
 pub struct Display {
@@ -179,15 +207,26 @@ struct Monitor {
 
 impl IoHandler for Monitor {
     fn io_in(&mut self, port: u16, size: u8) -> u32 {
-        self.bus.read(port, size)
+        let v = self.bus.read(port, size);
+        log::trace!("in  {port:#06x}/{size} -> {v:#x}");
+        v
     }
 
     fn io_out(&mut self, port: u16, size: u8, value: u32) {
+        log::trace!("out {port:#06x}/{size} <- {value:#x}");
         self.bus.write(port, size, value)
     }
 
+    fn io_in_bulk(&mut self, port: u16, size: u8, out: &mut [u8]) {
+        self.bus.read_bulk(port, size, out);
+    }
+
+    fn io_out_bulk(&mut self, port: u16, size: u8, data: &[u8]) {
+        self.bus.write_bulk(port, size, data);
+    }
+
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]) {
-        if self.mmio_warned < 16 {
+        if self.mmio_warned < 64 {
             self.mmio_warned += 1;
             log::debug!("MMIO read at {addr:#x} ({} bytes): no device", data.len());
         }
@@ -195,7 +234,7 @@ impl IoHandler for Monitor {
     }
 
     fn mmio_write(&mut self, addr: u64, data: &[u8]) {
-        if self.mmio_warned < 16 {
+        if self.mmio_warned < 64 {
             self.mmio_warned += 1;
             log::debug!("MMIO write at {addr:#x} ({data:02x?}): no device");
         }
@@ -227,6 +266,7 @@ pub struct Machine {
     running: Arc<AtomicBool>,
     vga: Vga,
     firmware: Firmware,
+    serial: Serial,
 }
 
 /// Opens the disks attached to a machine (by slot).
@@ -361,10 +401,16 @@ impl Machine {
             bus.map(id, fwcfg::SELECTOR_PORT, 2);
         }
 
+        let ide_bm = Arc::new(AtomicU32::new(0));
+        let pci = PciBus::new(pci::i440fx_piix3(ide_bm.clone()), flags.reset.clone());
+        let id = bus.add(Box::new(pci));
+        bus.map(id, pci::CONFIG_ADDRESS, 8);
+
         let id = bus.add(Box::new(vga.clone()));
         bus.map_at(id, 0x3B0, 0x30, 0x3B0);
 
-        let id = bus.add(Box::new(Serial::new(opts.serial_out, opts.serial_in)));
+        let serial = Serial::with_irq(opts.serial_out, opts.serial_in, Some(chipset.clone()));
+        let id = bus.add(Box::new(serial.clone()));
         bus.map(id, COM1, 8);
 
         let primary = AtaChannel::new(
@@ -372,15 +418,21 @@ impl Machine {
             slave.map(AtaDevice::Disk),
             14,
             Some(chipset.clone()),
-        );
-        let id = bus.add(Box::new(primary));
+        )
+        .with_dma(mem.clone());
+        let secondary =
+            AtaChannel::new(cdrom.map(AtaDevice::Cdrom), None, 15, Some(chipset.clone()))
+                .with_dma(mem.clone());
+        let primary = Arc::new(Mutex::new(primary));
+        let secondary = Arc::new(Mutex::new(secondary));
+        let id = bus.add(Box::new(Shared(primary.clone())));
         bus.map(id, PRIMARY_CMD, 8);
         bus.map_at(id, PRIMARY_CTRL, 1, 8);
-        let secondary =
-            AtaChannel::new(cdrom.map(AtaDevice::Cdrom), None, 15, Some(chipset.clone()));
-        let id = bus.add(Box::new(secondary));
+        let id = bus.add(Box::new(Shared(secondary.clone())));
         bus.map(id, SECONDARY_CMD, 8);
         bus.map_at(id, SECONDARY_CTRL, 1, 8);
+        let id = bus.add(Box::new(BusMaster { primary, secondary }));
+        bus.map_dynamic(id, 16, ide_bm);
 
         let id = bus.add(Box::new(DebugExit::new(flags.exit_code.clone())));
         bus.map(id, debug_exit::PORT, 1);
@@ -408,6 +460,7 @@ impl Machine {
             running: Arc::new(AtomicBool::new(false)),
             vga,
             firmware,
+            serial,
         })
     }
 
@@ -464,10 +517,12 @@ impl Machine {
         let s = stop.clone();
         let chipset = self.monitor.chipset.clone();
         let kicker = self.vcpu.kicker();
+        let serial = self.serial.clone();
         let handle = std::thread::Builder::new()
             .name("cardbox-timer".into())
             .spawn(move || {
                 while !s.load(Ordering::SeqCst) {
+                    serial.poll(); // host input may have arrived
                     if chipset.interrupt_pending() {
                         kicker();
                         std::thread::sleep(Duration::from_micros(500));
@@ -483,6 +538,7 @@ impl Machine {
     /// Runs the guest until it stops. Blocks the calling thread.
     pub fn run(&mut self) -> Result<RunReport> {
         let start = Instant::now();
+        let _timer_resolution = TimerResolution::fine();
         self.running.store(true, Ordering::SeqCst);
         let (ticker_stop, ticker) = self.start_ticker();
         let result = self.vcpu.run(&mut self.monitor);

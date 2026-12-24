@@ -1,0 +1,251 @@
+//! PCI bus 0 with configuration mechanism #1 (ports 0xCF8/0xCFC) and the
+//! i440FX/PIIX3 chipset functions of a classic PC:
+//!
+//! | dev.fn | device                         | id        |
+//! |--------|--------------------------------|-----------|
+//! | 00.0   | i440FX host bridge             | 8086:1237 |
+//! | 01.0   | PIIX3 PCI-to-ISA bridge        | 8086:7000 |
+//! | 01.1   | PIIX3 IDE (legacy ports/IRQs)  | 8086:7010 |
+//!
+//! The IDE function runs in compatibility mode: the channels stay at
+//! 0x1F0/0x170 with IRQ 14/15 (emulated by `ata`); BAR4 holds the
+//! bus-master DMA registers, decoded wherever the guest maps it.
+//!
+//! Port 0xCF9 is the PIIX reset control register.
+
+use super::PortDevice;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub const CONFIG_ADDRESS: u16 = 0xCF8;
+
+/// One PCI function: 256 bytes of configuration space and a mask of the
+/// bits the guest may change.
+#[derive(Clone)]
+pub struct PciFunction {
+    config: [u8; 256],
+    wmask: [u8; 256],
+    /// I/O BARs: (config offset, decoded base shared with the I/O bus).
+    io_bars: Vec<(usize, Arc<AtomicU32>)>,
+}
+
+impl PciFunction {
+    pub fn new(vendor: u16, device: u16, revision: u8, class: u32, header_type: u8) -> Self {
+        let mut f = PciFunction {
+            config: [0; 256],
+            wmask: [0; 256],
+            io_bars: Vec::new(),
+        };
+        f.set16(0x00, vendor);
+        f.set16(0x02, device);
+        f.config[0x08] = revision;
+        f.config[0x09] = class as u8; // programming interface
+        f.config[0x0A] = (class >> 8) as u8; // subclass
+        f.config[0x0B] = (class >> 16) as u8; // class
+        f.config[0x0E] = header_type;
+        f.set16(0x06, 0x0280); // status: medium DEVSEL, fast back-to-back
+        // Command, cache line size, latency timer, interrupt line and the
+        // device-specific area are writable.
+        f.wmask[0x04] = 0x07; // I/O, memory, bus master
+        f.wmask[0x05] = 0x01;
+        f.wmask[0x0C] = 0xFF;
+        f.wmask[0x0D] = 0xFF;
+        f.wmask[0x3C] = 0xFF;
+        f.wmask[0x40..].fill(0xFF);
+        f
+    }
+
+    pub fn set8(&mut self, off: usize, v: u8) {
+        self.config[off] = v;
+    }
+
+    pub fn set16(&mut self, off: usize, v: u16) {
+        self.config[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Implements BAR `index` as an I/O range of `size` bytes (a power of
+    /// two). `base` receives the decoded address (0 when not decoded) and
+    /// is meant for [`IoBus::map_dynamic`](super::IoBus::map_dynamic).
+    pub fn add_io_bar(&mut self, index: usize, size: u32, base: Arc<AtomicU32>) {
+        let off = 0x10 + 4 * index;
+        // All address bits above the size are writable, upper 16 included:
+        // firmware sizes the BAR by writing all ones and expects them back.
+        let mask = !(size - 1);
+        self.config[off..off + 4].copy_from_slice(&1u32.to_le_bytes()); // I/O space
+        self.wmask[off..off + 4].copy_from_slice(&(mask & !3).to_le_bytes());
+        self.io_bars.push((off, base));
+        self.update_bars();
+    }
+
+    fn update_bars(&self) {
+        let io_enabled = self.config[0x04] & 1 != 0;
+        for (off, base) in &self.io_bars {
+            let v = self.read(*off, 4) & !3; // above 0xFFFF while being sized: never decoded
+            base.store(if io_enabled { v } else { 0 }, Ordering::Relaxed);
+        }
+    }
+
+    pub fn get8(&self, off: usize) -> u8 {
+        self.config[off]
+    }
+
+    fn read(&self, off: usize, size: usize) -> u32 {
+        let mut v = 0u32;
+        for i in 0..size {
+            v |= (self.config[(off + i) & 0xFF] as u32) << (8 * i);
+        }
+        v
+    }
+
+    fn write(&mut self, off: usize, size: usize, value: u32) {
+        for i in 0..size {
+            let o = (off + i) & 0xFF;
+            let m = self.wmask[o];
+            let b = (value >> (8 * i)) as u8;
+            self.config[o] = (self.config[o] & !m) | (b & m);
+        }
+        if !self.io_bars.is_empty() {
+            self.update_bars();
+        }
+    }
+}
+
+/// The i440FX/PIIX3 functions described in the module documentation.
+/// `ide_bm` receives the I/O base of the IDE bus-master registers.
+pub fn i440fx_piix3(ide_bm: Arc<AtomicU32>) -> Vec<(u8, u8, PciFunction)> {
+    let host = PciFunction::new(0x8086, 0x1237, 0x02, 0x06_00_00, 0x00);
+    // PIIX3 ISA bridge: multifunction device. PIRQ routing registers
+    // (0x60-0x63) default to "disabled".
+    let mut isa = PciFunction::new(0x8086, 0x7000, 0x00, 0x06_01_00, 0x80);
+    for r in 0x60..0x64 {
+        isa.set8(r, 0x80);
+    }
+    isa.set16(0x06, 0x0200);
+    // PIIX3 IDE: compatibility mode on both channels, bus-master capable.
+    let mut ide = PciFunction::new(0x8086, 0x7010, 0x00, 0x01_01_80, 0x00);
+    ide.set8(0x41, 0x80); // IDETIM primary: decode enable
+    ide.set8(0x43, 0x80); // IDETIM secondary: decode enable
+    ide.add_io_bar(4, 16, ide_bm); // bus-master IDE registers
+    vec![(0, 0, host), (1, 0, isa), (1, 1, ide)]
+}
+
+pub struct PciBus {
+    address: u32,
+    functions: Vec<(u8, u8, PciFunction)>,
+    reset_control: u8,
+    reset: Arc<AtomicBool>,
+}
+
+impl PciBus {
+    /// `reset` is set when the guest resets the system through port 0xCF9.
+    pub fn new(functions: Vec<(u8, u8, PciFunction)>, reset: Arc<AtomicBool>) -> Self {
+        PciBus {
+            address: 0,
+            functions,
+            reset_control: 0,
+            reset,
+        }
+    }
+
+    fn target(&mut self) -> Option<&mut PciFunction> {
+        if self.address & 0x8000_0000 == 0 || (self.address >> 16) & 0xFF != 0 {
+            return None;
+        }
+        let dev = ((self.address >> 11) & 0x1F) as u8;
+        let func = ((self.address >> 8) & 7) as u8;
+        self.functions
+            .iter_mut()
+            .find(|(d, f, _)| *d == dev && *f == func)
+            .map(|(_, _, pf)| pf)
+    }
+}
+
+impl PortDevice for PciBus {
+    /// Mapped at 0xCF8 with 8 ports: offsets 0-3 are CONFIG_ADDRESS (and
+    /// 0xCF9 reset control), offsets 4-7 CONFIG_DATA.
+    fn read(&mut self, offset: u16, size: u8) -> u32 {
+        match (offset, size) {
+            (0, 4) => self.address,
+            (1, 1) => self.reset_control as u32,
+            (4..=7, _) => {
+                let reg = (self.address & 0xFC) as usize + (offset as usize - 4);
+                let size = size as usize;
+                self.target()
+                    .map(|f| f.read(reg, size))
+                    .unwrap_or(super::size_mask(size as u8))
+            }
+            _ => super::size_mask(size),
+        }
+    }
+
+    fn write(&mut self, offset: u16, size: u8, value: u32) {
+        match (offset, size) {
+            (0, 4) => self.address = value & 0x80FF_FFFC,
+            (1, 1) => {
+                // Bit 2 starts the reset selected by bit 1 (hard/soft).
+                if value & 0x04 != 0 && self.reset_control & 0x04 == 0 {
+                    self.reset.store(true, Ordering::SeqCst);
+                }
+                self.reset_control = value as u8 & 0x0A;
+            }
+            (4..=7, _) => {
+                let reg = (self.address & 0xFC) as usize + (offset as usize - 4);
+                if let Some(f) = self.target() {
+                    f.write(reg, size as usize, value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(bus: &mut PciBus, dev: u32, func: u32, reg: u32) -> u32 {
+        bus.write(0, 4, 0x8000_0000 | dev << 11 | func << 8 | reg);
+        bus.read(4, 4)
+    }
+
+    #[test]
+    fn enumerate_and_write_masks() {
+        let reset = Arc::new(AtomicBool::new(false));
+        let bm = Arc::new(AtomicU32::new(0));
+        let mut bus = PciBus::new(i440fx_piix3(bm.clone()), reset.clone());
+        // Linux's type 1 probe: the address latch reads back.
+        bus.write(0, 4, 0x8000_0000);
+        assert_eq!(bus.read(0, 4), 0x8000_0000);
+        assert_eq!(cfg(&mut bus, 0, 0, 0), 0x1237_8086);
+        assert_eq!(cfg(&mut bus, 1, 0, 0), 0x7000_8086);
+        assert_eq!(
+            cfg(&mut bus, 1, 0, 0x0C) >> 16 & 0xFF,
+            0x80,
+            "multifunction"
+        );
+        assert_eq!(cfg(&mut bus, 1, 1, 0x08) >> 8, 0x01_01_80, "IDE class");
+        assert_eq!(cfg(&mut bus, 2, 0, 0), 0xFFFF_FFFF, "empty slot");
+        // Vendor ID is read-only, command register writable; BAR4 sizes as
+        // 16 I/O ports and is decoded once I/O is enabled.
+        bus.write(0, 4, 0x8000_0000 | 1 << 11 | 1 << 8);
+        bus.write(4, 2, 0xFFFF);
+        assert_eq!(bus.read(4, 2), 0x8086);
+        bus.write(0, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | 0x04);
+        bus.write(4, 2, 0x0005);
+        assert_eq!(bus.read(4, 2), 0x0005);
+        bus.write(0, 4, 0x8000_0000 | 1 << 11 | 1 << 8 | 0x20);
+        bus.write(4, 4, 0xFFFF_FFFF);
+        assert_eq!(bus.read(4, 4), 0xFFFF_FFF1);
+        bus.write(4, 4, 0xC000);
+        assert_eq!(bus.read(4, 4), 0xC001);
+        assert_eq!(bm.load(Ordering::Relaxed), 0xC000, "I/O enabled above");
+        // Byte access through the data port: register 0x62 (PIRQC).
+        bus.write(0, 4, 0x8000_0000 | 1 << 11 | 0x60);
+        assert_eq!(bus.read(6, 1), 0x80);
+        // Reset through 0xCF9.
+        bus.write(1, 1, 0x02);
+        assert!(!reset.load(Ordering::SeqCst));
+        bus.write(1, 1, 0x06);
+        assert!(reset.load(Ordering::SeqCst));
+    }
+}

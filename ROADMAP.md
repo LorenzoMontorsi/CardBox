@@ -26,12 +26,19 @@ tastiera lo comanda. Scegliendo "Start Linux Mint" il kernel a 64 bit parte
 9. ✅ Test a 32 bit: settore di boot in protected mode, avvio diretto e tramite BIOS
 - ✅ Verificato anche su Linux con KVM (Ubuntu 26.04 in WSL2): test hardware, demo via SeaBIOS e menu della ISO di Mint
 
-## Fase 2: avvio del kernel Linux ⏳
-Traguardo: il kernel di Mint parte e arriva a montare la ISO.
-1. Bus PCI (config space 0xCF8/0xCFC): host bridge i440FX, PIIX3 ISA, PIIX IDE
-2. Local APIC (emulazione WHP xAPIC / KVM irqchip), IOAPIC, tabelle MP/ACPI
-3. Più memoria (GB), e820 via fw_cfg, TSC/clock stabile
-4. IRQ dell'IDE e DMA bus-master (PIIX) per prestazioni
+## Fase 2: avvio del kernel Linux ✅
+Traguardo raggiunto: la live di Linux Mint 27 si avvia fino al login
+(seriale e console testuale) in circa 30 secondi su WHP; verificato anche su
+KVM (Ubuntu in WSL2).
+1. ✅ Bus PCI (config space 0xCF8/0xCFC, reset 0xCF9): host bridge i440FX, PIIX3 ISA, PIIX3 IDE
+2. ✅ Interrupt in modalità PIC 8259: l'APIC è nascosto nel CPUID (WHP: lista CPUID della partizione;
+   KVM: CPUID e MSR APIC_BASE). Local APIC e IOAPIC veri passano alla fase 4, insieme a SMP
+3. ✅ Memoria in GB (CMOS, buco PCI), orologio stabile: risoluzione del timer a 1 ms su Windows e
+   recupero dei tick persi del PIT
+4. ✅ DMA bus-master del PIIX (multiword DMA) per dischi e CD-ROM
+- ✅ UART 16550A con IRQ4, FIFO e loopback (console seriale di Linux)
+- ✅ I/O stringa (`rep ins/outs`) in blocco su WHP: un'uscita della VM per pagina invece che per elemento
+- ✅ CLI `start --type "SECONDI:testo"` per digitare nel guest da script (es. modificare la riga di avvio)
 
 ## Fase 3: desktop grafico ⏳
 Traguardo: Cinnamon live a schermo.

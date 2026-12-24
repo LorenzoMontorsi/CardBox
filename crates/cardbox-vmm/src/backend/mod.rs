@@ -27,6 +27,22 @@ pub enum CpuExit {
 pub trait IoHandler {
     fn io_in(&mut self, port: u16, size: u8) -> u32;
     fn io_out(&mut self, port: u16, size: u8, value: u32);
+    /// `rep ins`: `out.len() / size` reads of the same port.
+    fn io_in_bulk(&mut self, port: u16, size: u8, out: &mut [u8]) {
+        for c in out.chunks_mut(size as usize) {
+            let v = self.io_in(port, size).to_le_bytes();
+            let n = c.len();
+            c.copy_from_slice(&v[..n]);
+        }
+    }
+    /// `rep outs`: writes of consecutive elements of `data`.
+    fn io_out_bulk(&mut self, port: u16, size: u8, data: &[u8]) {
+        for c in data.chunks(size as usize) {
+            let mut v = [0u8; 4];
+            v[..c.len()].copy_from_slice(c);
+            self.io_out(port, size, u32::from_le_bytes(v));
+        }
+    }
     /// Access to guest-physical addresses not backed by RAM/ROM.
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]);
     fn mmio_write(&mut self, addr: u64, data: &[u8]);

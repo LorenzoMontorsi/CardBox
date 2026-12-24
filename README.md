@@ -31,10 +31,10 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 
 - CPU x86 (1 vCPU): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
 - Firmware **SeaBIOS** + SeaVGABIOS dal vettore di reset, oppure avvio diretto del settore di boot
-- PIC 8259 master/slave, PIT 8254, CMOS/RTC, porta 0x61, porta 0x92, controller PS/2 i8042 (tastiera)
+- Chipset i440FX/PIIX3 sul bus PCI, PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92, controller PS/2 i8042 (tastiera)
 - VGA in modo testo (registri, palette, cursore), mostrata nella finestra `cardbox-vm`
-- IDE primario: dischi ATA PIO (LBA28/CHS). IDE secondario: **CD-ROM ATAPI** per le ISO (boot El Torito)
-- UART 16550 su COM1 (`0x3F8`), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
+- IDE PIIX3 con DMA bus-master: dischi ATA sul canale primario, **CD-ROM ATAPI** sul secondario (boot El Torito)
+- UART 16550A su COM1 (`0x3F8`, IRQ 4), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
 
 ### Dischi virtuali
 
@@ -73,6 +73,8 @@ cardbox cdrom Mint ~/Downloads/linuxmint-27-cinnamon-64bit.iso
 cardbox-vm Mint                                  # finestra con lo schermo del guest
 cardbox start Mint --timeout 20 --screen         # oppure da terminale: stampa lo schermo alla fine
 cardbox start Mint --firmware-log bios.log       # log di debug di SeaBIOS
+# avvio di Linux con la console sulla seriale (scrive nel guest dopo 3 secondi):
+cardbox start Mint --type "3:{tab}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs} console=ttyS0{enter}"
 ```
 
 Altri comandi:
@@ -115,10 +117,10 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 
 ## Stato e prossimi passi
 
-La fase 1 della [scaletta](ROADMAP.md) è completa: SeaBIOS avvia la ISO di
-Linux Mint 27 fino al menu di avvio, comandabile da tastiera, e il kernel a
-64 bit parte. Prossimi passi (fase 2): bus PCI, Local APIC/IOAPIC, ACPI, così
-che il kernel Linux completi l'avvio; poi grafica VBE e mouse (fase 3).
+Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete: la ISO live di
+Linux Mint 27 si avvia fino al login (console testuale e seriale) in circa
+30 secondi, su Windows (WHP) e su Linux (KVM). Prossimo passo (fase 3): la
+grafica (VGA/VBE e framebuffer) e il mouse, per arrivare al desktop Cinnamon.
 
 ## Licenza
 

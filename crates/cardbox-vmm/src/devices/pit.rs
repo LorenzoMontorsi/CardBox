@@ -2,6 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+/// Overdue timer ticks caught up instead of dropped.
+const MAX_TICK_BACKLOG: u32 = 50;
+
 pub const PIT_HZ: u64 = 1_193_182;
 
 fn ticks_to_duration(t: u64) -> Duration {
@@ -115,7 +118,8 @@ impl Pit {
         }
     }
 
-    /// Advances channel 0; returns true when IRQ0 must be raised.
+    /// Advances channel 0 by one period; returns true when IRQ0 must be
+    /// raised. Call again to deliver ticks that are still overdue.
     pub fn tick(&mut self, now: Instant) -> bool {
         let c = &mut self.ch[0];
         let Some(due) = c.next_irq else { return false };
@@ -126,10 +130,12 @@ impl Pit {
             2 | 3 => {
                 let p = c.period().max(Duration::from_micros(50));
                 let mut next = due + p;
-                if next <= now {
-                    // Fell behind (host was busy): coalesce missed ticks.
+                if now.saturating_duration_since(next) > p * MAX_TICK_BACKLOG {
+                    // Far behind (host busy, IRQ0 masked): drop the backlog.
                     next = now + p;
                 }
+                // Otherwise missed ticks are delivered back to back, so a
+                // guest counting timer interrupts (jiffies) keeps time.
                 Some(next)
             }
             _ => None,

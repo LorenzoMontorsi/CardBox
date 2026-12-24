@@ -198,6 +198,15 @@ impl DualPic {
         self.set_irq(irq, false);
     }
 
+    /// Whether `irq` is latched in the request register (not yet taken).
+    pub fn requested(&self, irq: u8) -> bool {
+        if irq < 8 {
+            self.master.irr & (1 << irq) != 0
+        } else {
+            self.slave.irr & (1 << (irq - 8)) != 0
+        }
+    }
+
     pub fn has_interrupt(&self) -> bool {
         self.master.pending().is_some()
     }

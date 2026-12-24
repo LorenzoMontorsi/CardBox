@@ -1,12 +1,17 @@
 //! Emulated devices on the x86 I/O port bus.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
 pub mod ata;
 pub mod chipset;
 pub mod cmos;
 pub mod debug_exit;
 pub mod fwcfg;
 pub mod i8042;
+pub mod keymap;
 pub mod misc;
+pub mod pci;
 pub mod pic;
 pub mod pit;
 pub mod serial;
@@ -17,6 +22,35 @@ pub mod vga;
 pub trait PortDevice: Send {
     fn read(&mut self, offset: u16, size: u8) -> u32;
     fn write(&mut self, offset: u16, size: u8, value: u32);
+
+    /// Repeated reads of `size` bytes each (`rep ins`), packed little
+    /// endian into `out`. Devices with a data FIFO can copy it directly.
+    fn read_bulk(&mut self, offset: u16, size: u8, out: &mut [u8]) {
+        read_bulk_by_element(self, offset, size, out)
+    }
+
+    /// Repeated writes (`rep outs`).
+    fn write_bulk(&mut self, offset: u16, size: u8, data: &[u8]) {
+        for c in data.chunks(size as usize) {
+            let mut v = [0u8; 4];
+            v[..c.len()].copy_from_slice(c);
+            self.write(offset, size, u32::from_le_bytes(v));
+        }
+    }
+}
+
+/// Default `read_bulk`: one `read` per element.
+pub fn read_bulk_by_element<D: PortDevice + ?Sized>(
+    dev: &mut D,
+    offset: u16,
+    size: u8,
+    out: &mut [u8],
+) {
+    for c in out.chunks_mut(size as usize) {
+        let v = dev.read(offset, size).to_le_bytes();
+        let n = c.len();
+        c.copy_from_slice(&v[..n]);
+    }
 }
 
 struct Mapping {
@@ -33,6 +67,33 @@ struct Mapping {
 pub struct IoBus {
     devices: Vec<Box<dyn PortDevice>>,
     maps: Vec<Mapping>,
+    dynamic: Vec<DynamicMapping>,
+}
+
+/// A port range whose base is programmed by the guest (a PCI I/O BAR):
+/// 0 in `base` means not decoded.
+struct DynamicMapping {
+    base: Arc<AtomicU32>,
+    len: u16,
+    device: usize,
+}
+
+/// Shares a device between the bus and other parts of the machine.
+pub struct Shared<T>(pub Arc<Mutex<T>>);
+
+impl<T: PortDevice> PortDevice for Shared<T> {
+    fn read(&mut self, offset: u16, size: u8) -> u32 {
+        self.0.lock().unwrap().read(offset, size)
+    }
+    fn write(&mut self, offset: u16, size: u8, value: u32) {
+        self.0.lock().unwrap().write(offset, size, value)
+    }
+    fn read_bulk(&mut self, offset: u16, size: u8, out: &mut [u8]) {
+        self.0.lock().unwrap().read_bulk(offset, size, out)
+    }
+    fn write_bulk(&mut self, offset: u16, size: u8, data: &[u8]) {
+        self.0.lock().unwrap().write_bulk(offset, size, data)
+    }
 }
 
 pub fn size_mask(size: u8) -> u32 {
@@ -76,11 +137,24 @@ impl IoBus {
         });
     }
 
+    /// Maps `len` ports of a device at a base the guest programs later.
+    pub fn map_dynamic(&mut self, device: usize, len: u16, base: Arc<AtomicU32>) {
+        self.dynamic.push(DynamicMapping { base, len, device });
+    }
+
     fn find(&self, port: u16) -> Option<(usize, u16)> {
         self.maps
             .iter()
             .find(|m| port >= m.base && (port - m.base) < m.len)
             .map(|m| (m.device, port - m.base + m.first_offset))
+            .or_else(|| {
+                self.dynamic.iter().find_map(|m| {
+                    let base = m.base.load(Ordering::Relaxed);
+                    let p = port as u32;
+                    (base != 0 && p >= base && p - base < m.len as u32)
+                        .then(|| (m.device, (p - base) as u16))
+                })
+            })
     }
 
     pub fn read(&mut self, port: u16, size: u8) -> u32 {
@@ -90,6 +164,19 @@ impl IoBus {
                 log::trace!("unhandled in  port {port:#06x} size {size}");
                 size_mask(size)
             }
+        }
+    }
+
+    pub fn read_bulk(&mut self, port: u16, size: u8, out: &mut [u8]) {
+        match self.find(port) {
+            Some((d, off)) => self.devices[d].read_bulk(off, size, out),
+            None => out.fill(0xFF),
+        }
+    }
+
+    pub fn write_bulk(&mut self, port: u16, size: u8, data: &[u8]) {
+        if let Some((d, off)) = self.find(port) {
+            self.devices[d].write_bulk(off, size, data);
         }
     }
 

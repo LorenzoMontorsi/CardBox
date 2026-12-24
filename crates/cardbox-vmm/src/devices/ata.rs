@@ -6,10 +6,12 @@
 
 use super::PortDevice;
 use super::chipset::ChipsetHandle;
+use crate::memory::GuestMemory;
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const PRIMARY_CMD: u16 = 0x1F0;
 pub const PRIMARY_CTRL: u16 = 0x3F6;
@@ -109,6 +111,24 @@ enum Transfer {
     },
 }
 
+/// A DMA transfer waiting for (or started by) the bus master.
+#[derive(Clone, Copy, Debug)]
+enum DmaOp {
+    /// Disk sectors to guest memory (READ DMA).
+    DiskRead { lba: u64, count: u32 },
+    /// Guest memory to disk sectors (WRITE DMA).
+    DiskWrite { lba: u64, count: u32 },
+    /// CD sectors to guest memory (ATAPI READ with DMA).
+    CdRead { lba: u64, count: u32 },
+    /// The reply in `buf` to guest memory (other ATAPI commands with DMA).
+    Reply,
+}
+
+const BM_CMD_START: u8 = 0x01;
+const BM_ST_ACTIVE: u8 = 0x01;
+const BM_ST_ERROR: u8 = 0x02;
+const BM_ST_IRQ: u8 = 0x04;
+
 pub struct AtaChannel {
     devices: [Option<AtaDevice>; 2],
     irq: u8,
@@ -124,6 +144,15 @@ pub struct AtaChannel {
     transfer: Transfer,
     /// Byte count limit for the current ATAPI command.
     byte_limit: usize,
+    features: u8,
+    /// The current ATAPI command moves its data by DMA.
+    packet_dma: bool,
+    /// Bus-master DMA (PIIX IDE function): guest memory and registers.
+    mem: Option<Arc<GuestMemory>>,
+    dma: Option<DmaOp>,
+    bm_cmd: u8,
+    bm_status: u8,
+    bm_prd: u32,
 }
 
 impl AtaChannel {
@@ -147,9 +176,22 @@ impl AtaChannel {
             pos: 0,
             transfer: Transfer::None,
             byte_limit: 0,
+            features: 0,
+            packet_dma: false,
+            mem: None,
+            dma: None,
+            bm_cmd: 0,
+            bm_status: 0,
+            bm_prd: 0,
         };
         c.set_signature();
         c
+    }
+
+    /// Enables bus-master DMA into `mem` (devices then report DMA support).
+    pub fn with_dma(mut self, mem: Arc<GuestMemory>) -> Self {
+        self.mem = Some(mem);
+        self
     }
 
     fn empty(&self) -> bool {
@@ -292,7 +334,7 @@ impl AtaChannel {
                 put_string(&mut w[27..47], "CardBox HARDDISK");
                 w[47] = 0x8001;
                 w[49] = 0x0200;
-                w[53] = 0x0001;
+                w[53] = 0x0003;
                 w[54] = cyls;
                 w[55] = HEADS as u16;
                 w[56] = SPT as u16;
@@ -301,6 +343,7 @@ impl AtaChannel {
                 w[58] = (chs >> 16) as u16;
                 w[60] = lba28 as u16;
                 w[61] = (lba28 >> 16) as u16;
+                w[64] = 0x0003; // PIO modes 3 and 4
                 w[80] = 0x007E;
             }
             Some(AtaDevice::Cdrom(_)) if packet => {
@@ -308,6 +351,7 @@ impl AtaChannel {
                 put_string(&mut w[27..47], "CardBox CD-ROM");
                 w[49] = 0x0200;
                 w[53] = 0x0003;
+                w[64] = 0x0003;
                 w[80] = 0x007E;
             }
             Some(AtaDevice::Cdrom(_)) => {
@@ -316,6 +360,10 @@ impl AtaChannel {
                 return self.abort(ERR_ABRT);
             }
             _ => return self.abort(ERR_ABRT),
+        }
+        if self.mem.is_some() {
+            w[49] |= 0x0100; // DMA supported
+            w[63] = 0x0407; // multiword DMA 0-2 supported, mode 2 selected
         }
         put_string(&mut w[10..20], "CB0000000001");
         put_string(&mut w[23..27], "0.2");
@@ -349,12 +397,21 @@ impl AtaChannel {
                 };
                 self.status = ST_DRDY | ST_DSC | ST_DRQ;
             }
+            0xC8 | 0xC9 if !atapi && self.mem.is_some() => {
+                let (lba, count) = (self.address(), self.sector_count());
+                self.queue_dma(DmaOp::DiskRead { lba, count });
+            }
+            0xCA | 0xCB if !atapi && self.mem.is_some() => {
+                let (lba, count) = (self.address(), self.sector_count());
+                self.queue_dma(DmaOp::DiskWrite { lba, count });
+            }
             0xEC => self.identify(false),
             0xA1 => self.identify(true),
             0xA0 if atapi => {
                 if self.error & 1 != 0 {
                     return self.abort(ERR_ABRT);
                 }
+                self.packet_dma = self.features & 1 != 0 && self.mem.is_some();
                 let limit = self.lba[1] as usize | (self.lba[2] as usize) << 8;
                 self.byte_limit = if limit == 0 || limit == 0xFFFF {
                     0xFFFE
@@ -432,6 +489,9 @@ impl AtaChannel {
             return self.atapi_complete();
         }
         self.buf = data;
+        if self.packet_dma {
+            return self.queue_dma(DmaOp::Reply);
+        }
         self.start_chunk(Transfer::PacketData {
             next_lba: 0,
             remaining: 0,
@@ -526,6 +586,9 @@ impl AtaChannel {
                 if lba + count as u64 > sectors {
                     return self.atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
                 }
+                if self.packet_dma {
+                    return self.queue_dma(DmaOp::CdRead { lba, count });
+                }
                 self.atapi_read_chunk(lba, count);
             }
             0x43 => {
@@ -558,7 +621,8 @@ impl AtaChannel {
                         d
                     }
                     _ => {
-                        return self.atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
+                        return self
+                            .atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
                     }
                 };
                 let mut d = d;
@@ -598,6 +662,17 @@ impl AtaChannel {
                 self.atapi_send(reply(d, be16(7)));
             }
             0xBD => self.atapi_send(reply(vec![0u8; 8], be16(8))),
+            0x51 => {
+                // READ DISC INFORMATION: a finalized single-session disc.
+                let mut d = vec![0u8; 34];
+                d[1] = 32; // length of the following data
+                d[2] = 0x0E; // last session complete, disc complete
+                d[3] = 1; // first track
+                d[4] = 1; // sessions
+                d[5] = 1; // first track of the last session
+                d[6] = 1; // last track of the last session
+                self.atapi_send(reply(d, be16(7)));
+            }
             op => {
                 log::debug!("ATAPI: unsupported command {op:#04x}");
                 self.atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_INVALID_OPCODE);
@@ -605,44 +680,249 @@ impl AtaChannel {
         }
     }
 
+    // ---- bus-master DMA ---------------------------------------------------
+
+    /// The command is ready to move data; the transfer runs as soon as the
+    /// driver starts the bus master (or now, if it already has).
+    fn queue_dma(&mut self, op: DmaOp) {
+        self.dma = Some(op);
+        self.status = ST_DRDY | ST_DSC | ST_DRQ;
+        if self.selected_is_atapi() {
+            self.count = 0x02; // IO=1, CoD=0: data to host
+        }
+        if self.bm_cmd & BM_CMD_START != 0 {
+            self.run_dma();
+        }
+    }
+
+    /// Calls `f(gpa, len)` for each region of the PRD table until it returns
+    /// false or the table ends.
+    fn prd_walk(&self, mem: &GuestMemory, mut f: impl FnMut(u64, usize) -> bool) {
+        let mut addr = (self.bm_prd & !3) as u64;
+        for _ in 0..8192 {
+            let mut e = [0u8; 8];
+            if !mem.read(addr, &mut e) {
+                return;
+            }
+            let base = (u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & !1) as u64;
+            let len = match u16::from_le_bytes([e[4], e[5]]) {
+                0 => 0x10000,
+                n => n as usize,
+            };
+            if !f(base, len) || e[7] & 0x80 != 0 {
+                return;
+            }
+            addr += 8;
+        }
+    }
+
+    /// Copies `data` into the buffers of the PRD table; false if it was
+    /// too small.
+    fn dma_to_memory(&self, mem: &GuestMemory, data: &[u8]) -> bool {
+        let mut pos = 0;
+        self.prd_walk(mem, |gpa, len| {
+            let n = len.min(data.len() - pos);
+            mem.write(gpa, &data[pos..pos + n]);
+            pos += n;
+            pos < data.len()
+        });
+        pos == data.len()
+    }
+
+    fn dma_from_memory(&self, mem: &GuestMemory, out: &mut [u8]) -> bool {
+        let mut pos = 0;
+        let total = out.len();
+        self.prd_walk(mem, |gpa, len| {
+            let n = len.min(total - pos);
+            if !mem.read(gpa, &mut out[pos..pos + n]) {
+                out[pos..pos + n].fill(0);
+            }
+            pos += n;
+            pos < total
+        });
+        pos == total
+    }
+
+    fn run_dma(&mut self) {
+        let (Some(op), Some(mem)) = (self.dma.take(), self.mem.clone()) else {
+            return;
+        };
+        let ok: bool;
+        match op {
+            DmaOp::DiskRead { lba, count } => {
+                let mut data = vec![0u8; count as usize * SECTOR_SIZE];
+                let res = match self.dev() {
+                    Some(AtaDevice::Disk(d)) => d.read_sectors(lba, &mut data),
+                    _ => Err(cardbox_core::Error::Invalid("no disk".into())),
+                };
+                match res {
+                    Ok(()) => ok = self.dma_to_memory(&mem, &data),
+                    Err(e) => {
+                        self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ | BM_ST_ERROR;
+                        return self.abort(Self::disk_error(&e));
+                    }
+                }
+                self.set_address(lba + count as u64 - 1);
+                self.finish();
+            }
+            DmaOp::DiskWrite { lba, count } => {
+                let mut data = vec![0u8; count as usize * SECTOR_SIZE];
+                ok = self.dma_from_memory(&mem, &mut data);
+                let res = match self.dev() {
+                    Some(AtaDevice::Disk(d)) => d.write_sectors(lba, &data),
+                    _ => Err(cardbox_core::Error::Invalid("no disk".into())),
+                };
+                if let Err(e) = res {
+                    self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ | BM_ST_ERROR;
+                    return self.abort(Self::disk_error(&e));
+                }
+                self.set_address(lba + count as u64 - 1);
+                self.finish();
+            }
+            DmaOp::CdRead { lba, count } => {
+                let mut data = Vec::with_capacity(count as usize * CD_SECTOR);
+                let res = match self.dev() {
+                    Some(AtaDevice::Cdrom(cd)) => cd.read(lba, count as usize, &mut data),
+                    _ => Err(std::io::ErrorKind::NotFound.into()),
+                };
+                if let Err(e) = res {
+                    log::warn!("CD-ROM DMA read at {lba} failed: {e}");
+                    self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ | BM_ST_ERROR;
+                    return self.atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
+                }
+                ok = self.dma_to_memory(&mem, &data);
+            }
+            DmaOp::Reply => {
+                let data = std::mem::take(&mut self.buf);
+                ok = self.dma_to_memory(&mem, &data);
+            }
+        }
+        if !ok {
+            log::debug!("bus master: PRD table smaller than the transfer");
+        }
+        // Transfer done: the bus master is idle and has an interrupt.
+        self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ;
+        if matches!(op, DmaOp::CdRead { .. } | DmaOp::Reply) {
+            self.atapi_complete();
+        } else {
+            self.raise_irq();
+        }
+    }
+
+    /// Bus-master register read (offset within this channel's 8 ports).
+    pub fn bm_read(&self, offset: u16) -> u8 {
+        match offset {
+            0 => self.bm_cmd,
+            2 => self.bm_status,
+            4..=7 => (self.bm_prd >> (8 * (offset - 4))) as u8,
+            _ => 0,
+        }
+    }
+
+    pub fn bm_write(&mut self, offset: u16, v: u8) {
+        match offset {
+            0 => {
+                let starting = v & BM_CMD_START != 0 && self.bm_cmd & BM_CMD_START == 0;
+                self.bm_cmd = v & 0x09;
+                if v & BM_CMD_START == 0 {
+                    self.bm_status &= !BM_ST_ACTIVE;
+                } else if starting {
+                    self.bm_status |= BM_ST_ACTIVE;
+                    self.run_dma();
+                }
+            }
+            2 => {
+                // Bits 5-6 (drive DMA capable) are R/W, bits 1-2 write-1-to-clear.
+                self.bm_status = (self.bm_status & !0x60 & !(v & 0x06)) | (v & 0x60);
+            }
+            4..=7 => {
+                let shift = 8 * (offset - 4);
+                self.bm_prd = (self.bm_prd & !(0xFF << shift)) | (v as u32) << shift;
+            }
+            _ => {}
+        }
+    }
+
     // ---- data port -------------------------------------------------------
 
-    fn data_read16(&mut self) -> u16 {
+    /// Bytes of the current data transfer the guest may read, if any.
+    fn data_limit(&self) -> Option<usize> {
         if self.status & ST_DRQ == 0 {
-            return 0xFFFF;
+            return None;
         }
-        let limit = match self.transfer {
-            Transfer::Read { .. } | Transfer::Identify => SECTOR_SIZE,
-            Transfer::PacketData { .. } => self.lba[1] as usize | (self.lba[2] as usize) << 8,
-            _ => return 0xFFFF,
+        match self.transfer {
+            Transfer::Read { .. } | Transfer::Identify => Some(SECTOR_SIZE),
+            Transfer::PacketData { .. } => Some(self.lba[1] as usize | (self.lba[2] as usize) << 8),
+            _ => None,
+        }
+    }
+
+    /// The guest has read the whole current chunk: load the next one or
+    /// complete the command.
+    fn data_chunk_done(&mut self) {
+        match self.transfer {
+            Transfer::Read {
+                next_lba,
+                remaining,
+            } if remaining > 0 => self.load_sector(next_lba, remaining - 1),
+            Transfer::PacketData {
+                next_lba,
+                remaining,
+            } => {
+                if self.pos < self.buf.len() {
+                    // More bytes of the current reply than the byte limit.
+                    self.buf.drain(..self.pos);
+                    self.start_chunk(self.transfer);
+                } else if remaining > 0 {
+                    self.atapi_read_chunk(next_lba, remaining);
+                } else {
+                    self.atapi_complete();
+                }
+            }
+            _ => self.finish(),
+        }
+    }
+
+    fn data_read16(&mut self) -> u16 {
+        let Some(limit) = self.data_limit() else {
+            return 0xFFFF;
         };
         let b0 = self.buf.get(self.pos).copied().unwrap_or(0);
         let b1 = self.buf.get(self.pos + 1).copied().unwrap_or(0);
         self.pos += 2;
         if self.pos >= limit {
-            match self.transfer {
-                Transfer::Read {
-                    next_lba,
-                    remaining,
-                } if remaining > 0 => self.load_sector(next_lba, remaining - 1),
-                Transfer::PacketData {
-                    next_lba,
-                    remaining,
-                } => {
-                    if self.pos < self.buf.len() {
-                        // More bytes of the current reply than the byte limit.
-                        self.buf.drain(..self.pos);
-                        self.start_chunk(self.transfer);
-                    } else if remaining > 0 {
-                        self.atapi_read_chunk(next_lba, remaining);
-                    } else {
-                        self.atapi_complete();
-                    }
-                }
-                _ => self.finish(),
-            }
+            self.data_chunk_done();
         }
         u16::from_le_bytes([b0, b1])
+    }
+
+    /// `rep insw`/`insd` in one go: copies whole runs of the buffer.
+    fn data_read_bulk(&mut self, out: &mut [u8]) {
+        let mut done = 0;
+        while done < out.len() {
+            let Some(limit) = self.data_limit() else {
+                out[done..].fill(0xFF);
+                return;
+            };
+            let n = (limit.saturating_sub(self.pos)).min(out.len() - done) & !1;
+            if n == 0 {
+                // Odd tail or exhausted chunk: fall back to one word.
+                let w = self.data_read16().to_le_bytes();
+                let k = (out.len() - done).min(2);
+                out[done..done + k].copy_from_slice(&w[..k]);
+                done += k;
+                continue;
+            }
+            let src_end = (self.pos + n).min(self.buf.len());
+            let avail = src_end.saturating_sub(self.pos);
+            out[done..done + avail].copy_from_slice(&self.buf[self.pos..src_end]);
+            out[done + avail..done + n].fill(0);
+            self.pos += n;
+            done += n;
+            if self.pos >= limit {
+                self.data_chunk_done();
+            }
+        }
     }
 
     fn data_write16(&mut self, v: u16) {
@@ -726,6 +1006,14 @@ fn put_string(words: &mut [u16], s: &str) {
 }
 
 impl PortDevice for AtaChannel {
+    fn read_bulk(&mut self, offset: u16, size: u8, out: &mut [u8]) {
+        if offset == 0 && size >= 2 && !self.empty() {
+            self.data_read_bulk(out);
+        } else {
+            super::read_bulk_by_element(self, offset, size, out);
+        }
+    }
+
     /// Offsets 0..=7 are the command block; offset 8 is the control port.
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         if self.empty() {
@@ -754,7 +1042,7 @@ impl PortDevice for AtaChannel {
                     self.data_write16((value >> 16) as u16);
                 }
             }
-            1 => {} // features
+            1 => self.features = value as u8,
             2 => self.count = value as u8,
             3..=5 => self.lba[offset as usize - 3] = value as u8,
             6 => self.device = value as u8 | 0xA0,
@@ -766,6 +1054,41 @@ impl PortDevice for AtaChannel {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// The PIIX bus-master IDE registers (PCI BAR4): ports 0-7 drive the
+/// primary channel, 8-15 the secondary.
+pub struct BusMaster {
+    pub primary: Arc<std::sync::Mutex<AtaChannel>>,
+    pub secondary: Arc<std::sync::Mutex<AtaChannel>>,
+}
+
+impl PortDevice for BusMaster {
+    fn read(&mut self, offset: u16, size: u8) -> u32 {
+        let mut v = 0u32;
+        for i in 0..size as u16 {
+            let o = offset + i;
+            let ch = if o < 8 {
+                &self.primary
+            } else {
+                &self.secondary
+            };
+            v |= (ch.lock().unwrap().bm_read(o & 7) as u32) << (8 * i);
+        }
+        v
+    }
+
+    fn write(&mut self, offset: u16, size: u8, value: u32) {
+        for i in 0..size as u16 {
+            let o = offset + i;
+            let ch = if o < 8 {
+                &self.primary
+            } else {
+                &self.secondary
+            };
+            ch.lock().unwrap().bm_write(o & 7, (value >> (8 * i)) as u8);
         }
     }
 }
@@ -794,6 +1117,45 @@ mod tests {
         c.write(3, 1, lba & 0xFF);
         c.write(4, 1, (lba >> 8) & 0xFF);
         c.write(5, 1, (lba >> 16) & 0xFF);
+    }
+
+    #[test]
+    fn bus_master_dma_read_and_write() {
+        let (_dir, c) = disk_channel();
+        let mem = Arc::new(GuestMemory::new(1).unwrap());
+        let mut c = c.with_dma(mem.clone());
+        // PRD table at 0x1000: 512 bytes at 0x2000, then 512 at 0x3000 (EOT).
+        mem.write(
+            0x1000,
+            &[
+                0x00, 0x20, 0, 0, 0x00, 0x02, 0, 0, 0x00, 0x30, 0, 0, 0x00, 0x02, 0, 0x80,
+            ],
+        );
+        for (i, b) in 0x1000u32.to_le_bytes().iter().enumerate() {
+            c.bm_write(4 + i as u16, *b);
+        }
+        setup_lba(&mut c, 5, 2);
+        c.write(7, 1, 0xC8); // READ DMA: waits for the bus master
+        assert_eq!(c.bm_read(2) & BM_ST_IRQ, 0);
+        c.bm_write(0, 0x09); // start, device to memory
+        assert_eq!(c.bm_read(2) & (BM_ST_IRQ | BM_ST_ACTIVE), BM_ST_IRQ);
+        assert_eq!(c.status() & (ST_BSY | ST_DRQ | ST_ERR), 0);
+        assert_eq!(mem.read_u8(0x2000), 0x11);
+        assert_eq!(mem.read_u8(0x3000), 0x22);
+        c.bm_write(2, BM_ST_IRQ); // write 1 to clear
+        assert_eq!(c.bm_read(2) & BM_ST_IRQ, 0);
+        c.bm_write(0, 0x00);
+
+        // WRITE DMA of the first buffer to sector 9, read back by PIO.
+        mem.write(0x1000, &[0x00, 0x20, 0, 0, 0x00, 0x02, 0, 0x80]);
+        mem.write(0x2000, &[0x77]);
+        setup_lba(&mut c, 9, 1);
+        c.bm_write(0, 0x01); // start first: the command runs immediately
+        c.write(7, 1, 0xCA);
+        assert_eq!(c.bm_read(2) & BM_ST_IRQ, BM_ST_IRQ);
+        setup_lba(&mut c, 9, 1);
+        c.write(7, 1, 0x20);
+        assert_eq!(c.read(0, 2) & 0xFF, 0x77);
     }
 
     #[test]

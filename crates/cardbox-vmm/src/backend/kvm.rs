@@ -89,6 +89,31 @@ impl KvmVcpu {
                 .map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))?;
         }
         let vcpu = vm.create_vcpu(0).map_err(|e| err("KVM_CREATE_VCPU", e))?;
+        // Expose what KVM supports, minus the local APIC (interrupts come
+        // from the userspace 8259 PIC), x2APIC, TSC deadline and
+        // MONITOR/MWAIT; a single core with APIC ID 0.
+        let mut cpuid = kvm
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .map_err(|e| err("KVM_GET_SUPPORTED_CPUID", e))?;
+        for e in cpuid.as_mut_slice() {
+            if e.function == 1 {
+                e.ecx &= !(1 << 3 | 1 << 21 | 1 << 24);
+                e.edx &= !(1 << 9 | 1 << 28);
+                e.ebx = (e.ebx & 0x0000_FFFF) | 1 << 16;
+            }
+        }
+        vcpu.set_cpuid2(&cpuid)
+            .map_err(|e| err("KVM_SET_CPUID2", e))?;
+        // KVM derives CPUID.1:EDX.APIC from the APIC base MSR, which comes
+        // out of reset enabled: disable it (keep the BSP flag).
+        const MSR_IA32_APICBASE: u32 = 0x1B;
+        let msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+            index: MSR_IA32_APICBASE,
+            data: 0xFEE0_0000 | 1 << 8,
+            ..Default::default()
+        }])
+        .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
+        vcpu.set_msrs(&msrs).map_err(|e| err("KVM_SET_MSRS", e))?;
         install_kick_handler();
         Ok(KvmVcpu {
             vcpu,

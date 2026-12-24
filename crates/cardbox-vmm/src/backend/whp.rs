@@ -184,6 +184,22 @@ pub struct WhpVcpu {
     shared: Arc<Shared>,
     mem: Arc<GuestMemory>,
     emulator: Emulator,
+    stats: Stats,
+}
+
+/// Exit counters, logged at debug level when the vCPU is dropped.
+#[derive(Default, Debug)]
+struct Stats {
+    exits: u64,
+    io: u64,
+    string_fast: u64,
+    string_fast_elements: u64,
+    string_emulated: u64,
+    mmio: u64,
+    halt: u64,
+    interrupt_window: u64,
+    canceled: u64,
+    injected: u64,
 }
 
 const VP: u32 = 0;
@@ -302,6 +318,25 @@ unsafe extern "system" fn emu_translate(
     hr
 }
 
+/// CPUID leaves the guest sees differently from the host. There is no
+/// local APIC yet (interrupts come from the 8259 PIC), so it is hidden
+/// along with x2APIC and the TSC deadline timer (and MONITOR/MWAIT,
+/// which WHP does not let guests execute); the CPU reports itself as
+/// a single-core package with APIC ID 0.
+fn cpuid_overrides() -> [WHV_X64_CPUID_RESULT; 1] {
+    // SAFETY: CPUID is always available on x86-64.
+    #[allow(unused_unsafe)] // safe since Rust 1.94, unsafe before
+    let l1 = unsafe { std::arch::x86_64::__cpuid(1) };
+    [WHV_X64_CPUID_RESULT {
+        Function: 1,
+        Reserved: [0; 3],
+        Eax: l1.eax,
+        Ebx: (l1.ebx & 0x0000_FFFF) | 1 << 16,
+        Ecx: l1.ecx & !(1 << 3 | 1 << 21 | 1 << 24),
+        Edx: (l1.edx & !(1 << 9)) & !(1 << 28),
+    }]
+}
+
 /// The emulator keeps a pointer to this table, so it must outlive it.
 static CALLBACKS: WHV_EMULATOR_CALLBACKS = WHV_EMULATOR_CALLBACKS {
     Size: std::mem::size_of::<WHV_EMULATOR_CALLBACKS>() as u32,
@@ -349,6 +384,17 @@ impl WhpVcpu {
                 ),
             )
             .map_err(cleanup)?;
+            let cpuid = cpuid_overrides();
+            check(
+                "WHvSetPartitionProperty(CpuidResultList)",
+                (api.SetPartitionProperty)(
+                    part,
+                    WHvPartitionPropertyCodeCpuidResultList,
+                    cpuid.as_ptr() as *const c_void,
+                    std::mem::size_of_val(&cpuid) as u32,
+                ),
+            )
+            .map_err(cleanup)?;
             check("WHvSetupPartition", (api.SetupPartition)(part)).map_err(cleanup)?;
             for r in mem.regions() {
                 let mut flags = WHvMapGpaRangeFlagRead.0 | WHvMapGpaRangeFlagExecute.0;
@@ -384,6 +430,7 @@ impl WhpVcpu {
             }),
             mem,
             emulator,
+            stats: Stats::default(),
         };
         check("WHvEmulatorCreateEmulator", hr)?;
         Ok(vcpu)
@@ -445,6 +492,7 @@ impl WhpVcpu {
         if rflags & RFLAGS_IF != 0 && state & 1 == 0 {
             if let Some(vector) = io.acknowledge_interrupt() {
                 // InterruptionPending=1, type 0 (external), vector in bits 16-31.
+                self.stats.injected += 1;
                 let value = PENDING_INT_VALID | (vector as u64) << 16;
                 self.set_regs(
                     [
@@ -465,6 +513,10 @@ impl WhpVcpu {
         let acc = unsafe { ctx.Anonymous.IoPortAccess };
         let info = unsafe { acc.AccessInfo.AsUINT32 };
         if info & (1 << 4) != 0 {
+            if self.fast_string_io(ctx, io)? {
+                return Ok(());
+            }
+            self.stats.string_emulated += 1;
             return self.emulate(ctx, io, true);
         }
         let is_write = info & 1 != 0;
@@ -483,6 +535,141 @@ impl WhpVcpu {
                 [reg64(next_rip), reg64(rax)],
             )
         }
+    }
+
+    /// INS/OUTS (usually with REP) done in bulk: one exit moves up to
+    /// `STRING_IO_CHUNK` bytes instead of one element, which is what makes
+    /// PIO disk and CD-ROM transfers usable. Returns false for the rare
+    /// forms left to the instruction emulator (DF=1, segment overrides,
+    /// elements crossing a page, non-RAM targets).
+    fn fast_string_io(
+        &mut self,
+        ctx: &WHV_RUN_VP_EXIT_CONTEXT,
+        io: &mut dyn IoHandler,
+    ) -> Result<bool> {
+        const STRING_IO_CHUNK: u64 = 64 * 1024;
+        let acc = unsafe { ctx.Anonymous.IoPortAccess };
+        let info = unsafe { acc.AccessInfo.AsUINT32 };
+        let is_out = info & 1 != 0;
+        let size = ((info >> 1) & 7) as u64;
+        let rep = info & (1 << 5) != 0;
+        if !matches!(size, 1 | 2 | 4) || ctx.VpContext.Rflags & (1 << 10) != 0 {
+            return Ok(false);
+        }
+        let attrs = unsafe { ctx.VpContext.Cs.Anonymous.Attributes };
+        let long = attrs & (1 << 13) != 0;
+        let mut addr32 = !long && attrs & (1 << 14) != 0;
+        let mut addr64 = long;
+        for &b in &acc.InstructionBytes[..(acc.InstructionByteCount as usize).min(16)] {
+            match b {
+                0x67 => {
+                    if long {
+                        addr64 = false;
+                        addr32 = true;
+                    } else {
+                        addr32 = !addr32;
+                    }
+                }
+                0x66 | 0xF2 | 0xF3 | 0x3E => {}
+                0x40..=0x4F if long => {}
+                0x26 | 0x2E | 0x36 | 0x64 | 0x65 => return Ok(false),
+                _ => break,
+            }
+        }
+        let mask: u64 = if addr64 {
+            u64::MAX
+        } else if addr32 {
+            0xFFFF_FFFF
+        } else {
+            0xFFFF
+        };
+        let next_rip = ctx.VpContext.Rip + (ctx.VpContext._bitfield & 0x0F) as u64;
+        let total = if rep { acc.Rcx & mask } else { 1 };
+        if total == 0 {
+            self.set_regs([WHvX64RegisterRip], [reg64(next_rip)])?;
+            return Ok(true);
+        }
+        let (seg, reg) = if is_out {
+            (acc.Ds, acc.Rsi)
+        } else {
+            (acc.Es, acc.Rdi)
+        };
+        let base = if long { 0 } else { seg.Base };
+        let flags = WHV_TRANSLATE_GVA_FLAGS(
+            WHvTranslateGvaFlagPrivilegeExempt.0
+                | if is_out {
+                    WHvTranslateGvaFlagValidateRead.0
+                } else {
+                    WHvTranslateGvaFlagValidateWrite.0
+                },
+        );
+        let port = acc.PortNumber;
+        let budget = total.min(STRING_IO_CHUNK / size);
+        let mut offset = reg & mask;
+        let mut done = 0u64;
+        let mut buf = Vec::new();
+        while done < budget {
+            let mut linear = base.wrapping_add(offset);
+            if !long {
+                linear &= 0xFFFF_FFFF;
+            }
+            let in_page = (4096 - (linear & 0xFFF)) / size;
+            let n = (budget - done).min(in_page);
+            // Stop at an element crossing a page or at the end of a 16/32-bit
+            // segment offset range; the emulator handles those.
+            if n == 0 || (mask != u64::MAX && offset + n * size - 1 > mask) {
+                break;
+            }
+            let mut r = WHV_TRANSLATE_GVA_RESULT::default();
+            let mut gpa = 0u64;
+            let hr = unsafe {
+                (self.api.TranslateGva)(self.part(), VP, linear, flags, &mut r, &mut gpa)
+            };
+            let bytes = (n * size) as usize;
+            if hr.is_err()
+                || r.ResultCode != WHvTranslateGvaResultSuccess
+                || !self.mem.is_mapped(gpa, bytes)
+            {
+                break;
+            }
+            buf.resize(bytes, 0);
+            if is_out {
+                self.mem.read(gpa, &mut buf);
+                io.io_out_bulk(port, size as u8, &buf);
+            } else {
+                io.io_in_bulk(port, size as u8, &mut buf);
+                self.mem.write(gpa, &buf);
+            }
+            done += n;
+            offset = (offset + n * size) & mask;
+        }
+        if done == 0 {
+            return Ok(false);
+        }
+        let new_reg = (reg & !mask) | offset;
+        let remaining = total - done;
+        let rip = if remaining == 0 {
+            next_rip
+        } else {
+            ctx.VpContext.Rip
+        };
+        let rcx = if rep {
+            (acc.Rcx & !mask) | remaining
+        } else {
+            acc.Rcx
+        };
+        self.stats.string_fast += 1;
+        self.stats.string_fast_elements += done;
+        let index = if is_out {
+            WHvX64RegisterRsi
+        } else {
+            WHvX64RegisterRdi
+        };
+        self.set_regs(
+            [index, WHvX64RegisterRcx, WHvX64RegisterRip],
+            [reg64(new_reg), reg64(rcx), reg64(rip)],
+        )?;
+        Ok(true)
     }
 
     /// Runs the WHP instruction emulator for a string I/O or MMIO exit.
@@ -590,16 +777,25 @@ impl Vcpu for WhpVcpu {
                     std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
                 )
             })?;
+            self.stats.exits += 1;
             match ctx.ExitReason {
-                WHvRunVpExitReasonX64IoPortAccess => self.handle_io(ctx, io)?,
-                WHvRunVpExitReasonMemoryAccess => self.emulate(ctx, io, false)?,
+                WHvRunVpExitReasonX64IoPortAccess => {
+                    self.stats.io += 1;
+                    self.handle_io(ctx, io)?
+                }
+                WHvRunVpExitReasonMemoryAccess => {
+                    self.stats.mmio += 1;
+                    self.emulate(ctx, io, false)?
+                }
                 WHvRunVpExitReasonX64Halt => {
+                    self.stats.halt += 1;
                     if ctx.VpContext.Rflags & RFLAGS_IF == 0 {
                         return Ok(CpuExit::Halted);
                     }
                     io.wait_for_interrupt();
                 }
-                WHvRunVpExitReasonX64InterruptWindow | WHvRunVpExitReasonCanceled => {}
+                WHvRunVpExitReasonX64InterruptWindow => self.stats.interrupt_window += 1,
+                WHvRunVpExitReasonCanceled => self.stats.canceled += 1,
                 WHvRunVpExitReasonUnrecoverableException => return Ok(CpuExit::Shutdown),
                 other => {
                     return Err(VmmError::Backend(format!(
@@ -664,6 +860,7 @@ impl Vcpu for WhpVcpu {
 
 impl Drop for WhpVcpu {
     fn drop(&mut self) {
+        log::debug!("WHP exit statistics: {:?}", self.stats);
         let mut alive = self.shared.alive.lock().unwrap();
         *alive = false;
         unsafe {
