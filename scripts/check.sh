@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Local equivalent of the CI (which only runs on demand on GitHub).
+# On Windows (Git Bash): Windows build, tests and smoke test, i686 tests,
+# cross-checks for Linux and macOS, then the Linux tests in WSL if present.
+# On Linux: build, tests and smoke test, plus the cross-checks.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() { printf '\n== %s\n' "$*"; }
+
+step "build and test (host)"
+cargo build --workspace --locked
+cargo test --workspace --locked
+
+step "smoke test: demo VM on the interpreter"
+export CARDBOX_HOME="$(mktemp -d)"
+./target/debug/cardbox demo
+printf 'ok\r\x1b' | ./target/debug/cardbox start Demo --accel interp --timeout 30
+rm -rf "$CARDBOX_HOME"
+unset CARDBOX_HOME
+
+host_targets=()
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        step "i686 Windows: tests"
+        cargo test -q -p cardbox-core -p cardbox-vmm --target i686-pc-windows-msvc --locked
+        host_targets=(i686-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin)
+        ;;
+    *)
+        host_targets=(i686-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin)
+        ;;
+esac
+for t in "${host_targets[@]}"; do
+    step "cross-check $t"
+    cargo check -q -p cardbox-core -p cardbox-vmm -p cardbox --target "$t" --locked
+done
+
+if command -v wsl.exe >/dev/null 2>&1 && [ "${CHECK_WSL:-1}" = 1 ]; then
+    distro="${WSL_DISTRO:-Ubuntu-26.04}"
+    step "Linux (WSL $distro): tests with KVM"
+    repo="$(wsl.exe -d "$distro" -- wslpath -a "$(pwd -W)" | tr -d '\r')"
+    MSYS_NO_PATHCONV=1 wsl.exe -d "$distro" -- bash -lc \
+        "cd '$repo' && CARGO_TARGET_DIR=\$HOME/cardbox-target ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-vmm -p cardbox --locked"
+fi
+
+step "all checks passed"

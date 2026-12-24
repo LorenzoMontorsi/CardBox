@@ -42,6 +42,12 @@ impl FwCfg {
         self.rebuild_dir();
     }
 
+    /// Contents of a file added with [`FwCfg::add_file`].
+    pub fn file(&self, name: &str) -> Option<&[u8]> {
+        let (_, select, _) = self.files.iter().find(|f| f.0 == name)?;
+        self.items.get(select).map(Vec::as_slice)
+    }
+
     fn rebuild_dir(&mut self) {
         let mut dir = (self.files.len() as u32).to_be_bytes().to_vec();
         let mut sorted = self.files.clone();

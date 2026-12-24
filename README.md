@@ -32,6 +32,7 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - CPU x86 (1 vCPU): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
 - Firmware **SeaBIOS** + SeaVGABIOS dal vettore di reset, oppure avvio diretto del settore di boot
 - Chipset i440FX/PIIX3 sul bus PCI, PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92, controller PS/2 i8042 (tastiera)
+- Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
 - VGA in modo testo (registri, palette, cursore), mostrata nella finestra `cardbox-vm`
 - IDE PIIX3 con DMA bus-master: dischi ATA sul canale primario, **CD-ROM ATAPI** sul secondario (boot El Torito)
 - UART 16550A su COM1 (`0x3F8`, IRQ 4), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
@@ -75,6 +76,7 @@ cardbox start Mint --timeout 20 --screen         # oppure da terminale: stampa l
 cardbox start Mint --firmware-log bios.log       # log di debug di SeaBIOS
 # avvio di Linux con la console sulla seriale (scrive nel guest dopo 3 secondi):
 cardbox start Mint --type "3:{tab}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs}{bs} console=ttyS0{enter}"
+cardbox start Mint --power-button 120             # spegnimento ACPI pulito dopo 2 minuti
 ```
 
 Altri comandi:
@@ -117,10 +119,15 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 
 ## Stato e prossimi passi
 
-Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete: la ISO live di
-Linux Mint 27 si avvia fino al login (console testuale e seriale) in circa
-30 secondi, su Windows (WHP) e su Linux (KVM). Prossimo passo (fase 3): la
-grafica (VGA/VBE e framebuffer) e il mouse, per arrivare al desktop Cinnamon.
+Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete: CardBox emula un
+PC standard (i440FX/PIIX3, APIC, ACPI), quindi è pensato per qualsiasi
+sistema guest. La ISO live di Linux Mint 27 (usata come test) si avvia fino
+al login in circa 30 secondi e si spegne in modo pulito, su Windows (WHP) e
+su Linux (KVM). Prossimo passo (fase 3): la grafica (VGA/VBE e framebuffer)
+e il mouse, per arrivare ai desktop grafici.
+
+I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
+GitHub parte solo a mano).
 
 ## Licenza
 

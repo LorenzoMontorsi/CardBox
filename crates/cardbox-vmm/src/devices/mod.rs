@@ -3,12 +3,14 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod acpi_pm;
 pub mod ata;
 pub mod chipset;
 pub mod cmos;
 pub mod debug_exit;
 pub mod fwcfg;
 pub mod i8042;
+pub mod ioapic;
 pub mod keymap;
 pub mod misc;
 pub mod pci;

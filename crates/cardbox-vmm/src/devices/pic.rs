@@ -199,6 +199,16 @@ impl DualPic {
     }
 
     /// Whether `irq` is latched in the request register (not yet taken).
+    /// The IRQ is masked in the PIC (the guest routes it elsewhere, e.g.
+    /// through the I/O APIC).
+    pub fn masked(&self, irq: u8) -> bool {
+        if irq < 8 {
+            self.master.imr & (1 << irq) != 0
+        } else {
+            self.slave.imr & (1 << (irq - 8)) != 0 || self.master.imr & 4 != 0
+        }
+    }
+
     pub fn requested(&self, irq: u8) -> bool {
         if irq < 8 {
             self.master.irr & (1 << irq) != 0

@@ -7,13 +7,16 @@
 //! * Port I/O: simple IN/OUT are handled inline; string I/O (INS/OUTS) and
 //!   MMIO go through the WHP instruction emulator, which decodes the
 //!   instruction and walks the guest page tables.
-//! * Interrupts: the PIC vector is injected through the pending
-//!   interruption register; when the guest cannot take it yet an
-//!   interrupt-window exit is requested.
+//! * Interrupts: when available the hypervisor emulates the local APIC
+//!   (xAPIC mode, which also handles HLT); I/O APIC messages go in with
+//!   `WHvRequestInterrupt` and the PIC output as an ExtINT pending event.
+//!   Without it the PIC vector is injected through the pending
+//!   interruption register. Either way, when the guest cannot take the
+//!   PIC interrupt yet an interrupt-window exit is requested.
 
 #![allow(non_upper_case_globals)]
 
-use super::{CpuExit, IoHandler, Kicker, Vcpu};
+use super::{ApicMessage, ApicSink, CpuExit, IoHandler, Kicker, LocalApic, Vcpu};
 use crate::cpu::{BootState, Registers};
 use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
@@ -75,6 +78,8 @@ struct Api {
         *mut WHV_TRANSLATE_GVA_RESULT,
         *mut u64,
     ) -> HRESULT,
+    RequestInterrupt:
+        unsafe extern "system" fn(PartitionHandle, *const WHV_INTERRUPT_CONTROL, u32) -> HRESULT,
     EmulatorCreate:
         unsafe extern "system" fn(*const WHV_EMULATOR_CALLBACKS, *mut Emulator) -> HRESULT,
     EmulatorDestroy: unsafe extern "system" fn(Emulator) -> HRESULT,
@@ -124,6 +129,7 @@ fn api() -> std::result::Result<&'static Api, String> {
             GetVirtualProcessorRegisters: load!(hv, "WHvGetVirtualProcessorRegisters"),
             SetVirtualProcessorRegisters: load!(hv, "WHvSetVirtualProcessorRegisters"),
             TranslateGva: load!(hv, "WHvTranslateGva"),
+            RequestInterrupt: load!(hv, "WHvRequestInterrupt"),
             EmulatorCreate: load!(emu, "WHvEmulatorCreateEmulator"),
             EmulatorDestroy: load!(emu, "WHvEmulatorDestroyEmulator"),
             EmulatorTryIo: load!(emu, "WHvEmulatorTryIoEmulation"),
@@ -146,6 +152,20 @@ fn check(what: &str, hr: HRESULT) -> Result<()> {
 }
 
 /// Checks that WHP is installed and the hypervisor is running.
+/// Whether the hypervisor can emulate the local APIC (Windows 10 1803+).
+fn local_apic_available(api: &Api) -> bool {
+    let mut features: u64 = 0;
+    let hr = unsafe {
+        (api.GetCapability)(
+            WHvCapabilityCodeFeatures,
+            &mut features as *mut u64 as *mut c_void,
+            8,
+            std::ptr::null_mut(),
+        )
+    };
+    hr.is_ok() && features & (1 << 1) != 0 // LocalApicEmulation
+}
+
 pub fn probe() -> std::result::Result<(), String> {
     let api = api()?;
     let mut present: u32 = 0;
@@ -185,6 +205,10 @@ pub struct WhpVcpu {
     mem: Arc<GuestMemory>,
     emulator: Emulator,
     stats: Stats,
+    /// The hypervisor emulates the local APIC (xAPIC mode).
+    apic: bool,
+    /// An interrupt-window exit said the guest can take an ExtINT now.
+    pic_window: bool,
 }
 
 /// Exit counters, logged at debug level when the vCPU is dropped.
@@ -200,6 +224,7 @@ struct Stats {
     interrupt_window: u64,
     canceled: u64,
     injected: u64,
+    apic_eoi: u64,
 }
 
 const VP: u32 = 0;
@@ -319,11 +344,11 @@ unsafe extern "system" fn emu_translate(
 }
 
 /// CPUID leaves the guest sees differently from the host. There is no
-/// local APIC yet (interrupts come from the 8259 PIC), so it is hidden
-/// along with x2APIC and the TSC deadline timer (and MONITOR/MWAIT,
-/// which WHP does not let guests execute); the CPU reports itself as
-/// a single-core package with APIC ID 0.
-fn cpuid_overrides() -> [WHV_X64_CPUID_RESULT; 1] {
+/// local APIC unless the hypervisor emulates one (`apic`); x2APIC and the
+/// TSC deadline timer are always hidden (the xAPIC mode supports neither),
+/// as are MONITOR/MWAIT, which WHP does not let guests execute. The CPU
+/// reports itself as a single-core package with APIC ID 0.
+fn cpuid_overrides(apic: bool) -> [WHV_X64_CPUID_RESULT; 1] {
     // SAFETY: CPUID is always available on x86-64.
     #[allow(unused_unsafe)] // safe since Rust 1.94, unsafe before
     let l1 = unsafe { std::arch::x86_64::__cpuid(1) };
@@ -333,8 +358,48 @@ fn cpuid_overrides() -> [WHV_X64_CPUID_RESULT; 1] {
         Eax: l1.eax,
         Ebx: (l1.ebx & 0x0000_FFFF) | 1 << 16,
         Ecx: l1.ecx & !(1 << 3 | 1 << 21 | 1 << 24),
-        Edx: (l1.edx & !(1 << 9)) & !(1 << 28),
+        Edx: if apic {
+            l1.edx & !(1 << 28)
+        } else {
+            l1.edx & !(1 << 9 | 1 << 28)
+        },
     }]
+}
+
+/// The hypervisor's local APIC, reached from device threads.
+struct WhpLapic {
+    api: &'static Api,
+    shared: Arc<Shared>,
+}
+
+impl LocalApic for WhpLapic {
+    fn deliver(&self, m: ApicMessage) {
+        if m.vector < 16 && m.delivery_mode == 0 {
+            return; // illegal vector for fixed delivery
+        }
+        let alive = self.shared.alive.lock().unwrap();
+        if !*alive {
+            return;
+        }
+        let control = WHV_INTERRUPT_CONTROL {
+            // Type (bits 0-7), DestinationMode (8-11), TriggerMode (12-15).
+            _bitfield: m.delivery_mode as u64
+                | (m.logical as u64) << 8
+                | (m.level_triggered as u64) << 12,
+            Destination: m.destination as u32,
+            Vector: m.vector as u32,
+        };
+        let hr = unsafe {
+            (self.api.RequestInterrupt)(
+                self.shared.partition,
+                &control,
+                std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
+            )
+        };
+        if hr != S_OK {
+            log::debug!("WHvRequestInterrupt({m:?}) failed: {hr:?}");
+        }
+    }
 }
 
 /// The emulator keeps a pointer to this table, so it must outlive it.
@@ -366,6 +431,8 @@ impl WhpVcpu {
     }
 
     fn create(api: &'static Api, mem: Arc<GuestMemory>) -> Result<Self> {
+        let apic = local_apic_available(api) && std::env::var("CARDBOX_APIC").as_deref() != Ok("0");
+        log::debug!("WHP local APIC emulation: {apic}");
         let mut part = PartitionHandle::default();
         unsafe {
             check("WHvCreatePartition", (api.CreatePartition)(&mut part))?;
@@ -384,7 +451,20 @@ impl WhpVcpu {
                 ),
             )
             .map_err(cleanup)?;
-            let cpuid = cpuid_overrides();
+            if apic {
+                let mode = WHvX64LocalApicEmulationModeXApic;
+                check(
+                    "WHvSetPartitionProperty(LocalApicEmulationMode)",
+                    (api.SetPartitionProperty)(
+                        part,
+                        WHvPartitionPropertyCodeLocalApicEmulationMode,
+                        &mode as *const _ as *const c_void,
+                        4,
+                    ),
+                )
+                .map_err(cleanup)?;
+            }
+            let cpuid = cpuid_overrides(apic);
             check(
                 "WHvSetPartitionProperty(CpuidResultList)",
                 (api.SetPartitionProperty)(
@@ -431,6 +511,8 @@ impl WhpVcpu {
             mem,
             emulator,
             stats: Stats::default(),
+            apic,
+            pic_window: false,
         };
         check("WHvEmulatorCreateEmulator", hr)?;
         Ok(vcpu)
@@ -480,6 +562,9 @@ impl WhpVcpu {
         if !io.interrupt_pending() {
             return Ok(());
         }
+        if self.apic {
+            return self.inject_ext_int(io);
+        }
         let [rflags, state, pending] = self.get_regs([
             WHvX64RegisterRflags,
             WHvRegisterInterruptState,
@@ -507,6 +592,47 @@ impl WhpVcpu {
             self.set_regs([WHvX64RegisterDeliverabilityNotifications], [reg64(1 << 1)])?;
         }
         Ok(())
+    }
+
+    /// With the hypervisor's local APIC the PIC output is an ExtINT event:
+    /// injected after an interrupt-window exit (the hypervisor checks IF,
+    /// the interrupt shadow and TPR), then the vCPU is woken from HLT,
+    /// which the hypervisor handles itself in this mode.
+    fn inject_ext_int(&mut self, io: &mut dyn IoHandler) -> Result<()> {
+        if !std::mem::take(&mut self.pic_window) {
+            return self.set_regs([WHvX64RegisterDeliverabilityNotifications], [reg64(1 << 1)]);
+        }
+        let [pending] = self.get_regs([WHvRegisterPendingEvent])?;
+        if unsafe { pending.Reg64 } & 1 != 0 {
+            return Ok(()); // previous event not delivered yet
+        }
+        let Some(vector) = io.acknowledge_interrupt() else {
+            return Ok(());
+        };
+        self.stats.injected += 1;
+        // EventPending (bit 0), EventType ExtInt (bits 1-3), vector (bits 8-15).
+        let event = 1 | (WHvX64PendingEventExtInt.0 as u64) << 1 | (vector as u64) << 8;
+        let [activity] = self.get_regs([WHvRegisterInternalActivityState])?;
+        let activity = unsafe { activity.Reg64 } & !(1 << 1); // HaltSuspend
+        self.set_regs(
+            [
+                WHvRegisterPendingEvent,
+                WHvX64RegisterDeliverabilityNotifications,
+                WHvRegisterInternalActivityState,
+            ],
+            [
+                WHV_REGISTER_VALUE {
+                    Reg128: WHV_UINT128 {
+                        Anonymous: WHV_UINT128_0 {
+                            Low64: event,
+                            High64: 0,
+                        },
+                    },
+                },
+                reg64(0),
+                reg64(activity),
+            ],
+        )
     }
 
     fn handle_io(&mut self, ctx: &WHV_RUN_VP_EXIT_CONTEXT, io: &mut dyn IoHandler) -> Result<()> {
@@ -794,7 +920,14 @@ impl Vcpu for WhpVcpu {
                     }
                     io.wait_for_interrupt();
                 }
-                WHvRunVpExitReasonX64InterruptWindow => self.stats.interrupt_window += 1,
+                WHvRunVpExitReasonX64ApicEoi => {
+                    self.stats.apic_eoi += 1;
+                    io.apic_eoi(unsafe { ctx.Anonymous.ApicEoi.InterruptVector } as u8);
+                }
+                WHvRunVpExitReasonX64InterruptWindow => {
+                    self.stats.interrupt_window += 1;
+                    self.pic_window = true;
+                }
                 WHvRunVpExitReasonCanceled => self.stats.canceled += 1,
                 WHvRunVpExitReasonUnrecoverableException => return Ok(CpuExit::Shutdown),
                 other => {
@@ -856,11 +989,33 @@ impl Vcpu for WhpVcpu {
             }
         })
     }
+
+    fn apic_sink(&self) -> Option<ApicSink> {
+        self.apic.then(|| {
+            Arc::new(WhpLapic {
+                api: self.api,
+                shared: self.shared.clone(),
+            }) as ApicSink
+        })
+    }
 }
 
 impl Drop for WhpVcpu {
     fn drop(&mut self) {
         log::debug!("WHP exit statistics: {:?}", self.stats);
+        if let Ok(r) = self.get_regs([
+            WHvX64RegisterRip,
+            WHvX64RegisterRflags,
+            WHvRegisterInternalActivityState,
+            WHvRegisterPendingEvent,
+            WHvX64RegisterCr8,
+        ]) {
+            let v: Vec<String> = r
+                .iter()
+                .map(|x| format!("{:#x}", unsafe { x.Reg64 }))
+                .collect();
+            log::debug!("final vCPU state rip/rflags/activity/event/cr8: {v:?}");
+        }
         let mut alive = self.shared.alive.lock().unwrap();
         *alive = false;
         unsafe {

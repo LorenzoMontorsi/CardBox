@@ -109,6 +109,10 @@ enum Command {
         /// Power off after this many seconds.
         #[arg(long)]
         timeout: Option<u64>,
+        /// Press the ACPI power button after this many seconds (the guest
+        /// OS shuts down by itself).
+        #[arg(long, value_name = "SECONDS")]
+        power_button: Option<u64>,
         /// Do not forward stdin to the guest's serial port.
         #[arg(long)]
         no_input: bool,
@@ -453,6 +457,7 @@ fn run(cli: Cli) -> Result<i32> {
             vm,
             accel,
             timeout,
+            power_button,
             no_input,
             regs,
             firmware,
@@ -463,6 +468,7 @@ fn run(cli: Cli) -> Result<i32> {
             let opts = StartOptions {
                 accel,
                 timeout,
+                power_button,
                 no_input,
                 regs,
                 firmware,
@@ -553,6 +559,7 @@ fn run(cli: Cli) -> Result<i32> {
 struct StartOptions {
     accel: Option<Accel>,
     timeout: Option<u64>,
+    power_button: Option<u64>,
     no_input: bool,
     regs: bool,
     firmware: Option<Firmware>,
@@ -613,6 +620,23 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             p();
         })
         .context("cannot install the Ctrl+C handler")?;
+    }
+    if let Some(secs) = o.power_button {
+        let current = current.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            let pressed = current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.acpi_power_button());
+            match pressed {
+                Some(true) => eprintln!("\n[cardbox] ACPI power button pressed"),
+                _ => eprintln!(
+                    "\n[cardbox] ACPI power button pressed, but the guest is not listening"
+                ),
+            }
+        });
     }
     if let Some(secs) = o.timeout {
         let p = power_off.clone();

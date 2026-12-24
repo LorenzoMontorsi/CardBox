@@ -7,6 +7,7 @@ mod kvm;
 mod whp;
 
 use crate::cpu::{BootState, Registers};
+pub use crate::devices::ioapic::{ApicMessage, ApicSink, LocalApic};
 use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
 use cardbox_core::Accel;
@@ -55,6 +56,8 @@ pub trait IoHandler {
     /// The CPU executed HLT with interrupts enabled: block until an
     /// interrupt is pending or a stop is requested.
     fn wait_for_interrupt(&mut self);
+    /// The local APIC signalled EOI for a level-triggered vector.
+    fn apic_eoi(&mut self, _vector: u8) {}
 }
 
 /// Interrupts a running vCPU from another thread so that it returns to the
@@ -67,6 +70,10 @@ pub trait Vcpu {
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit>;
     fn registers(&mut self) -> Result<Registers>;
     fn kicker(&self) -> Kicker;
+    /// When the backend emulates the local APIC: where I/O APIC messages go.
+    fn apic_sink(&self) -> Option<ApicSink> {
+        None
+    }
 }
 
 /// Creates the vCPU for the requested accelerator.

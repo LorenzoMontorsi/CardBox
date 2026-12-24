@@ -27,18 +27,25 @@ tastiera lo comanda. Scegliendo "Start Linux Mint" il kernel a 64 bit parte
 - ✅ Verificato anche su Linux con KVM (Ubuntu 26.04 in WSL2): test hardware, demo via SeaBIOS e menu della ISO di Mint
 
 ## Fase 2: avvio del kernel Linux ✅
-Traguardo raggiunto: la live di Linux Mint 27 si avvia fino al login
-(seriale e console testuale) in circa 30 secondi su WHP; verificato anche su
-KVM (Ubuntu in WSL2).
+Traguardo raggiunto: la live di Linux Mint 27 arriva a graphical.target in
+circa 30 secondi e si spegne in modo pulito col pulsante ACPI, su WHP e su
+KVM (Ubuntu in WSL2). Tutto è hardware PC standard, non specifico di Linux:
+l'obiettivo sono tutti i sistemi guest (Windows, BSD, DOS...).
 1. ✅ Bus PCI (config space 0xCF8/0xCFC, reset 0xCF9): host bridge i440FX, PIIX3 ISA, PIIX3 IDE
-2. ✅ Interrupt in modalità PIC 8259: l'APIC è nascosto nel CPUID (WHP: lista CPUID della partizione;
-   KVM: CPUID e MSR APIC_BASE). Local APIC e IOAPIC veri passano alla fase 4, insieme a SMP
-3. ✅ Memoria in GB (CMOS, buco PCI), orologio stabile: risoluzione del timer a 1 ms su Windows e
+2. ✅ Local APIC emulato dall'hypervisor (WHP: modalità xAPIC; KVM: "split irqchip") e IOAPIC
+   82093AA in CardBox; il PIC 8259 resta per il firmware e la modalità legacy (ExtINT). Senza
+   supporto dell'hypervisor l'APIC viene nascosto nel CPUID e si lavora col solo PIC
+3. ✅ ACPI: tabelle RSDP/RSDT/FADT/FACS/MADT e DSDT (AML generato: bridge PCI, dispositivi ISA,
+   `\_S5`) passate a SeaBIOS via fw_cfg ("etc/table-loader"); registri PM1 e PM timer a
+   3,579545 MHz; pulsante di accensione (SCI) e spegnimento pulito del guest (S5). Necessario
+   anche per i guest Windows
+4. ✅ Memoria in GB (CMOS, buco PCI), orologio stabile: risoluzione del timer a 1 ms su Windows e
    recupero dei tick persi del PIT
-4. ✅ DMA bus-master del PIIX (multiword DMA) per dischi e CD-ROM
+5. ✅ DMA bus-master del PIIX (multiword DMA) per dischi e CD-ROM
 - ✅ UART 16550A con IRQ4, FIFO e loopback (console seriale di Linux)
 - ✅ I/O stringa (`rep ins/outs`) in blocco su WHP: un'uscita della VM per pagina invece che per elemento
 - ✅ CLI `start --type "SECONDI:testo"` per digitare nel guest da script (es. modificare la riga di avvio)
+- ✅ CLI `start --power-button SECONDI`: preme il pulsante ACPI (spegnimento pulito)
 
 ## Fase 3: desktop grafico ⏳
 Traguardo: Cinnamon live a schermo.

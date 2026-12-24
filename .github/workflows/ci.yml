@@ -1,8 +1,9 @@
 name: CI
 
+# Manual only: the same checks run locally before each push
+# (scripts/check.sh). Start it from the Actions tab when needed.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:

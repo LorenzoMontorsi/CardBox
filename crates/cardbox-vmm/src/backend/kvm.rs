@@ -1,7 +1,15 @@
 //! Linux KVM backend.
+//!
+//! The local APIC is emulated in the kernel ("split irqchip"): the I/O APIC
+//! stays in userspace and sends its messages as MSIs, and the 8259 PIC
+//! output goes in with KVM_INTERRUPT as an ExtINT. GSI routes mirror the
+//! I/O APIC redirection table so that KVM reports the EOI of
+//! level-triggered vectors. Kernels without split irqchip run with no
+//! local APIC (PIC only).
 
-use super::{CpuExit, IoHandler, Kicker, Vcpu};
+use super::{ApicMessage, ApicSink, CpuExit, IoHandler, Kicker, LocalApic, Vcpu};
 use crate::cpu::{BootState, Registers};
+use crate::devices::ioapic::PINS;
 use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
 use kvm_bindings::{kvm_regs, kvm_segment, kvm_userspace_memory_region};
@@ -41,7 +49,9 @@ pub fn probe() -> std::result::Result<(), String> {
 
 pub struct KvmVcpu {
     vcpu: VcpuFd,
-    _vm: VmFd,
+    vm: Arc<VmFd>,
+    /// The kernel emulates the local APIC (split irqchip).
+    apic: bool,
     _kvm: Kvm,
     _mem: Arc<GuestMemory>,
     /// pthread_t of the thread inside `run`, or 0. Locked while signalling
@@ -59,6 +69,7 @@ enum Event {
     MmioRead { addr: u64, len: usize },
     MmioWrite { addr: u64, data: Vec<u8> },
     Exit(CpuExit),
+    Eoi(u8),
     Interrupted,
 }
 
@@ -71,6 +82,21 @@ impl KvmVcpu {
         // below the BIOS ROM (0xFFFC0000), as QEMU does.
         vm.set_tss_address(0xFFFB_D000)
             .map_err(|e| err("KVM_SET_TSS_ADDR", e))?;
+        let apic = std::env::var("CARDBOX_APIC").as_deref() != Ok("0") && {
+            let mut cap = kvm_bindings::kvm_enable_cap {
+                cap: kvm_bindings::KVM_CAP_SPLIT_IRQCHIP,
+                ..Default::default()
+            };
+            cap.args[0] = PINS as u64; // routes reserved for the I/O APIC
+            match vm.enable_cap(&cap) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::info!("KVM split irqchip unavailable ({e}): no local APIC");
+                    false
+                }
+            }
+        };
+        log::debug!("KVM in-kernel local APIC: {apic}");
         for (slot, r) in mem.regions().iter().enumerate() {
             let region = kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -89,35 +115,41 @@ impl KvmVcpu {
                 .map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))?;
         }
         let vcpu = vm.create_vcpu(0).map_err(|e| err("KVM_CREATE_VCPU", e))?;
-        // Expose what KVM supports, minus the local APIC (interrupts come
-        // from the userspace 8259 PIC), x2APIC, TSC deadline and
-        // MONITOR/MWAIT; a single core with APIC ID 0.
+        // Expose what KVM supports, minus x2APIC, TSC deadline and
+        // MONITOR/MWAIT (and the local APIC without split irqchip); a
+        // single core with APIC ID 0.
         let mut cpuid = kvm
             .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| err("KVM_GET_SUPPORTED_CPUID", e))?;
         for e in cpuid.as_mut_slice() {
             if e.function == 1 {
                 e.ecx &= !(1 << 3 | 1 << 21 | 1 << 24);
-                e.edx &= !(1 << 9 | 1 << 28);
+                e.edx &= !(1 << 28);
+                if !apic {
+                    e.edx &= !(1 << 9);
+                }
                 e.ebx = (e.ebx & 0x0000_FFFF) | 1 << 16;
             }
         }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| err("KVM_SET_CPUID2", e))?;
-        // KVM derives CPUID.1:EDX.APIC from the APIC base MSR, which comes
-        // out of reset enabled: disable it (keep the BSP flag).
-        const MSR_IA32_APICBASE: u32 = 0x1B;
-        let msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
-            index: MSR_IA32_APICBASE,
-            data: 0xFEE0_0000 | 1 << 8,
-            ..Default::default()
-        }])
-        .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
-        vcpu.set_msrs(&msrs).map_err(|e| err("KVM_SET_MSRS", e))?;
+        if !apic {
+            // KVM derives CPUID.1:EDX.APIC from the APIC base MSR, which
+            // comes out of reset enabled: disable it (keep the BSP flag).
+            const MSR_IA32_APICBASE: u32 = 0x1B;
+            let msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+                index: MSR_IA32_APICBASE,
+                data: 0xFEE0_0000 | 1 << 8,
+                ..Default::default()
+            }])
+            .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
+            vcpu.set_msrs(&msrs).map_err(|e| err("KVM_SET_MSRS", e))?;
+        }
         install_kick_handler();
         Ok(KvmVcpu {
             vcpu,
-            _vm: vm,
+            vm: Arc::new(vm),
+            apic,
             _kvm: kvm,
             _mem: mem,
             thread: Arc::new(Mutex::new(0)),
@@ -135,6 +167,7 @@ impl KvmVcpu {
                 data: data.to_vec(),
             },
             Ok(VcpuExit::Hlt) => Event::Exit(CpuExit::Halted),
+            Ok(VcpuExit::IoapicEoi(vector)) => Event::Eoi(vector),
             Ok(VcpuExit::IrqWindowOpen) | Ok(VcpuExit::Intr) => Event::Interrupted,
             Ok(VcpuExit::Shutdown) => Event::Exit(CpuExit::Shutdown),
             Ok(VcpuExit::MmioRead(addr, data)) => Event::MmioRead {
@@ -225,6 +258,7 @@ impl KvmVcpu {
                     io.wait_for_interrupt();
                 }
                 Event::Exit(e) => return Ok(e),
+                Event::Eoi(vector) => io.apic_eoi(vector),
                 Event::Interrupted => {}
             }
         }
@@ -295,6 +329,15 @@ impl Vcpu for KvmVcpu {
         })
     }
 
+    fn apic_sink(&self) -> Option<ApicSink> {
+        self.apic.then(|| {
+            Arc::new(KvmLapic {
+                vm: self.vm.clone(),
+                routes: Mutex::new([None; PINS]),
+            }) as ApicSink
+        })
+    }
+
     fn kicker(&self) -> Kicker {
         let thread = self.thread.clone();
         Arc::new(move || {
@@ -305,5 +348,62 @@ impl Vcpu for KvmVcpu {
                 unsafe { libc::pthread_kill(*t as libc::pthread_t, KICK_SIGNAL) };
             }
         })
+    }
+}
+
+/// The in-kernel local APIC, reached from device threads.
+struct KvmLapic {
+    vm: Arc<VmFd>,
+    routes: Mutex<[Option<ApicMessage>; PINS]>,
+}
+
+/// MSI address and data for an APIC message.
+fn msi(m: &ApicMessage) -> (u32, u32) {
+    let addr = 0xFEE0_0000 | (m.destination as u32) << 12 | (m.logical as u32) << 2;
+    let data = m.vector as u32
+        | (m.delivery_mode as u32) << 8
+        | 1 << 14 // assert
+        | (m.level_triggered as u32) << 15;
+    (addr, data)
+}
+
+impl LocalApic for KvmLapic {
+    fn deliver(&self, m: ApicMessage) {
+        let (address_lo, data) = msi(&m);
+        let msg = kvm_bindings::kvm_msi {
+            address_lo,
+            data,
+            ..Default::default()
+        };
+        if let Err(e) = self.vm.signal_msi(msg) {
+            log::debug!("KVM_SIGNAL_MSI({m:?}) failed: {e}");
+        }
+    }
+
+    fn route_changed(&self, pin: usize, msg: Option<ApicMessage>) {
+        let mut routes = self.routes.lock().unwrap();
+        routes[pin] = msg;
+        let entries: Vec<kvm_bindings::kvm_irq_routing_entry> = routes
+            .iter()
+            .enumerate()
+            .filter_map(|(gsi, m)| {
+                let (address_lo, data) = msi(m.as_ref()?);
+                // SAFETY: plain C struct; all-zero is a valid value.
+                let mut e: kvm_bindings::kvm_irq_routing_entry = unsafe { std::mem::zeroed() };
+                e.gsi = gsi as u32;
+                e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+                e.u.msi.address_lo = address_lo;
+                e.u.msi.data = data;
+                Some(e)
+            })
+            .collect();
+        match kvm_bindings::KvmIrqRouting::from_entries(&entries) {
+            Ok(table) => {
+                if let Err(e) = self.vm.set_gsi_routing(&table) {
+                    log::debug!("KVM_SET_GSI_ROUTING failed: {e}");
+                }
+            }
+            Err(e) => log::debug!("GSI routing table: {e:?}"),
+        }
     }
 }

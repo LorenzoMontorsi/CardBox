@@ -2,6 +2,7 @@
 //! raise interrupts asynchronously (keyboard input from the UI).
 
 use super::PortDevice;
+use super::ioapic::{ApicSink, IoApic};
 use super::pic::DualPic;
 use super::pit::Pit;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 
 pub struct Chipset {
     pub pic: DualPic,
+    /// Present when the hypervisor emulates the local APIC.
+    pub ioapic: Option<IoApic>,
     pub pit: Pit,
     /// Port 0x61 bits 0-3 (PIT gate 2, speaker, parity/check enables).
     port61: u8,
@@ -16,17 +19,43 @@ pub struct Chipset {
 }
 
 impl Chipset {
+    /// Drives ISA interrupt line `irq` on the PIC and the I/O APIC.
+    pub fn set_irq(&mut self, irq: u8, level: bool) {
+        self.pic.set_irq(irq, level);
+        if let Some(io) = &mut self.ioapic {
+            io.set_line(irq as usize, level);
+            if irq == 0 {
+                io.set_line(2, level); // ACPI/MP interrupt source override
+            }
+        }
+    }
+
+    pub fn pulse(&mut self, irq: u8) {
+        self.set_irq(irq, true);
+        self.set_irq(irq, false);
+    }
+
+    /// The PIC or the local APIC still holds an IRQ0 the guest has not
+    /// taken.
+    fn irq0_waiting(&self) -> bool {
+        (self.pic.requested(0) && !self.pic.masked(0))
+            || self
+                .ioapic
+                .as_ref()
+                .is_some_and(|io| io.pin_pending(0) || io.pin_pending(2))
+    }
+
     /// Raises IRQ0 if the PIT has fired.
     pub fn update_timers(&mut self, now: Instant) {
         // One tick at a time: the next one is raised once the guest has
         // taken the previous interrupt (an edge on a latched IRR is lost).
-        if !self.pic.requested(0) && self.pit.tick(now) {
-            self.pic.pulse(0);
+        if !self.irq0_waiting() && self.pit.tick(now) {
+            self.pulse(0);
         }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.pic.requested(0) {
+        if self.irq0_waiting() {
             return None; // waiting for the guest to take IRQ0
         }
         self.pit.next_deadline()
@@ -47,6 +76,7 @@ impl ChipsetHandle {
         ChipsetHandle(Arc::new((
             Mutex::new(Chipset {
                 pic: DualPic::new(),
+                ioapic: None,
                 pit: Pit::new(),
                 port61: 0,
                 start: Instant::now(),
@@ -59,14 +89,22 @@ impl ChipsetHandle {
         self.0.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Adds the I/O APIC; its messages go to `sink`.
+    pub fn attach_ioapic(&self, sink: ApicSink) {
+        let mut io = IoApic::new(sink);
+        io.set_paced(0);
+        io.set_paced(2);
+        self.lock().ioapic = Some(io);
+    }
+
     /// Edge-triggered interrupt request from a device.
     pub fn pulse_irq(&self, irq: u8) {
-        self.lock().pic.pulse(irq);
+        self.lock().pulse(irq);
         self.0.1.notify_all();
     }
 
     pub fn set_irq(&self, irq: u8, level: bool) {
-        self.lock().pic.set_irq(irq, level);
+        self.lock().set_irq(irq, level);
         self.0.1.notify_all();
     }
 

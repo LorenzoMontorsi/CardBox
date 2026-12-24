@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cardbox-core = { version = "0.1.0", path = "../cardbox-core" }
+cardbox-core.workspace = true
 log = "0.4.35"
 thiserror = "2.0.24"
 

@@ -9,5 +9,5 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/LorenzoMontorsi/CardBox"
 
 [workspace.dependencies]
-cardbox-core = { path = "crates/cardbox-core" }
-cardbox-vmm = { path = "crates/cardbox-vmm" }
+cardbox-core = { version = "0.1.0", path = "crates/cardbox-core" }
+cardbox-vmm = { version = "0.1.0", path = "crates/cardbox-vmm" }

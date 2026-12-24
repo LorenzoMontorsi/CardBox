@@ -1,6 +1,7 @@
 //! Built-in PC firmware: SeaBIOS and SeaVGABIOS (LGPL-3.0, see
 //! `firmware/README.md`), and the BIOS memory layout.
 
+use crate::acpi::AcpiConfig;
 use crate::devices::fwcfg::FwCfg;
 use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
@@ -42,8 +43,9 @@ pub fn vga_font() -> Option<&'static [u8]> {
 }
 
 /// fw_cfg contents for SeaBIOS.
-pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool) -> FwCfg {
+pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool, acpi: &AcpiConfig) -> FwCfg {
     let mut f = FwCfg::new(ram_bytes, 1);
+    crate::acpi::install(&mut f, acpi);
     f.add_file("vgaroms/vgabios.bin", VGABIOS.to_vec());
     // Shorter boot menu prompt (milliseconds).
     f.add_file("etc/boot-menu-wait", 1500u16.to_le_bytes().to_vec());

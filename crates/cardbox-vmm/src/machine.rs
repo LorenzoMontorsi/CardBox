@@ -1,7 +1,9 @@
 //! A virtual PC: RAM, firmware, chipset, devices and one vCPU.
 
+use crate::acpi::{self, AcpiConfig};
 use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpu, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
+use crate::devices::acpi_pm::{AcpiPm, PM_BASE, PM_LEN};
 use crate::devices::ata::{
     AtaChannel, AtaDevice, BusMaster, Cdrom, PRIMARY_CMD, PRIMARY_CTRL, SECONDARY_CMD,
     SECONDARY_CTRL,
@@ -11,6 +13,7 @@ use crate::devices::cmos::Cmos;
 use crate::devices::debug_exit::{self, DebugExit};
 use crate::devices::fwcfg;
 use crate::devices::i8042::I8042;
+use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
 use crate::devices::pci::{self, PciBus};
 use crate::devices::serial::{COM1, Serial};
@@ -75,6 +78,8 @@ pub enum StopReason {
     GuestExit(u8),
     /// Stopped from the host ([`StopHandle::power_off`]).
     PoweredOff,
+    /// The guest OS shut down (ACPI soft off).
+    GuestPowerOff,
     /// Triple fault: the CPU shut down.
     TripleFault,
     /// The guest asked for a reset (reboot).
@@ -87,6 +92,7 @@ impl std::fmt::Display for StopReason {
             StopReason::Halted => f.write_str("halted"),
             StopReason::GuestExit(c) => write!(f, "guest powered off (exit code {c})"),
             StopReason::PoweredOff => f.write_str("powered off by the host"),
+            StopReason::GuestPowerOff => f.write_str("shut down by the guest (ACPI)"),
             StopReason::TripleFault => f.write_str("triple fault"),
             StopReason::Reset => f.write_str("reset requested by the guest"),
         }
@@ -105,6 +111,7 @@ pub struct RunReport {
 #[derive(Clone)]
 pub struct StopHandle {
     power_off: Arc<AtomicBool>,
+    pm: AcpiPm,
     running: Arc<AtomicBool>,
     kicker: Kicker,
     chipset: ChipsetHandle,
@@ -124,6 +131,12 @@ impl StopHandle {
             self.chipset.notify();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Presses the ACPI power button: an ACPI-aware guest shuts down by
+    /// itself. Returns false if the guest is not listening for it.
+    pub fn acpi_power_button(&self) -> bool {
+        self.pm.press_power_button()
     }
 
     pub fn is_running(&self) -> bool {
@@ -184,6 +197,7 @@ impl Display {
 #[derive(Clone)]
 struct StopFlags {
     power_off: Arc<AtomicBool>,
+    guest_off: Arc<AtomicBool>,
     reset: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
     keyboard: I8042,
@@ -192,6 +206,7 @@ struct StopFlags {
 impl StopFlags {
     fn any(&self) -> bool {
         self.power_off.load(Ordering::SeqCst)
+            || self.guest_off.load(Ordering::SeqCst)
             || self.reset.load(Ordering::SeqCst)
             || self.exit_code.load(Ordering::SeqCst) >= 0
             || self.keyboard.reset_requested()
@@ -226,6 +241,14 @@ impl IoHandler for Monitor {
     }
 
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]) {
+        if let Some(off) = ioapic_offset(addr) {
+            if let Some(io) = &mut self.chipset.lock().ioapic {
+                let v = io.mmio_read(off & !3).to_le_bytes();
+                let n = data.len().min(4);
+                data[..n].copy_from_slice(&v[..n]);
+                return;
+            }
+        }
         if self.mmio_warned < 64 {
             self.mmio_warned += 1;
             log::debug!("MMIO read at {addr:#x} ({} bytes): no device", data.len());
@@ -234,6 +257,16 @@ impl IoHandler for Monitor {
     }
 
     fn mmio_write(&mut self, addr: u64, data: &[u8]) {
+        if let Some(off) = ioapic_offset(addr) {
+            let mut c = self.chipset.lock();
+            if let Some(io) = &mut c.ioapic {
+                let mut v = [0u8; 4];
+                let n = data.len().min(4);
+                v[..n].copy_from_slice(&data[..n]);
+                io.mmio_write(off & !3, u32::from_le_bytes(v));
+                return;
+            }
+        }
         if self.mmio_warned < 64 {
             self.mmio_warned += 1;
             log::debug!("MMIO write at {addr:#x} ({data:02x?}): no device");
@@ -252,11 +285,28 @@ impl IoHandler for Monitor {
         self.chipset.acknowledge()
     }
 
+    fn apic_eoi(&mut self, vector: u8) {
+        let mut c = self.chipset.lock();
+        if let Some(io) = &mut c.ioapic {
+            io.eoi(vector);
+            // A timer tick held back for this EOI can go now.
+            c.update_timers(Instant::now());
+        }
+        drop(c);
+        self.chipset.notify();
+    }
+
     fn wait_for_interrupt(&mut self) {
         let flags = self.flags.clone();
         self.chipset
             .wait(Duration::from_millis(100), || flags.any());
     }
+}
+
+fn ioapic_offset(addr: u64) -> Option<u64> {
+    (IOAPIC_BASE..IOAPIC_BASE + IOAPIC_SIZE)
+        .contains(&addr)
+        .then(|| addr - IOAPIC_BASE)
 }
 
 pub struct Machine {
@@ -267,6 +317,7 @@ pub struct Machine {
     vga: Vga,
     firmware: Firmware,
     serial: Serial,
+    pm: AcpiPm,
 }
 
 /// Opens the disks attached to a machine (by slot).
@@ -349,12 +400,16 @@ impl Machine {
             }
         };
         let mem = Arc::new(mem);
+        let mut vcpu = create_vcpu(accel, mem.clone())?;
+        vcpu.set_boot_state(&boot)?;
+        let apic_sink = vcpu.apic_sink();
 
         let chipset = ChipsetHandle::new();
         let keyboard = I8042::new(chipset.clone());
         let vga = Vga::new();
         let flags = StopFlags {
             power_off: Arc::new(AtomicBool::new(false)),
+            guest_off: Arc::new(AtomicBool::new(false)),
             reset: Arc::new(AtomicBool::new(false)),
             exit_code: Arc::new(AtomicI32::new(-1)),
             keyboard: keyboard.clone(),
@@ -397,7 +452,11 @@ impl Machine {
         }
 
         if firmware != Firmware::Direct {
-            let id = bus.add(Box::new(firmware::fw_cfg(mem.ram_bytes(), has_cd)));
+            let acpi = AcpiConfig {
+                low_ram_end: mem.low_ram_bytes(),
+                apic: apic_sink.is_some(),
+            };
+            let id = bus.add(Box::new(firmware::fw_cfg(mem.ram_bytes(), has_cd, &acpi)));
             bus.map(id, fwcfg::SELECTOR_PORT, 2);
         }
 
@@ -434,11 +493,20 @@ impl Machine {
         let id = bus.add(Box::new(BusMaster { primary, secondary }));
         bus.map_dynamic(id, 16, ide_bm);
 
+        let pm = AcpiPm::new(
+            acpi::SCI_IRQ,
+            Some(chipset.clone()),
+            flags.guest_off.clone(),
+        );
+        let id = bus.add(Box::new(pm.clone()));
+        bus.map(id, PM_BASE, PM_LEN);
+
         let id = bus.add(Box::new(DebugExit::new(flags.exit_code.clone())));
         bus.map(id, debug_exit::PORT, 1);
 
-        let mut vcpu = create_vcpu(accel, mem.clone())?;
-        vcpu.set_boot_state(&boot)?;
+        if let Some(sink) = apic_sink {
+            chipset.attach_ioapic(sink);
+        }
         log::info!(
             "machine '{}' ready: {} MB RAM (high {} MB at {:#x}), firmware {firmware}, backend {}",
             cfg.name,
@@ -461,6 +529,7 @@ impl Machine {
             vga,
             firmware,
             serial,
+            pm,
         })
     }
 
@@ -491,6 +560,7 @@ impl Machine {
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
             power_off: self.monitor.flags.power_off.clone(),
+            pm: self.pm.clone(),
             running: self.running.clone(),
             kicker: self.vcpu.kicker(),
             chipset: self.monitor.chipset.clone(),
@@ -553,6 +623,8 @@ impl Machine {
             StopReason::GuestExit(code as u8)
         } else if flags.power_off.load(Ordering::SeqCst) {
             StopReason::PoweredOff
+        } else if flags.guest_off.load(Ordering::SeqCst) {
+            StopReason::GuestPowerOff
         } else if flags.reset.load(Ordering::SeqCst) || flags.keyboard.take_reset_request() {
             StopReason::Reset
         } else {

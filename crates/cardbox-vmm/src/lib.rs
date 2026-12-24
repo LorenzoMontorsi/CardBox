@@ -13,6 +13,7 @@
 //! With hardware acceleration the machine boots like a PC: SeaBIOS starts
 //! from the reset vector and boots from disk or CD-ROM.
 
+pub mod acpi;
 pub mod backend;
 pub mod cpu;
 pub mod demo;
