@@ -1,6 +1,7 @@
 //! `cardbox-vm`: runs one virtual machine in a window (the CardBox
 //! equivalent of VirtualBoxVM). The guest's text screen is drawn with the
-//! VGA BIOS font and the keyboard is forwarded as PS/2 scan codes.
+//! VGA BIOS font, graphics modes (VGA 256 colours, VBE) from the video
+//! memory, and the keyboard is forwarded as PS/2 scan codes.
 //!
 //! COM1 goes to stdout and stdin feeds it, so the manager's console tab
 //! keeps working when it starts machines through this program.
@@ -136,18 +137,26 @@ fn machine_thread(
     let _ = slint::invoke_from_event_loop(|| {});
 }
 
-/// Draws a text screen with the 8x16 VGA font.
+/// Draws the guest screen: text with the 8x16 VGA font, or a graphics
+/// mode converted to RGB by the VGA device.
 struct Renderer {
     font: Vec<u8>,
     last: Option<(Vec<u16>, Option<(usize, usize)>, bool, [u32; 16])>,
+    /// The last graphics frame shown: (width, height, RGB).
+    last_frame: Option<(usize, usize, Vec<u8>)>,
+    frame: Vec<u8>,
     start: Instant,
 }
 
 impl Renderer {
+    /// Some(Some(image)) when the screen changed, Some(None) in a mode
+    /// that cannot be shown, None when nothing changed.
     fn render(&mut self, display: &Display) -> Option<Option<Image>> {
         let Some(screen) = display.text_screen() else {
-            return Some(None);
+            self.last = None;
+            return self.render_graphics(display);
         };
+        self.last_frame = None;
         let (palette, blink_enabled) = display.text_palette();
         let blink_phase = (self.start.elapsed().as_millis() / 270) % 2 == 0;
         let key = (screen.cells.clone(), screen.cursor, blink_phase, palette);
@@ -186,6 +195,30 @@ impl Renderer {
                     }
                 }
             }
+        }
+        Some(Some(Image::from_rgb8(buf)))
+    }
+
+    fn render_graphics(&mut self, display: &Display) -> Option<Option<Image>> {
+        let Some(mode) = display.render_graphics(&mut self.frame) else {
+            self.last_frame = None;
+            return Some(None);
+        };
+        let (w, h) = (mode.width, mode.height);
+        if let Some((lw, lh, last)) = &self.last_frame {
+            if (*lw, *lh) == (w, h) && *last == self.frame {
+                return None;
+            }
+        }
+        let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
+        buf.make_mut_bytes().copy_from_slice(&self.frame);
+        match &mut self.last_frame {
+            Some((lw, lh, last)) => {
+                (*lw, *lh) = (w, h);
+                last.clear();
+                last.extend_from_slice(&self.frame);
+            }
+            None => self.last_frame = Some((w, h, self.frame.clone())),
         }
         Some(Some(Image::from_rgb8(buf)))
     }
@@ -413,6 +446,8 @@ fn main() -> Result<()> {
         let mut renderer = Renderer {
             font,
             last: None,
+            last_frame: None,
+            frame: Vec::new(),
             start: Instant::now(),
         };
         let mut closing_at: Option<Instant> = None;
@@ -447,7 +482,7 @@ fn main() -> Result<()> {
                     Some(None) => {
                         ui.set_screen(Image::default());
                         renderer.last = None;
-                        ui.set_message("Il sistema ospite è passato a una modalità grafica: la grafica VGA/VBE arriverà nella fase 3.".into());
+                        ui.set_message("Il sistema ospite usa una modalità grafica VGA non ancora emulata (16 colori planare).".into());
                     }
                     None => {}
                 }

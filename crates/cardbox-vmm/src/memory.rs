@@ -1,8 +1,15 @@
 //! Guest physical memory: a set of regions (RAM below and above the 4 GiB
-//! PCI hole, firmware ROM) backed by page-aligned host allocations.
+//! PCI hole, firmware ROM, device memory such as video RAM) backed by
+//! page-aligned host allocations.
+//!
+//! Device memory behind a PCI BAR is *movable*: the guest decides where it
+//! appears (or whether it appears at all). [`GuestMemory::relocate`] moves
+//! it and bumps [`GuestMemory::generation`], which the hardware backends
+//! poll to update the hypervisor's mappings before running the vCPU again.
 
 use crate::{Result, VmmError};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PAGE_SIZE: usize = 4096;
 /// RAM above this address is moved above 4 GiB (room for PCI/MMIO/ROM).
@@ -32,10 +39,13 @@ impl Drop for HostBuffer {
     }
 }
 
+const UNMAPPED: u64 = u64::MAX;
+
 pub struct Region {
-    pub gpa: u64,
+    gpa: AtomicU64,
     pub size: u64,
     pub read_only: bool,
+    pub movable: bool,
     buf: HostBuffer,
 }
 
@@ -44,13 +54,30 @@ impl Region {
         self.buf.ptr
     }
 
+    /// Where the guest sees the region, or None while it is not mapped.
+    pub fn gpa(&self) -> Option<u64> {
+        let g = self.gpa.load(Ordering::Acquire);
+        (g != UNMAPPED).then_some(g)
+    }
+
     fn contains(&self, addr: u64, len: u64) -> bool {
-        addr >= self.gpa
-            && addr
-                .checked_add(len)
-                .is_some_and(|end| end <= self.gpa + self.size)
+        self.gpa().is_some_and(|gpa| {
+            addr >= gpa
+                && addr
+                    .checked_add(len)
+                    .is_some_and(|end| end <= gpa + self.size)
+        })
+    }
+
+    fn overlaps(&self, gpa: u64, size: u64) -> bool {
+        self.gpa()
+            .is_some_and(|g| gpa < g + self.size && g < gpa.saturating_add(size))
     }
 }
+
+/// Index of a movable region, from [`GuestMemory::add_movable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionId(usize);
 
 /// The buffers are shared with the hypervisor, which writes to them while
 /// the vCPU runs, so access goes through raw pointers. CardBox runs one
@@ -59,6 +86,7 @@ impl Region {
 pub struct GuestMemory {
     regions: Vec<Region>,
     ram_bytes: u64,
+    generation: AtomicU64,
 }
 
 // SAFETY: see the type-level comment; the memory is plain bytes.
@@ -76,6 +104,7 @@ impl GuestMemory {
         let mut mem = GuestMemory {
             regions: Vec::new(),
             ram_bytes: total,
+            generation: AtomicU64::new(0),
         };
         mem.add_region(0, low, false)
             .map_err(|_| VmmError::OutOfMemory(megabytes))?;
@@ -90,26 +119,76 @@ impl GuestMemory {
     pub fn add_region(&mut self, gpa: u64, size: u64, read_only: bool) -> Result<&Region> {
         if size == 0
             || gpa % PAGE_SIZE as u64 != 0
-            || self
-                .regions
-                .iter()
-                .any(|r| gpa < r.gpa + r.size && r.gpa < gpa + size)
+            || self.regions.iter().any(|r| r.overlaps(gpa, size))
         {
             return Err(VmmError::Backend(format!(
                 "invalid memory region {gpa:#x}+{size:#x}"
             )));
         }
-        let size_usize =
-            usize::try_from(size).map_err(|_| VmmError::OutOfMemory((size >> 20) as u32))?;
-        let buf = HostBuffer::new(size_usize).ok_or(VmmError::OutOfMemory((size >> 20) as u32))?;
+        self.push(gpa, size, read_only, false)?;
+        Ok(self.regions.last().unwrap())
+    }
+
+    /// Adds device memory that starts unmapped; see [`Self::relocate`].
+    pub fn add_movable(&mut self, size: u64) -> Result<RegionId> {
+        if size == 0 || size % PAGE_SIZE as u64 != 0 {
+            return Err(VmmError::Backend(format!(
+                "invalid movable region size {size:#x}"
+            )));
+        }
+        self.push(UNMAPPED, size, false, true)?;
+        Ok(RegionId(self.regions.len() - 1))
+    }
+
+    fn push(&mut self, gpa: u64, size: u64, read_only: bool, movable: bool) -> Result<()> {
+        let oom = || VmmError::OutOfMemory((size >> 20) as u32);
+        let size_usize = usize::try_from(size).map_err(|_| oom())?;
+        let buf = HostBuffer::new(size_usize).ok_or_else(oom)?;
         self.regions.push(Region {
-            gpa,
+            gpa: AtomicU64::new(gpa),
             size,
             read_only,
+            movable,
             buf,
         });
-        self.regions.sort_by_key(|r| r.gpa);
-        Ok(self.regions.iter().find(|r| r.gpa == gpa).unwrap())
+        Ok(())
+    }
+
+    /// Maps a movable region at `gpa` (None unmaps it). A placement that
+    /// overlaps other memory or is misaligned leaves the region unmapped,
+    /// as a BAR the guest is still sizing or has put in a silly place.
+    /// Returns whether the region is now mapped.
+    pub fn relocate(&self, id: RegionId, gpa: Option<u64>) -> bool {
+        let r = &self.regions[id.0];
+        let ok = gpa.filter(|&g| {
+            g % PAGE_SIZE as u64 == 0
+                && g.checked_add(r.size).is_some_and(|e| e <= 1 << 52)
+                && !self
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .any(|(i, o)| i != id.0 && o.overlaps(g, r.size))
+        });
+        if ok != r.gpa() {
+            r.gpa.store(ok.unwrap_or(UNMAPPED), Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            log::debug!(
+                "memory region {} ({} KiB) now at {ok:x?}",
+                id.0,
+                r.size >> 10
+            );
+        }
+        ok.is_some()
+    }
+
+    /// Changes whenever a movable region moves.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Host view of a region (for devices that own it, like video RAM).
+    pub fn region(&self, id: RegionId) -> &Region {
+        &self.regions[id.0]
     }
 
     pub fn regions(&self) -> &[Region] {
@@ -130,7 +209,7 @@ impl GuestMemory {
         self.regions
             .iter()
             .find(|r| r.contains(addr, len as u64))
-            .map(|r| (r, (addr - r.gpa) as usize))
+            .map(|r| (r, (addr - r.gpa.load(Ordering::Acquire)) as usize))
     }
 
     /// True if `addr..addr+len` is backed by memory (RAM or ROM).
@@ -209,6 +288,25 @@ mod tests {
             "ROM is read-only for the guest"
         );
         assert!(m.add_region(0x8000, 0x1000, false).is_err(), "overlap");
+    }
+
+    #[test]
+    fn movable_regions() {
+        let mut m = GuestMemory::new(1).unwrap();
+        let id = m.add_movable(0x2000).unwrap();
+        let g0 = m.generation();
+        assert_eq!(m.region(id).gpa(), None);
+        assert_eq!(m.read_u8(0xE000_0000), 0xFF);
+        assert!(m.relocate(id, Some(0xE000_0000)));
+        assert!(m.generation() > g0);
+        m.write_u8(0xE000_1FFF, 7);
+        assert!(!m.relocate(id, Some(0x8000)), "overlaps RAM");
+        assert_eq!(m.region(id).gpa(), None);
+        assert!(m.relocate(id, Some(0xF000_0000)));
+        assert_eq!(m.read_u8(0xF000_1FFF), 7, "contents move with the region");
+        let g = m.generation();
+        assert!(m.relocate(id, Some(0xF000_0000)));
+        assert_eq!(m.generation(), g, "no change, no new generation");
     }
 
     #[test]

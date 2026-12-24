@@ -7,7 +7,8 @@ use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
 
 pub static SEABIOS: &[u8] = include_bytes!("../../../firmware/bios-256k.bin");
-pub static VGABIOS: &[u8] = include_bytes!("../../../firmware/vgabios.bin");
+/// SeaVGABIOS for the Bochs/QEMU standard VGA (PCI 1234:1111, with VBE).
+pub static VGABIOS: &[u8] = include_bytes!("../../../firmware/vgabios-stdvga.bin");
 
 /// Maps the BIOS ROM at the top of the 4 GiB space (where the CPU fetches
 /// the reset vector) and copies it (up to 256 KiB) below 1 MiB in RAM, as
@@ -46,7 +47,8 @@ pub fn vga_font() -> Option<&'static [u8]> {
 pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool, acpi: &AcpiConfig) -> FwCfg {
     let mut f = FwCfg::new(ram_bytes, 1);
     crate::acpi::install(&mut f, acpi);
-    f.add_file("vgaroms/vgabios.bin", VGABIOS.to_vec());
+    // The option ROM of the PCI VGA, found by SeaBIOS by vendor/device.
+    f.add_file("pci1234,1111.rom", VGABIOS.to_vec());
     // Shorter boot menu prompt (milliseconds).
     f.add_file("etc/boot-menu-wait", 1500u16.to_le_bytes().to_vec());
     let _ = boot_cd_first;

@@ -6,6 +6,7 @@
 //! | 00.0   | i440FX host bridge             | 8086:1237 |
 //! | 01.0   | PIIX3 PCI-to-ISA bridge        | 8086:7000 |
 //! | 01.1   | PIIX3 IDE (legacy ports/IRQs)  | 8086:7010 |
+//! | 02.0   | standard VGA (Bochs/QEMU)      | 1234:1111 |
 //!
 //! The IDE function runs in compatibility mode: the channels stay at
 //! 0x1F0/0x170 with IRQ 14/15 (emulated by `ata`); BAR4 holds the
@@ -19,6 +20,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const CONFIG_ADDRESS: u16 = 0xCF8;
 
+/// Told where a memory BAR is decoded (None: not decoded).
+pub type BarSink = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
+#[derive(Clone)]
+struct MemBar {
+    off: usize,
+    mask: u32,
+    sink: BarSink,
+    last: Option<u64>,
+}
+
 /// One PCI function: 256 bytes of configuration space and a mask of the
 /// bits the guest may change.
 #[derive(Clone)]
@@ -27,6 +39,7 @@ pub struct PciFunction {
     wmask: [u8; 256],
     /// I/O BARs: (config offset, decoded base shared with the I/O bus).
     io_bars: Vec<(usize, Arc<AtomicU32>)>,
+    mem_bars: Vec<MemBar>,
 }
 
 impl PciFunction {
@@ -35,6 +48,7 @@ impl PciFunction {
             config: [0; 256],
             wmask: [0; 256],
             io_bars: Vec::new(),
+            mem_bars: Vec::new(),
         };
         f.set16(0x00, vendor);
         f.set16(0x02, device);
@@ -77,11 +91,39 @@ impl PciFunction {
         self.update_bars();
     }
 
-    fn update_bars(&self) {
+    /// Implements BAR `index` as 32-bit memory of `size` bytes (a power
+    /// of two, at least 16). `sink` hears where it is decoded.
+    pub fn add_mem_bar(&mut self, index: usize, size: u32, prefetchable: bool, sink: BarSink) {
+        let off = 0x10 + 4 * index;
+        let mask = !(size.max(16) - 1);
+        let kind = if prefetchable { 0x8 } else { 0 }; // 32-bit, anywhere
+        self.config[off..off + 4].copy_from_slice(&(kind as u32).to_le_bytes());
+        self.wmask[off..off + 4].copy_from_slice(&mask.to_le_bytes());
+        self.mem_bars.push(MemBar {
+            off,
+            mask,
+            sink,
+            last: None,
+        });
+        self.update_bars();
+    }
+
+    fn update_bars(&mut self) {
         let io_enabled = self.config[0x04] & 1 != 0;
         for (off, base) in &self.io_bars {
             let v = self.read(*off, 4) & !3; // above 0xFFFF while being sized: never decoded
             base.store(if io_enabled { v } else { 0 }, Ordering::Relaxed);
+        }
+        let mem_enabled = self.config[0x04] & 2 != 0;
+        for i in 0..self.mem_bars.len() {
+            let bar = &self.mem_bars[i];
+            let addr = self.read(bar.off, 4) & bar.mask;
+            // All ones: being sized, not a real placement.
+            let now = (mem_enabled && addr != 0 && addr != bar.mask).then_some(addr as u64);
+            if now != bar.last {
+                (bar.sink)(now);
+                self.mem_bars[i].last = now;
+            }
         }
     }
 
@@ -104,7 +146,7 @@ impl PciFunction {
             let b = (value >> (8 * i)) as u8;
             self.config[o] = (self.config[o] & !m) | (b & m);
         }
-        if !self.io_bars.is_empty() {
+        if !self.io_bars.is_empty() || !self.mem_bars.is_empty() {
             self.update_bars();
         }
     }
@@ -129,6 +171,15 @@ pub fn i440fx_piix3(ide_bm: Arc<AtomicU32>) -> Vec<(u8, u8, PciFunction)> {
     vec![(0, 0, host), (1, 0, isa), (1, 1, ide)]
 }
 
+/// Bochs/QEMU standard VGA (1234:1111): BAR0 is the linear framebuffer.
+pub fn std_vga(vram_size: u32, framebuffer: BarSink) -> PciFunction {
+    let mut f = PciFunction::new(0x1234, 0x1111, 0x02, 0x03_00_00, 0x00);
+    f.set16(0x2C, 0x1AF4); // subsystem vendor (as QEMU)
+    f.set16(0x2E, 0x1100);
+    f.add_mem_bar(0, vram_size, true, framebuffer);
+    f
+}
+
 pub struct PciBus {
     address: u32,
     functions: Vec<(u8, u8, PciFunction)>,
@@ -137,6 +188,11 @@ pub struct PciBus {
 }
 
 impl PciBus {
+    /// Adds a function at `dev.func` (after the chipset ones).
+    pub fn add(&mut self, dev: u8, func: u8, f: PciFunction) {
+        self.functions.push((dev, func, f));
+    }
+
     /// `reset` is set when the guest resets the system through port 0xCF9.
     pub fn new(functions: Vec<(u8, u8, PciFunction)>, reset: Arc<AtomicBool>) -> Self {
         PciBus {

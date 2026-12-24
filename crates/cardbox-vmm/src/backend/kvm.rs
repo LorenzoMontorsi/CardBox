@@ -10,7 +10,7 @@
 use super::{ApicMessage, ApicSink, CpuExit, IoHandler, Kicker, LocalApic, Vcpu};
 use crate::cpu::{BootState, Registers};
 use crate::devices::ioapic::PINS;
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, Region};
 use crate::{Result, VmmError};
 use kvm_bindings::{kvm_regs, kvm_segment, kvm_userspace_memory_region};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
@@ -53,7 +53,10 @@ pub struct KvmVcpu {
     /// The kernel emulates the local APIC (split irqchip).
     apic: bool,
     _kvm: Kvm,
-    _mem: Arc<GuestMemory>,
+    mem: Arc<GuestMemory>,
+    /// Where each memory region (slot) is mapped in the VM.
+    mapped: Vec<Option<u64>>,
+    mem_generation: u64,
     /// pthread_t of the thread inside `run`, or 0. Locked while signalling
     /// so the thread cannot leave `run` (and possibly exit) mid-kick.
     thread: Arc<Mutex<u64>>,
@@ -61,6 +64,24 @@ pub struct KvmVcpu {
 
 fn err(what: &str, e: kvm_ioctls::Error) -> VmmError {
     VmmError::Backend(format!("{what}: {e}"))
+}
+
+/// Memory slot `slot` = region `r` at `gpa`; a size of 0 deletes the slot.
+fn set_slot(vm: &VmFd, slot: usize, r: &Region, gpa: u64, size: u64) -> Result<()> {
+    let region = kvm_userspace_memory_region {
+        slot: slot as u32,
+        flags: if r.read_only {
+            kvm_bindings::KVM_MEM_READONLY
+        } else {
+            0
+        },
+        guest_phys_addr: gpa,
+        memory_size: size,
+        userspace_addr: r.host_ptr() as u64,
+    };
+    // SAFETY: the region stays valid while the GuestMemory is alive, which
+    // the vCPU keeps for at least as long as the VM.
+    unsafe { vm.set_user_memory_region(region) }.map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))
 }
 
 enum Event {
@@ -98,21 +119,9 @@ impl KvmVcpu {
         };
         log::debug!("KVM in-kernel local APIC: {apic}");
         for (slot, r) in mem.regions().iter().enumerate() {
-            let region = kvm_userspace_memory_region {
-                slot: slot as u32,
-                flags: if r.read_only {
-                    kvm_bindings::KVM_MEM_READONLY
-                } else {
-                    0
-                },
-                guest_phys_addr: r.gpa,
-                memory_size: r.size,
-                userspace_addr: r.host_ptr() as u64,
-            };
-            // SAFETY: the region stays valid while `_mem` is alive, which is
-            // at least as long as the VM.
-            unsafe { vm.set_user_memory_region(region) }
-                .map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))?;
+            if let Some(gpa) = r.gpa() {
+                set_slot(&vm, slot, r, gpa, r.size)?;
+            }
         }
         let vcpu = vm.create_vcpu(0).map_err(|e| err("KVM_CREATE_VCPU", e))?;
         // Expose what KVM supports, minus x2APIC, TSC deadline and
@@ -151,7 +160,9 @@ impl KvmVcpu {
             vm: Arc::new(vm),
             apic,
             _kvm: kvm,
-            _mem: mem,
+            mapped: mem.regions().iter().map(|r| r.gpa()).collect(),
+            mem_generation: mem.generation(),
+            mem,
             thread: Arc::new(Mutex::new(0)),
         })
     }
@@ -182,6 +193,30 @@ impl KvmVcpu {
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Event::Interrupted,
             Err(e) => return Err(err("KVM_RUN", e)),
         })
+    }
+
+    /// Follows movable regions (PCI BARs) the guest has moved.
+    fn sync_memory(&mut self) -> Result<()> {
+        let generation = self.mem.generation();
+        if generation == self.mem_generation {
+            return Ok(());
+        }
+        self.mem_generation = generation;
+        let mem = self.mem.clone();
+        for (slot, r) in mem.regions().iter().enumerate() {
+            let now = r.gpa();
+            if now == self.mapped[slot] {
+                continue;
+            }
+            if let Some(old) = self.mapped[slot].take() {
+                set_slot(&self.vm, slot, r, old, 0)?;
+            }
+            if let Some(gpa) = now {
+                set_slot(&self.vm, slot, r, gpa, r.size)?;
+                self.mapped[slot] = Some(gpa);
+            }
+        }
+        Ok(())
     }
 
     /// Element size of the current I/O exit (string I/O moves several).
@@ -218,6 +253,7 @@ impl KvmVcpu {
             if io.should_stop() {
                 return Ok(CpuExit::StopRequested);
             }
+            self.sync_memory()?;
             self.inject_interrupt(io);
             match self.next_event()? {
                 Event::In { port, len } => {

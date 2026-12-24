@@ -17,7 +17,7 @@ use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
 use crate::devices::pci::{self, PciBus};
 use crate::devices::serial::{COM1, Serial};
-use crate::devices::vga::{TextScreen, Vga};
+use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
 use crate::devices::{IoBus, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE};
@@ -185,6 +185,11 @@ pub struct Display {
 impl Display {
     pub fn text_screen(&self) -> Option<TextScreen> {
         self.vga.text_screen(&self.mem)
+    }
+
+    /// In a graphics mode: draws it as RGB into `rgb` and returns the mode.
+    pub fn render_graphics(&self, rgb: &mut Vec<u8>) -> Option<GraphicsMode> {
+        self.vga.render(&self.mem, rgb)
     }
 
     /// The 16 text-mode colours as 0xRRGGBB, and whether bit 7 blinks.
@@ -399,6 +404,7 @@ impl Machine {
                 BootState::reset()
             }
         };
+        let vram = mem.add_movable(vga::VRAM_SIZE as u64)?;
         let mem = Arc::new(mem);
         let mut vcpu = create_vcpu(accel, mem.clone())?;
         vcpu.set_boot_state(&boot)?;
@@ -406,7 +412,7 @@ impl Machine {
 
         let chipset = ChipsetHandle::new();
         let keyboard = I8042::new(chipset.clone());
-        let vga = Vga::new();
+        let vga = Vga::with_vram(Vram::new(mem.clone(), vram));
         let flags = StopFlags {
             power_off: Arc::new(AtomicBool::new(false)),
             guest_off: Arc::new(AtomicBool::new(false)),
@@ -461,12 +467,24 @@ impl Machine {
         }
 
         let ide_bm = Arc::new(AtomicU32::new(0));
-        let pci = PciBus::new(pci::i440fx_piix3(ide_bm.clone()), flags.reset.clone());
+        let mut pci = PciBus::new(pci::i440fx_piix3(ide_bm.clone()), flags.reset.clone());
+        let fb_mem = mem.clone();
+        pci.add(
+            2,
+            0,
+            pci::std_vga(
+                vga::VRAM_SIZE,
+                Arc::new(move |gpa| {
+                    fb_mem.relocate(vram, gpa);
+                }),
+            ),
+        );
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
 
         let id = bus.add(Box::new(vga.clone()));
         bus.map_at(id, 0x3B0, 0x30, 0x3B0);
+        bus.map_at(id, vga::DISPI_PORT, 3, vga::DISPI_PORT);
 
         let serial = Serial::with_irq(opts.serial_out, opts.serial_in, Some(chipset.clone()));
         let id = bus.add(Box::new(serial.clone()));

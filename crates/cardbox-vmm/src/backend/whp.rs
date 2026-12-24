@@ -18,7 +18,7 @@
 
 use super::{ApicMessage, ApicSink, CpuExit, IoHandler, Kicker, LocalApic, Vcpu};
 use crate::cpu::{BootState, Registers};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, Region};
 use crate::{Result, VmmError};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,7 @@ struct Api {
         u64,
         WHV_MAP_GPA_RANGE_FLAGS,
     ) -> HRESULT,
+    UnmapGpaRange: unsafe extern "system" fn(PartitionHandle, u64, u64) -> HRESULT,
     CreateVirtualProcessor: unsafe extern "system" fn(PartitionHandle, u32, u32) -> HRESULT,
     DeleteVirtualProcessor: unsafe extern "system" fn(PartitionHandle, u32) -> HRESULT,
     RunVirtualProcessor:
@@ -122,6 +123,7 @@ fn api() -> std::result::Result<&'static Api, String> {
             DeletePartition: load!(hv, "WHvDeletePartition"),
             SetPartitionProperty: load!(hv, "WHvSetPartitionProperty"),
             MapGpaRange: load!(hv, "WHvMapGpaRange"),
+            UnmapGpaRange: load!(hv, "WHvUnmapGpaRange"),
             CreateVirtualProcessor: load!(hv, "WHvCreateVirtualProcessor"),
             DeleteVirtualProcessor: load!(hv, "WHvDeleteVirtualProcessor"),
             RunVirtualProcessor: load!(hv, "WHvRunVirtualProcessor"),
@@ -209,6 +211,25 @@ pub struct WhpVcpu {
     apic: bool,
     /// An interrupt-window exit said the guest can take an ExtINT now.
     pic_window: bool,
+    /// Where each memory region is mapped in the partition.
+    mapped: Vec<Option<u64>>,
+    mem_generation: u64,
+}
+
+fn map_region(api: &Api, part: PartitionHandle, r: &Region, gpa: u64) -> Result<()> {
+    let mut flags = WHvMapGpaRangeFlagRead.0 | WHvMapGpaRangeFlagExecute.0;
+    if !r.read_only {
+        flags |= WHvMapGpaRangeFlagWrite.0;
+    }
+    check("WHvMapGpaRange", unsafe {
+        (api.MapGpaRange)(
+            part,
+            r.host_ptr() as *const c_void,
+            gpa,
+            r.size,
+            WHV_MAP_GPA_RANGE_FLAGS(flags),
+        )
+    })
 }
 
 /// Exit counters, logged at debug level when the vCPU is dropped.
@@ -477,21 +498,9 @@ impl WhpVcpu {
             .map_err(cleanup)?;
             check("WHvSetupPartition", (api.SetupPartition)(part)).map_err(cleanup)?;
             for r in mem.regions() {
-                let mut flags = WHvMapGpaRangeFlagRead.0 | WHvMapGpaRangeFlagExecute.0;
-                if !r.read_only {
-                    flags |= WHvMapGpaRangeFlagWrite.0;
+                if let Some(gpa) = r.gpa() {
+                    map_region(api, part, r, gpa).map_err(cleanup)?;
                 }
-                check(
-                    "WHvMapGpaRange",
-                    (api.MapGpaRange)(
-                        part,
-                        r.host_ptr() as *const c_void,
-                        r.gpa,
-                        r.size,
-                        WHV_MAP_GPA_RANGE_FLAGS(flags),
-                    ),
-                )
-                .map_err(cleanup)?;
             }
             check(
                 "WHvCreateVirtualProcessor",
@@ -508,11 +517,13 @@ impl WhpVcpu {
                 alive: Mutex::new(true),
                 partition: part,
             }),
-            mem,
             emulator,
             stats: Stats::default(),
             apic,
             pic_window: false,
+            mapped: mem.regions().iter().map(|r| r.gpa()).collect(),
+            mem_generation: mem.generation(),
+            mem,
         };
         check("WHvEmulatorCreateEmulator", hr)?;
         Ok(vcpu)
@@ -520,6 +531,31 @@ impl WhpVcpu {
 
     fn part(&self) -> PartitionHandle {
         self.shared.partition
+    }
+
+    /// Follows movable regions (PCI BARs) the guest has moved.
+    fn sync_memory(&mut self) -> Result<()> {
+        let generation = self.mem.generation();
+        if generation == self.mem_generation {
+            return Ok(());
+        }
+        self.mem_generation = generation;
+        for (i, r) in self.mem.regions().iter().enumerate() {
+            let now = r.gpa();
+            if now == self.mapped[i] {
+                continue;
+            }
+            if let Some(old) = self.mapped[i].take() {
+                check("WHvUnmapGpaRange", unsafe {
+                    (self.api.UnmapGpaRange)(self.part(), old, r.size)
+                })?;
+            }
+            if let Some(gpa) = now {
+                map_region(self.api, self.part(), r, gpa)?;
+                self.mapped[i] = Some(gpa);
+            }
+        }
+        Ok(())
     }
 
     fn get_regs<const N: usize>(
@@ -892,6 +928,7 @@ impl Vcpu for WhpVcpu {
             if io.should_stop() {
                 return Ok(CpuExit::StopRequested);
             }
+            self.sync_memory()?;
             self.inject_interrupt(io)?;
             let mut exit = Aligned(WHV_RUN_VP_EXIT_CONTEXT::default());
             let ctx = &mut exit.0;
