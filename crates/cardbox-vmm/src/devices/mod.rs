@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod acpi_pm;
+pub mod ahci;
 pub mod ata;
 pub mod chipset;
 pub mod cmos;

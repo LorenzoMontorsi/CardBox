@@ -44,6 +44,7 @@ export global Settings {
     // Display
     in-out property <int> vram-index: 2;
     // Storage
+    in-out property <int> storage-controller;
     in property <[DiskSlot]> slots;
     // Network
     in property <[NetItem]> adapters;
@@ -316,9 +317,19 @@ export component SettingsPanel inherits Rectangle {
 
                     // Storage
                     if page == 3: GroupBox {
-                        title: "Controller IDE (PIIX3)";
+                        title: Settings.storage-controller == 1 ? "Controller SATA (AHCI)" : "Controller IDE (PIIX3)";
                         enabled: !Settings.locked;
                         VerticalLayout {
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Tipo di controller"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["IDE (Intel PIIX3)", "SATA (AHCI, Intel ICH9)"];
+                                    current-index <=> Settings.storage-controller;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
                             spacing: 8px;
                             for s in Settings.slots: Rectangle {
                                 border-radius: 6px;
@@ -345,7 +356,7 @@ export component SettingsPanel inherits Rectangle {
                                         horizontal-stretch: 1;
                                         alignment: center;
                                         Text {
-                                            text: s.position + (s.cdrom ? " · lettore CD/DVD" : " · disco fisso");
+                                            text: (Settings.storage-controller == 1 ? "SATA porta " + s.slot : s.position) + (s.cdrom ? " · lettore CD/DVD" : " · disco fisso");
                                             font-size: 11px;
                                             color: Palette.foreground.with-alpha(0.6);
                                         }

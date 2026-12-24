@@ -4,6 +4,7 @@ use crate::acpi::{self, AcpiConfig};
 use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpus, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
 use crate::devices::acpi_pm::{AcpiPm, PM_BASE, PM_LEN};
+use crate::devices::ahci::{self, Ahci, SataDevice};
 use crate::devices::ata::{
     AtaChannel, AtaDevice, BusMaster, Cdrom, PRIMARY_CMD, PRIMARY_CTRL, SECONDARY_CMD,
     SECONDARY_CTRL,
@@ -28,7 +29,9 @@ use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
 use crate::net::nat::{self, NatConfig};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
-use cardbox_core::{Accel, BootDevice, Firmware, NetAttachment, VmConfig, VmManager};
+use cardbox_core::{
+    Accel, BootDevice, Firmware, NetAttachment, StorageController, VmConfig, VmManager,
+};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -718,6 +721,32 @@ impl Machine {
                 dev: Box::new(card),
             });
         }
+        // SATA: an AHCI controller in slot 7 takes the disks and the CD
+        // drive, one port per slot; the IDE channels stay empty.
+        let (master, slave, cdrom, secondary_slave) = if cfg.storage == StorageController::Sata {
+            const AHCI_DEV: u8 = 7;
+            let (base, sink) = e1000::bar_address();
+            pci.add(AHCI_DEV, 0, ahci::pci_function(sink));
+            let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), AHCI_DEV, 0);
+            let ahci = Ahci::new(
+                mem.clone(),
+                irq,
+                [
+                    master.map(SataDevice::Disk),
+                    slave.map(SataDevice::Disk),
+                    cdrom.map(SataDevice::Cdrom),
+                    secondary_slave.map(SataDevice::Disk),
+                ],
+            );
+            mmio.push(MmioRange {
+                base,
+                size: ahci::ABAR_SIZE as u64,
+                dev: Box::new(ahci),
+            });
+            (None, None, None, None)
+        } else {
+            (master, slave, cdrom, secondary_slave)
+        };
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
         let id = bus.add(Box::new(uhci));

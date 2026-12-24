@@ -72,9 +72,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 4. ✅ Ping verso Internet attraverso la NAT (IcmpSendEcho su Windows, socket ICMP
    non privilegiati su Linux/macOS)
 5. ✅ Rete interna tra macchine (come "Rete interna" di VirtualBox), senza privilegi
-6. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- virtio-net, audio
-- Controller AHCI/virtio-blk, dischi più veloci
+6. ✅ Controller SATA AHCI (Intel ICH9) per macchina: LBA48, NCQ, CD ATAPI, boot dal BIOS
+7. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+- virtio-net, virtio-blk, audio
 - Snapshot "a caldo" (stato della RAM e dei dispositivi)
 - UEFI (OVMF)
 

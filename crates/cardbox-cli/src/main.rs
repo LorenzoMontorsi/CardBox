@@ -5,7 +5,7 @@ use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
-    SerialMode, VmConfig, VmManager, valid_network_name,
+    SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
@@ -87,6 +87,9 @@ enum Command {
         /// Boot order, e.g. "cdrom,disk" or "disk".
         #[arg(long)]
         boot: Option<String>,
+        /// Disk controller: ide or sata.
+        #[arg(long)]
+        storage: Option<String>,
     },
     /// Configure a network adapter (1-4).
     Nic {
@@ -285,6 +288,13 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             SerialMode::Disconnected => "disconnected".to_string(),
         }
     );
+    println!(
+        "Storage:       {}",
+        match cfg.storage {
+            StorageController::Ide => "IDE (PIIX3)",
+            StorageController::Sata => "SATA (AHCI)",
+        }
+    );
     println!("Video memory:  {} MB", cfg.display.vram_mb);
     println!(
         "USB tablet:    {}",
@@ -340,11 +350,12 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
         println!(
             "Disk slot {} ({}): {} ({detail})",
             d.slot,
-            match d.slot {
-                0 => "primary master",
-                1 => "primary slave",
-                2 => "secondary master",
-                _ => "secondary slave",
+            match (cfg.storage, d.slot) {
+                (StorageController::Sata, s) => format!("SATA port {s}"),
+                (_, 0) => "primary master".into(),
+                (_, 1) => "primary slave".into(),
+                (_, 2) => "secondary master".into(),
+                _ => "secondary slave".into(),
             },
             path.display()
         );
@@ -522,6 +533,7 @@ fn run(cli: Cli) -> Result<i32> {
             vram,
             usb_tablet,
             boot,
+            storage,
         } => {
             let mut cfg = manager.get(&vm)?;
             if manager.is_running(&cfg.name) {
@@ -556,6 +568,13 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = boot {
                 cfg.boot_order = parse_boot(&v)?;
+            }
+            if let Some(v) = storage {
+                cfg.storage = match v.to_ascii_lowercase().as_str() {
+                    "ide" => StorageController::Ide,
+                    "sata" | "ahci" => StorageController::Sata,
+                    _ => bail!("unknown disk controller '{v}' (ide, sata)"),
+                };
             }
             manager.save(&cfg)?;
             println!("Settings of '{}' saved.", cfg.name);

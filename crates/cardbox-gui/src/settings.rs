@@ -7,7 +7,7 @@ use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
-    SerialMode, VmConfig, VmManager,
+    SerialMode, StorageController, VmConfig, VmManager,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
@@ -120,6 +120,10 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
         .unwrap_or(VRAM_CHOICES.len() - 1);
     s.set_vram_index(vram as i32);
     s.set_usb_tablet(c.usb_tablet);
+    s.set_storage_controller(match c.storage {
+        StorageController::Ide => 0,
+        StorageController::Sata => 1,
+    });
     let (mode, path) = match &c.serial {
         SerialMode::Console => (0, String::new()),
         SerialMode::File(p) => (1, p.display().to_string()),
@@ -375,6 +379,11 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     c.display.vram_mb =
         VRAM_CHOICES[(s.get_vram_index().max(0) as usize).min(VRAM_CHOICES.len() - 1)];
     c.usb_tablet = s.get_usb_tablet();
+    c.storage = if s.get_storage_controller() == 1 {
+        StorageController::Sata
+    } else {
+        StorageController::Ide
+    };
     c.serial = match s.get_serial_mode() {
         1 => {
             let p = s.get_serial_path().trim().trim_matches('"').to_string();

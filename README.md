@@ -44,7 +44,9 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
   DNS (risolto dall'host), TCP/UDP e **ping** verso Internet (senza privilegi di amministratore) e **inoltro delle porte**
   (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso. In alternativa una
   **rete interna** con nome, che collega tra loro le macchine come la "Rete interna" di VirtualBox
-- IDE PIIX3 con DMA bus-master: dischi ATA sul canale primario, **CD-ROM ATAPI** sul secondario (boot El Torito)
+- Controller dei dischi a scelta per macchina: **IDE PIIX3** con DMA bus-master (dischi sul canale
+  primario, **CD-ROM ATAPI** sul secondario, boot El Torito) oppure **SATA AHCI** (Intel ICH9: LBA48,
+  NCQ a 32 comandi, CD ATAPI, boot dal BIOS)
 - UART 16550A su COM1 (`0x3F8`, IRQ 4), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
 
 ### Dischi virtuali
@@ -98,6 +100,7 @@ cardbox info Ubuntu
 cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
 cardbox modify Ubuntu --firmware direct          # auto | bios | direct
 cardbox modify Ubuntu --vram 32 --usb-tablet off --boot disk,cdrom
+cardbox modify Ubuntu --storage sata              # ide | sata (AHCI)
 cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22
 cardbox nic Ubuntu --adapter 2 --intnet lab       # rete interna 'lab' tra macchine
 cardbox nic Ubuntu --adapter 3 --attach off      # nat | internal | none | off; --mac random
@@ -139,7 +142,7 @@ Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
 naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
-"Arresta" della finestra). Prossimi passi: AHCI/virtio, snapshot a
+"Arresta" della finestra). Prossimi passi: virtio, snapshot a
 caldo, UEFI e le ultime rifiniture della fase 3.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su

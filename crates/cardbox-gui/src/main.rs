@@ -11,7 +11,6 @@
 mod settings;
 
 use anyhow::{bail, Context, Result};
-use cardbox_core::config::slot_name;
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{Accel, DiskAttachment, NetAttachment, VmConfig, VmManager};
 use slint::{
@@ -123,7 +122,7 @@ impl State {
                 .iter()
                 .map(|d| {
                     let path = self.manager.resolve_disk(cfg, &d.path);
-                    let slot = slot_name(d.slot);
+                    let slot = cfg.storage.slot_name(d.slot);
                     match disk::open_disk(&path, true) {
                         Ok(img) => format!(
                             "{slot}: {} ({}, {} virtuali, {} usati)",
@@ -142,7 +141,7 @@ impl State {
             Some(iso) => {
                 let cd = format!(
                     "{}: {}",
-                    slot_name(2),
+                    cfg.storage.slot_name(2),
                     iso.file_name().unwrap_or_default().to_string_lossy()
                 );
                 if cfg.disks.is_empty() {

@@ -99,6 +99,34 @@ pub const DISK_SLOTS: [u8; 3] = [
 ];
 
 /// Human name of an IDE slot.
+/// The controller the disks and the CD/DVD drive are attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageController {
+    /// PIIX3 IDE: two channels, master and slave.
+    #[default]
+    Ide,
+    /// AHCI SATA (Intel ICH9): faster, native command queuing; one port
+    /// per slot (slot 2 is the CD/DVD drive).
+    Sata,
+}
+
+impl StorageController {
+    /// Where `slot` is, in Italian, for the user interface.
+    pub fn slot_name(self, slot: u8) -> &'static str {
+        match self {
+            StorageController::Ide => slot_name(slot),
+            StorageController::Sata => match slot {
+                0 => "SATA porta 0",
+                1 => "SATA porta 1",
+                2 => "SATA porta 2",
+                _ => "SATA porta 3",
+            },
+        }
+    }
+}
+
+/// Where `slot` is on the IDE controller, in Italian.
 pub fn slot_name(slot: u8) -> &'static str {
     match slot {
         0 => "IDE primario master",
@@ -284,6 +312,8 @@ pub struct VmConfig {
     #[serde(default)]
     pub firmware: Firmware,
     #[serde(default)]
+    pub storage: StorageController,
+    #[serde(default)]
     pub disks: Vec<DiskAttachment>,
     /// ISO image in the CD/DVD drive (secondary IDE master).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +355,7 @@ impl VmConfig {
             accel: Accel::Auto,
             serial: SerialMode::Console,
             firmware: Firmware::Auto,
+            storage: StorageController::Ide,
             disks: Vec::new(),
             cdrom: None,
             network: default_network(),
