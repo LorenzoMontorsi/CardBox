@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
-    SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
+    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel, PortForward,
+    Protocol, SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
@@ -87,7 +87,7 @@ enum Command {
         /// Boot order, e.g. "cdrom,disk" or "disk".
         #[arg(long)]
         boot: Option<String>,
-        /// Disk controller: ide or sata.
+        /// Disk controller: ide, sata or virtio.
         #[arg(long)]
         storage: Option<String>,
     },
@@ -99,6 +99,9 @@ enum Command {
         /// nat, internal, none (cable unplugged) or off (adapter disabled).
         #[arg(long)]
         attach: Option<String>,
+        /// Card model: e1000 or virtio.
+        #[arg(long)]
+        model: Option<String>,
         /// Name of the internal network (implies --attach internal).
         #[arg(long)]
         intnet: Option<String>,
@@ -293,6 +296,7 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
         match cfg.storage {
             StorageController::Ide => "IDE (PIIX3)",
             StorageController::Sata => "SATA (AHCI)",
+            StorageController::Virtio => "virtio-blk",
         }
     );
     println!("Video memory:  {} MB", cfg.display.vram_mb);
@@ -316,8 +320,12 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             (true, NetAttachment::Internal) => format!("internal network '{}'", n.internal_network),
         };
         println!(
-            "NIC {}:         Intel PRO/1000 MT, {att}, MAC {}",
+            "NIC {}:         {}, {att}, MAC {}",
             i + 1,
+            match n.model {
+                NicModel::E1000 => "Intel PRO/1000 MT",
+                NicModel::Virtio => "virtio-net",
+            },
             n.mac
         );
         for f in &n.port_forwards {
@@ -352,6 +360,7 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             d.slot,
             match (cfg.storage, d.slot) {
                 (StorageController::Sata, s) => format!("SATA port {s}"),
+                (StorageController::Virtio, s) => format!("virtio disk {}", s.min(2)),
                 (_, 0) => "primary master".into(),
                 (_, 1) => "primary slave".into(),
                 (_, 2) => "secondary master".into(),
@@ -573,7 +582,8 @@ fn run(cli: Cli) -> Result<i32> {
                 cfg.storage = match v.to_ascii_lowercase().as_str() {
                     "ide" => StorageController::Ide,
                     "sata" | "ahci" => StorageController::Sata,
-                    _ => bail!("unknown disk controller '{v}' (ide, sata)"),
+                    "virtio" => StorageController::Virtio,
+                    _ => bail!("unknown disk controller '{v}' (ide, sata, virtio)"),
                 };
             }
             manager.save(&cfg)?;
@@ -583,6 +593,7 @@ fn run(cli: Cli) -> Result<i32> {
             vm,
             adapter,
             attach,
+            model,
             intnet,
             mac,
             forward,
@@ -617,6 +628,13 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 Some("off") => n.enabled = false,
                 Some(other) => bail!("unknown attachment '{other}' (nat, internal, none, off)"),
+            }
+            if let Some(m) = model {
+                n.model = match m.to_ascii_lowercase().as_str() {
+                    "e1000" => NicModel::E1000,
+                    "virtio" | "virtio-net" => NicModel::Virtio,
+                    _ => bail!("unknown card model '{m}' (e1000, virtio)"),
+                };
             }
             if let Some(name) = intnet {
                 if !valid_network_name(&name) {

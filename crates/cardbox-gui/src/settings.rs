@@ -6,8 +6,8 @@ use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
-    SerialMode, StorageController, VmConfig, VmManager,
+    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel, PortForward,
+    Protocol, SerialMode, StorageController, VmConfig, VmManager,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
@@ -123,6 +123,7 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
     s.set_storage_controller(match c.storage {
         StorageController::Ide => 0,
         StorageController::Sata => 1,
+        StorageController::Virtio => 2,
     });
     let (mode, path) = match &c.serial {
         SerialMode::Console => (0, String::new()),
@@ -220,7 +221,10 @@ pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
                     NetAttachment::None => 1,
                     NetAttachment::Internal => 2,
                 },
-                model: 0,
+                model: match n.model {
+                    NicModel::E1000 => 0,
+                    NicModel::Virtio => 1,
+                },
                 mac: n.mac.as_str().into(),
                 intnet: n.internal_network.as_str().into(),
                 forwards: ModelRc::new(VecModel::from(fwd)),
@@ -379,10 +383,10 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     c.display.vram_mb =
         VRAM_CHOICES[(s.get_vram_index().max(0) as usize).min(VRAM_CHOICES.len() - 1)];
     c.usb_tablet = s.get_usb_tablet();
-    c.storage = if s.get_storage_controller() == 1 {
-        StorageController::Sata
-    } else {
-        StorageController::Ide
+    c.storage = match s.get_storage_controller() {
+        1 => StorageController::Sata,
+        2 => StorageController::Virtio,
+        _ => StorageController::Ide,
     };
     c.serial = match s.get_serial_mode() {
         1 => {

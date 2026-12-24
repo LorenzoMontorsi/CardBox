@@ -23,6 +23,7 @@ use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
+use crate::devices::virtio::{self, VirtioBlk, VirtioNet};
 use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
@@ -30,7 +31,7 @@ use crate::net::nat::{self, NatConfig};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
 use cardbox_core::{
-    Accel, BootDevice, Firmware, NetAttachment, StorageController, VmConfig, VmManager,
+    Accel, BootDevice, Firmware, NetAttachment, NicModel, StorageController, VmConfig, VmManager,
 };
 use std::collections::VecDeque;
 use std::io::Write;
@@ -667,30 +668,44 @@ impl Machine {
                 None,
             ],
         );
-        // Network cards: Intel 82540EM in slots 3-6.
+        // Network cards (Intel 82540EM or virtio-net) in slots 3-6.
         let mut mmio = Vec::new();
         for (i, n) in cfg.network.iter().enumerate().filter(|(_, n)| n.enabled) {
             let dev = 3 + i as u8;
             let mac = n
                 .mac_bytes()
                 .unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56 + i as u8]);
-            let (base, sink) = e1000::bar_address();
             let io_base = Arc::new(AtomicU32::new(0));
-            pci.add(dev, 0, e1000::pci_function(sink, io_base.clone()));
             let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), dev, 0);
             let linked = n.attachment != NetAttachment::None;
             let (to_net, from_guest) = std::sync::mpsc::channel::<Vec<u8>>();
-            let card = E1000::new(
-                mem.clone(),
-                irq,
-                mac,
-                linked,
-                Box::new(move |f: &[u8]| {
-                    let _ = to_net.send(f.to_vec());
-                }),
-            );
-            let handle = card.handle();
-            let deliver: nat::Deliver = Box::new(move |f: &[u8]| handle.deliver(f));
+            let sink = Box::new(move |f: &[u8]| {
+                let _ = to_net.send(f.to_vec());
+            });
+            let deliver: nat::Deliver = match n.model {
+                NicModel::E1000 => {
+                    let (base, bar) = e1000::bar_address();
+                    pci.add(dev, 0, e1000::pci_function(bar, io_base.clone()));
+                    let card = E1000::new(mem.clone(), irq, mac, linked, sink);
+                    let handle = card.handle();
+                    let id = bus.add(Box::new(card.clone()));
+                    bus.map_dynamic(id, e1000::IO_SIZE as u16, io_base);
+                    mmio.push(MmioRange {
+                        base,
+                        size: e1000::MMIO_SIZE,
+                        dev: Box::new(card),
+                    });
+                    Box::new(move |f: &[u8]| handle.deliver(f))
+                }
+                NicModel::Virtio => {
+                    pci.add(dev, 0, virtio::net_pci_function(io_base.clone()));
+                    let card = VirtioNet::new(mem.clone(), irq, mac, linked, sink);
+                    let handle = card.handle();
+                    let id = bus.add(Box::new(card));
+                    bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
+                    Box::new(move |f: &[u8]| handle.deliver(f))
+                }
+            };
             let r = match n.attachment {
                 NetAttachment::Nat => nat::spawn(
                     NatConfig {
@@ -713,13 +728,6 @@ impl Machine {
             if let Err(e) = r {
                 log::warn!("network adapter {}: cannot connect it: {e}", i + 1);
             }
-            let id = bus.add(Box::new(card.clone()));
-            bus.map_dynamic(id, e1000::IO_SIZE as u16, io_base);
-            mmio.push(MmioRange {
-                base,
-                size: e1000::MMIO_SIZE,
-                dev: Box::new(card),
-            });
         }
         // SATA: an AHCI controller in slot 7 takes the disks and the CD
         // drive, one port per slot; the IDE channels stay empty.
@@ -744,6 +752,20 @@ impl Machine {
                 dev: Box::new(ahci),
             });
             (None, None, None, None)
+        } else if cfg.storage == StorageController::Virtio {
+            // virtio: one virtio-blk device per disk in slots 8-10; the
+            // CD drive stays on the secondary IDE channel.
+            for (n, disk) in [master, slave, secondary_slave].into_iter().enumerate() {
+                let Some(disk) = disk else { continue };
+                let dev = 8 + n as u8;
+                let io_base = Arc::new(AtomicU32::new(0));
+                pci.add(dev, 0, virtio::blk_pci_function(io_base.clone()));
+                let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), dev, 0);
+                let blk = VirtioBlk::new(mem.clone(), irq, disk, &format!("CBVD{n}"));
+                let id = bus.add(Box::new(blk));
+                bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
+            }
+            (None, None, cdrom, None)
         } else {
             (master, slave, cdrom, secondary_slave)
         };

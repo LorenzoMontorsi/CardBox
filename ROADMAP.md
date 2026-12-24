@@ -73,8 +73,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    non privilegiati su Linux/macOS)
 5. ✅ Rete interna tra macchine (come "Rete interna" di VirtualBox), senza privilegi
 6. ✅ Controller SATA AHCI (Intel ICH9) per macchina: LBA48, NCQ, CD ATAPI, boot dal BIOS
-7. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- virtio-net, virtio-blk, audio
+7. ✅ virtio-net e virtio-blk (trasporto PCI legacy 0.9.5, boot da virtio-blk con SeaBIOS)
+8. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+- virtio moderno (1.0, MSI-X), multiqueue, audio
 - Snapshot "a caldo" (stato della RAM e dei dispositivi)
 - UEFI (OVMF)
 

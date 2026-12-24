@@ -21,6 +21,7 @@ pub mod pit;
 pub mod serial;
 pub mod usb;
 pub mod vga;
+pub mod virtio;
 
 /// A device decoded in guest-physical memory (a PCI memory BAR).
 /// `offset` is relative to the start of the range.

@@ -12,7 +12,7 @@ mod settings;
 
 use anyhow::{bail, Context, Result};
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{Accel, DiskAttachment, NetAttachment, VmConfig, VmManager};
+use cardbox_core::{Accel, DiskAttachment, NetAttachment, NicModel, VmConfig, VmManager};
 use slint::{
     ComponentHandle, ModelRc, SharedString, StandardListViewItem, Timer, TimerMode, VecModel,
 };
@@ -163,7 +163,11 @@ impl State {
                     NetAttachment::None => "non connessa".to_string(),
                     NetAttachment::Internal => format!("rete interna '{}'", n.internal_network),
                 };
-                format!("Scheda {}: Intel PRO/1000 MT ({att}, {})", i + 1, n.mac)
+                let model = match n.model {
+                    NicModel::E1000 => "Intel PRO/1000 MT",
+                    NicModel::Virtio => "virtio-net",
+                };
+                format!("Scheda {}: {model} ({att}, {})", i + 1, n.mac)
             })
             .collect::<Vec<_>>();
         let network = if network.is_empty() {
@@ -663,6 +667,18 @@ fn main() -> Result<()> {
             n.mac = mac.to_string();
         }
         settings::mark_dirty(&ui);
+    });
+    settings_handler!(on_net_model, |st, ui, i: i32, m: i32| {
+        edit!(st, ui, |d| {
+            if let Some(n) = d.cfg.network.get_mut(i as usize) {
+                n.model = if m == 1 {
+                    NicModel::Virtio
+                } else {
+                    NicModel::E1000
+                };
+            }
+            Ok(())
+        });
     });
     settings_handler!(on_net_intnet, |st, ui, i: i32, name: SharedString| {
         if let Some(n) = st

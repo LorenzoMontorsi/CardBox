@@ -109,6 +109,9 @@ pub enum StorageController {
     /// AHCI SATA (Intel ICH9): faster, native command queuing; one port
     /// per slot (slot 2 is the CD/DVD drive).
     Sata,
+    /// Paravirtual disks (virtio-blk), one PCI device per disk; the CD/DVD
+    /// drive stays on the IDE controller (secondary master).
+    Virtio,
 }
 
 impl StorageController {
@@ -121,6 +124,12 @@ impl StorageController {
                 1 => "SATA porta 1",
                 2 => "SATA porta 2",
                 _ => "SATA porta 3",
+            },
+            StorageController::Virtio => match slot {
+                0 => "VirtIO disco 0",
+                1 => "VirtIO disco 1",
+                2 => "IDE secondario master",
+                _ => "VirtIO disco 2",
             },
         }
     }
@@ -167,6 +176,9 @@ pub enum NicModel {
     /// Intel PRO/1000 MT Desktop (82540EM): drivers in every common OS.
     #[default]
     E1000,
+    /// Paravirtual network card (virtio-net): fastest; drivers built into
+    /// Linux and the BSDs, virtio-win on Windows.
+    Virtio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

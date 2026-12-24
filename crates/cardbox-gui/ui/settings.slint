@@ -66,6 +66,7 @@ export global Settings {
     callback net-enabled(int, bool);
     callback net-attachment(int, int);
     callback net-mac(int, string);
+    callback net-model(int, int);
     callback net-intnet(int, string);
     callback net-new-mac(int);
     callback net-add-forward(int, int, int, int);
@@ -317,7 +318,7 @@ export component SettingsPanel inherits Rectangle {
 
                     // Storage
                     if page == 3: GroupBox {
-                        title: Settings.storage-controller == 1 ? "Controller SATA (AHCI)" : "Controller IDE (PIIX3)";
+                        title: Settings.storage-controller == 1 ? "Controller SATA (AHCI)" : Settings.storage-controller == 2 ? "Dischi VirtIO" : "Controller IDE (PIIX3)";
                         enabled: !Settings.locked;
                         VerticalLayout {
                             HorizontalLayout {
@@ -325,7 +326,7 @@ export component SettingsPanel inherits Rectangle {
                                 Label { text: "Tipo di controller"; }
                                 ComboBox {
                                     horizontal-stretch: 1;
-                                    model: ["IDE (Intel PIIX3)", "SATA (AHCI, Intel ICH9)"];
+                                    model: ["IDE (Intel PIIX3)", "SATA (AHCI, Intel ICH9)", "VirtIO (virtio-blk, paravirtualizzato)"];
                                     current-index <=> Settings.storage-controller;
                                     selected => { Settings.changed(); }
                                 }
@@ -356,7 +357,7 @@ export component SettingsPanel inherits Rectangle {
                                         horizontal-stretch: 1;
                                         alignment: center;
                                         Text {
-                                            text: (Settings.storage-controller == 1 ? "SATA porta " + s.slot : s.position) + (s.cdrom ? " · lettore CD/DVD" : " · disco fisso");
+                                            text: (Settings.storage-controller == 1 ? "SATA porta " + s.slot : Settings.storage-controller == 2 && !s.cdrom ? "VirtIO disco " + (s.slot == 3 ? 2 : s.slot) : s.position) + (s.cdrom ? " · lettore CD/DVD" : " · disco fisso");
                                             font-size: 11px;
                                             color: Palette.foreground.with-alpha(0.6);
                                         }
@@ -469,9 +470,10 @@ export component SettingsPanel inherits Rectangle {
                                 Label { text: "Tipo di scheda"; }
                                 ComboBox {
                                     horizontal-stretch: 1;
-                                    model: ["Intel PRO/1000 MT Desktop (82540EM)"];
+                                    model: ["Intel PRO/1000 MT Desktop (82540EM)", "Rete paravirtualizzata (virtio-net)"];
                                     enabled: Settings.adapters[net-index].enabled;
-                                    current-index: 0;
+                                    current-index: Settings.adapters[net-index].model;
+                                    selected => { Settings.net-model(net-index, self.current-index); }
                                 }
                             }
                             HorizontalLayout {
