@@ -18,6 +18,8 @@ export component VmWindow inherits Window {
     // Wheel motion, positive away from the user.
     callback wheel(length);
     callback power-off();
+    // Presses the ACPI power button: the guest OS shuts down by itself.
+    callback acpi-shutdown();
     callback ctrl-alt-del();
 
     title: root.vm-name + " - CardBox";
@@ -32,6 +34,14 @@ export component VmWindow inherits Window {
         HorizontalLayout {
             padding: 4px;
             spacing: 6px;
+            Button {
+                text: "Arresta";
+                enabled: root.running;
+                clicked => {
+                    root.acpi-shutdown();
+                    fs.focus();
+                }
+            }
             Button {
                 text: "Spegni";
                 enabled: root.running;

@@ -54,8 +54,11 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    SeaVGABIOS stdvga, modo 13h; Linux usa `bochs-drm`
 2. ✅ Mouse PS/2 (IntelliMouse) e tablet USB HID su UHCI PIIX3 per il puntatore assoluto;
    IRQ PCI tramite PIRQ del PIIX3 e `_PRT` ACPI
-3. ⏳ Modi VGA planari a 16 colori (12h e simili) e finestra bancata VBE
-4. ⏳ Finestra VM: dimensioni, scorciatoie (tasto host), cattura del mouse per il PS/2
+3. ✅ Modi VGA planari (16 colori come 12h, 256 colori non concatenati "mode X"): la
+   finestra 0xA0000 viene intercettata solo in questi modi, con piani, latch, modi di
+   lettura/scrittura, set/reset, rotazione e bit mask
+4. ✅ Finestra VM: pulsante "Arresta" (pulsante di accensione ACPI), puntatore assoluto
+5. ⏳ Finestra bancata VBE, modi CGA 4-6, scorciatoie (tasto host), cattura del mouse per il PS/2
 
 ## Fase 4: VirtualBox completo ⏳
 - Più vCPU (SMP), rete (NAT, e1000/virtio-net), audio

@@ -3,17 +3,27 @@
 //! SeaVGABIOS (`vgabios-stdvga.bin`) and drivers such as Linux bochs-drm
 //! program directly.
 //!
-//! The legacy window (0xA0000-0xBFFFF) is ordinary guest RAM: in text mode
-//! the character/attribute pairs at 0xB8000 are read directly, and the
-//! chained 256-colour modes (13h) are linear there. VBE modes draw from
-//! video RAM, which the guest maps wherever it places BAR0 (a movable
-//! memory region, so guest writes never trap). Planar 16-colour modes and
-//! the banked VBE window are not emulated yet.
+//! The legacy window (0xA0000-0xBFFFF) is a guest memory region of its
+//! own. In text mode and in the chained 256-colour modes (13h) it is plain
+//! RAM: the character/attribute pairs at 0xB8000 and the 13h pixels are
+//! read from it directly, and guest writes never trap. In the planar modes
+//! (16 colours such as 12h, and the unchained 256-colour "mode X") the
+//! window is unmapped, so every access traps to [`Vga::mmio_read`] /
+//! [`Vga::mmio_write`], which emulate the four 64 KiB planes with the VGA
+//! read and write modes, latches, set/reset, rotation and bit mask.
+//!
+//! VBE modes draw from video RAM, which the guest maps wherever it places
+//! BAR0 (a movable memory region too). The banked VBE window and the CGA
+//! compatible modes (4-6) are not emulated yet.
 
 use super::PortDevice;
-use crate::memory::{GuestMemory, RegionId};
+use crate::memory::{GuestMemory, RegionId, VGA_WINDOW};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Bytes per VGA plane.
+const PLANE: usize = 0x10000;
 
 /// Video RAM size (as QEMU's default `vgamem_mb=16`).
 pub const VRAM_SIZE: u32 = 16 << 20;
@@ -57,8 +67,25 @@ pub struct GraphicsMode {
     pub pitch: usize,
     /// Byte offset of the first pixel in its memory.
     start: u64,
-    /// Video RAM (VBE) or the legacy window in guest RAM (VGA).
-    vram: bool,
+    source: Source,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// VBE: video RAM behind BAR0.
+    Vram,
+    /// Chained 256 colours: the legacy window, which is RAM.
+    Window,
+    /// 16 colours, one bit a pixel in each of the four planes.
+    Planar16,
+    /// Unchained 256 colours: pixel x in plane x % 4.
+    Planar256,
+}
+
+/// The four planes and the latches.
+struct Planes {
+    mem: Vec<u8>,
+    latch: [u8; 4],
 }
 
 #[derive(Clone)]
@@ -213,12 +240,11 @@ impl VgaRegs {
                 bpp,
                 pitch,
                 start: (r[Y_OFFSET] as usize * pitch + r[X_OFFSET] as usize * bytes) as u64,
-                vram: true,
+                source: Source::Vram,
             });
         }
-        // VGA graphics, chained 256 colours (mode 13h and relatives).
-        if self.gc[6] & 1 == 0 || self.gc[5] & 0x40 == 0 || self.seq[4] & 0x08 == 0 {
-            return None;
+        if self.gc[6] & 1 == 0 {
+            return None; // text mode
         }
         let ov = self.crtc[0x07] as usize;
         let vde = (self.crtc[0x12] as usize | (ov & 0x02) << 7 | (ov & 0x40) << 3) + 1;
@@ -231,15 +257,64 @@ impl VgaRegs {
             3 => 0xB8000,
             _ => 0xA0000,
         };
-        let start = ((self.crtc[0x0C] as u64) << 8 | self.crtc[0x0D] as u64) * 4;
+        let start = (self.crtc[0x0C] as u64) << 8 | self.crtc[0x0D] as u64;
+        let height = (vde / lines_per_row).max(1);
+        let chars = self.crtc[0x01] as usize + 1;
+        if self.gc[5] & 0x40 != 0 {
+            // 256 colours: chained (13h) in the RAM window, or unchained.
+            let chained = self.seq[4] & 0x08 != 0;
+            return Some(GraphicsMode {
+                width: chars * 4,
+                height,
+                bpp: 8,
+                pitch: self.crtc[0x13] as usize * if chained { 8 } else { 2 },
+                start: if chained { base + start * 4 } else { start },
+                source: if chained {
+                    Source::Window
+                } else {
+                    Source::Planar256
+                },
+            });
+        }
+        if self.gc[5] & 0x20 != 0 {
+            return None; // CGA-compatible interleaved modes: not emulated
+        }
         Some(GraphicsMode {
-            width: ((self.crtc[0x01] as usize + 1) * 4).max(1),
-            height: (vde / lines_per_row).max(1),
-            bpp: 8,
-            pitch: self.crtc[0x13] as usize * 8,
-            start: base + start,
-            vram: false,
+            width: chars * 8,
+            height,
+            bpp: 4,
+            pitch: self.crtc[0x13] as usize * 2,
+            start,
+            source: Source::Planar16,
         })
+    }
+
+    /// Whether the window must trap: planar memory organisation.
+    fn planar(&self) -> bool {
+        !self.vbe_enabled() && self.gc[6] & 1 != 0 && self.seq[4] & 0x08 == 0
+    }
+
+    /// DAC index of a 16-colour pixel, through the attribute controller.
+    fn attr_color(&self, c: u8) -> u8 {
+        let p = self.attr[(c & self.attr[0x12] & 0x0F) as usize];
+        if self.attr[0x10] & 0x80 != 0 {
+            (p & 0x0F) | (self.attr[0x14] & 0x0F) << 4
+        } else {
+            (p & 0x3F) | ((self.attr[0x14] >> 2) & 3) << 6
+        }
+    }
+
+    /// Offset of `addr` in the window selected by the memory map.
+    fn window_offset(&self, addr: u64) -> Option<usize> {
+        let (base, size) = match (self.gc[6] >> 2) & 3 {
+            0 => (0xA0000, 0x20000),
+            1 => (0xA0000, 0x10000),
+            2 => (0xB0000, 0x8000),
+            _ => (0xB8000, 0x8000),
+        };
+        (base..base + size)
+            .contains(&addr)
+            .then(|| (addr - base) as usize)
     }
 }
 
@@ -313,11 +388,21 @@ impl Vram {
     }
 }
 
+/// The legacy window region and whether it is unmapped (trapping).
+#[derive(Clone)]
+struct Window {
+    mem: Arc<GuestMemory>,
+    id: RegionId,
+    trapped: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 pub struct Vga {
     regs: Arc<Mutex<VgaRegs>>,
+    planes: Arc<Mutex<Planes>>,
     start: Instant,
     vram: Option<Vram>,
+    window: Option<Window>,
 }
 
 impl Default for Vga {
@@ -330,16 +415,60 @@ impl Vga {
     pub fn new() -> Self {
         Vga {
             regs: Arc::new(Mutex::new(VgaRegs::default())),
+            planes: Arc::new(Mutex::new(Planes {
+                mem: vec![0; 4 * PLANE],
+                latch: [0; 4],
+            })),
             start: Instant::now(),
             vram: None,
+            window: None,
         }
     }
 
-    /// A VGA with video RAM (and so VBE modes).
+    /// A VGA with video RAM (and so VBE modes) that owns the legacy window
+    /// of the same guest memory, if it has one (planar modes).
     pub fn with_vram(vram: Vram) -> Self {
+        let window = vram.mem.vga_window().map(|id| Window {
+            mem: vram.mem.clone(),
+            id,
+            trapped: Arc::new(AtomicBool::new(false)),
+        });
         Vga {
             vram: Some(vram),
+            window,
             ..Vga::new()
+        }
+    }
+
+    /// Maps or unmaps the legacy window after a mode change.
+    fn update_window(&self, r: &VgaRegs) {
+        let Some(w) = &self.window else { return };
+        let planar = r.planar();
+        if w.trapped.swap(planar, Ordering::Relaxed) != planar {
+            w.mem.relocate(w.id, (!planar).then_some(VGA_WINDOW));
+        }
+    }
+
+    /// A guest read of the legacy window while it traps.
+    pub fn mmio_read(&self, addr: u64, data: &mut [u8]) {
+        let r = self.regs.lock().unwrap();
+        let mut p = self.planes.lock().unwrap();
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = match r.window_offset(addr + i as u64) {
+                Some(off) => read_byte(&r, &mut p, off),
+                None => 0xFF,
+            };
+        }
+    }
+
+    /// A guest write to the legacy window while it traps.
+    pub fn mmio_write(&self, addr: u64, data: &[u8]) {
+        let r = self.regs.lock().unwrap();
+        let mut p = self.planes.lock().unwrap();
+        for (i, &b) in data.iter().enumerate() {
+            if let Some(off) = r.window_offset(addr + i as u64) {
+                write_byte(&r, &mut p, off, b);
+            }
         }
     }
 
@@ -352,19 +481,23 @@ impl Vga {
     pub fn render(&self, mem: &GuestMemory, out: &mut Vec<u8>) -> Option<GraphicsMode> {
         let r = self.regs.lock().unwrap();
         let mode = r.graphics_mode()?;
-        let palette: Vec<[u8; 3]> = if mode.bpp == 8 {
-            (0..=255).map(|i| r.dac_rgb(i)).collect()
-        } else {
-            Vec::new()
+        let palette: Vec<[u8; 3]> = match mode.bpp {
+            8 => (0..=255).map(|i| r.dac_rgb(i)).collect(),
+            4 => (0..16).map(|c| r.dac_rgb(r.attr_color(c))).collect(),
+            _ => Vec::new(),
         };
         drop(r);
+        if matches!(mode.source, Source::Planar16 | Source::Planar256) {
+            self.render_planar(&mode, &palette, out);
+            return Some(mode);
+        }
         let bytes = (mode.bpp as usize).div_ceil(8);
         let mut line = vec![0u8; mode.width * bytes];
         out.clear();
         out.reserve(mode.width * mode.height * 3);
         for y in 0..mode.height {
             let addr = mode.start + (y * mode.pitch) as u64;
-            if mode.vram {
+            if mode.source == Source::Vram {
                 match &self.vram {
                     Some(v) => v.read(addr, &mut line),
                     None => line.fill(0),
@@ -397,6 +530,25 @@ impl Vga {
             }
         }
         Some(mode)
+    }
+
+    fn render_planar(&self, mode: &GraphicsMode, palette: &[[u8; 3]], out: &mut Vec<u8>) {
+        let p = self.planes.lock().unwrap();
+        let plane = |i: usize, off: usize| p.mem[i * PLANE + (off & (PLANE - 1))];
+        out.clear();
+        out.reserve(mode.width * mode.height * 3);
+        for y in 0..mode.height {
+            let line = mode.start as usize + y * mode.pitch;
+            for x in 0..mode.width {
+                let index = if mode.source == Source::Planar256 {
+                    plane(x & 3, line + x / 4) as usize
+                } else {
+                    let (off, bit) = (line + x / 8, 7 - (x & 7));
+                    (0..4).fold(0, |c, i| c | ((plane(i, off) >> bit) & 1) << i) as usize
+                };
+                out.extend(palette[index]);
+            }
+        }
     }
 
     pub fn regs(&self) -> VgaRegs {
@@ -555,8 +707,105 @@ impl PortDevice for Vga {
             0x1CF | 0x1D0 => {
                 drop(r);
                 self.dispi_write(value as u16);
+                let r = self.regs.lock().unwrap();
+                self.update_window(&r);
+                return;
             }
             _ => {}
+        }
+        self.update_window(&r);
+    }
+}
+
+fn read_byte(r: &VgaRegs, p: &mut Planes, off: usize) -> u8 {
+    if r.seq[4] & 0x08 != 0 {
+        // Chain 4: the low address bits pick the plane.
+        return p.mem[(off & 3) * PLANE + ((off >> 2) & (PLANE - 1))];
+    }
+    let odd_even = r.gc[5] & 0x10 != 0;
+    let o = if odd_even { off & !1 } else { off } & (PLANE - 1);
+    for i in 0..4 {
+        p.latch[i] = p.mem[i * PLANE + o];
+    }
+    if odd_even {
+        return p.latch[((r.gc[4] & 2) as usize) | (off & 1)];
+    }
+    if r.gc[5] & 0x08 == 0 {
+        return p.latch[(r.gc[4] & 3) as usize];
+    }
+    // Read mode 1: bits where every compared plane matches the colour.
+    let mut diff = 0u8;
+    for i in 0..4 {
+        if r.gc[7] >> i & 1 != 0 {
+            let expect = if r.gc[2] >> i & 1 != 0 { 0xFF } else { 0 };
+            diff |= p.latch[i] ^ expect;
+        }
+    }
+    !diff
+}
+
+fn write_byte(r: &VgaRegs, p: &mut Planes, off: usize, v: u8) {
+    let map_mask = r.seq[2] & 0x0F;
+    if r.seq[4] & 0x08 != 0 {
+        let plane = off & 3;
+        if map_mask >> plane & 1 != 0 {
+            p.mem[plane * PLANE + ((off >> 2) & (PLANE - 1))] = v;
+        }
+        return;
+    }
+    if r.gc[5] & 0x10 != 0 {
+        let plane = ((r.gc[4] & 2) as usize) | (off & 1);
+        if map_mask >> plane & 1 != 0 {
+            p.mem[plane * PLANE + ((off & !1) & (PLANE - 1))] = v;
+        }
+        return;
+    }
+    let o = off & (PLANE - 1);
+    let expand = |bit: u8| if bit & 1 != 0 { 0xFFu8 } else { 0 };
+    let mut mask = r.gc[8];
+    let mut vals = [0u8; 4];
+    match r.gc[5] & 3 {
+        0 => {
+            let data = v.rotate_right((r.gc[3] & 7) as u32);
+            for (i, val) in vals.iter_mut().enumerate() {
+                *val = if r.gc[1] >> i & 1 != 0 {
+                    expand(r.gc[0] >> i)
+                } else {
+                    data
+                };
+            }
+        }
+        1 => {
+            for i in 0..4 {
+                if map_mask >> i & 1 != 0 {
+                    p.mem[i * PLANE + o] = p.latch[i];
+                }
+            }
+            return;
+        }
+        2 => {
+            for (i, val) in vals.iter_mut().enumerate() {
+                *val = expand(v >> i);
+            }
+        }
+        _ => {
+            mask &= v.rotate_right((r.gc[3] & 7) as u32);
+            for (i, val) in vals.iter_mut().enumerate() {
+                *val = expand(r.gc[0] >> i);
+            }
+        }
+    }
+    for (i, val) in vals.iter_mut().enumerate() {
+        let latch = p.latch[i];
+        let alu = match (r.gc[3] >> 3) & 3 {
+            0 => *val,
+            1 => *val & latch,
+            2 => *val | latch,
+            _ => *val ^ latch,
+        };
+        *val = (alu & mask) | (latch & !mask);
+        if map_mask >> i & 1 != 0 {
+            p.mem[i * PLANE + o] = *val;
         }
     }
 }
@@ -703,5 +952,70 @@ mod tests {
         let m = vga.render(&mem, &mut rgb).unwrap();
         assert_eq!((m.width, m.height), (320, 200));
         assert_eq!(&rgb[321 * 3..322 * 3], &[0, 0xFF, 0]);
+    }
+
+    #[test]
+    fn mode_12h_planar() {
+        let mut mem = GuestMemory::new(2).unwrap();
+        let id = mem.add_movable(VRAM_SIZE as u64).unwrap();
+        let mem = Arc::new(mem);
+        let mut vga = Vga::with_vram(Vram::new(mem.clone(), id));
+        let out = |vga: &mut Vga, port: u16, idx: u8, v: u8| {
+            vga.write(port, 2, (v as u32) << 8 | idx as u32)
+        };
+        assert!(mem.is_mapped(0xA0000, 1), "text mode: the window is RAM");
+        // Mode 12h: 640x480, planar, A0000 64K.
+        out(&mut vga, 0x3C4, 4, 0x06);
+        out(&mut vga, 0x3CE, 5, 0x00);
+        out(&mut vga, 0x3CE, 6, 0x05);
+        out(&mut vga, 0x3D4, 0x01, 0x4F);
+        out(&mut vga, 0x3D4, 0x07, 0x3E);
+        out(&mut vga, 0x3D4, 0x09, 0x40);
+        out(&mut vga, 0x3D4, 0x12, 0xDF);
+        out(&mut vga, 0x3D4, 0x13, 0x28);
+        for i in 0..16u8 {
+            vga.write(0x3C0, 1, i as u32);
+            vga.write(0x3C0, 1, i as u32);
+        }
+        vga.write(0x3C0, 1, 0x12);
+        vga.write(0x3C0, 1, 0x0F); // all planes enabled
+        for (index, rgb) in [(4u32, [42, 0, 0]), (9, [21, 21, 63])] {
+            vga.write(0x3C8, 1, index);
+            for c in rgb {
+                vga.write(0x3C9, 1, c);
+            }
+        }
+        assert!(!mem.is_mapped(0xA0000, 1), "planar: the window traps");
+        // Set/reset (write mode 0): colour 9 at pixel 0 of line 1.
+        out(&mut vga, 0x3C4, 2, 0x0F);
+        out(&mut vga, 0x3CE, 0, 0x09);
+        out(&mut vga, 0x3CE, 1, 0x0F);
+        out(&mut vga, 0x3CE, 8, 0x80);
+        vga.mmio_read(0xA0000 + 80, &mut [0]); // load latches
+        vga.mmio_write(0xA0000 + 80, &[0xFF]);
+        // Write mode 2: colour 4 at pixel 1, keeping pixel 0 through the latches.
+        out(&mut vga, 0x3CE, 1, 0x00);
+        out(&mut vga, 0x3CE, 5, 0x02);
+        out(&mut vga, 0x3CE, 8, 0x40);
+        let mut b = [0u8];
+        vga.mmio_read(0xA0000 + 80, &mut b);
+        vga.mmio_write(0xA0000 + 80, &[0x04]);
+        // Read mode 1: which pixels have colour 9?
+        out(&mut vga, 0x3CE, 5, 0x08);
+        out(&mut vga, 0x3CE, 2, 0x09);
+        out(&mut vga, 0x3CE, 7, 0x0F);
+        vga.mmio_read(0xA0000 + 80, &mut b);
+        assert_eq!(b[0], 0x80);
+        let mut rgb = Vec::new();
+        let m = vga.render(&mem, &mut rgb).unwrap();
+        assert_eq!((m.width, m.height), (640, 480));
+        let px = |x: usize, y: usize| &rgb[(y * 640 + x) * 3..(y * 640 + x) * 3 + 3];
+        assert_eq!(px(0, 1), &[0x55, 0x55, 0xFF], "light blue");
+        assert_eq!(px(1, 1), &[0xAA, 0, 0], "red");
+        assert_eq!(px(2, 1), &[0, 0, 0]);
+        // Back to text mode: the window is RAM again.
+        out(&mut vga, 0x3CE, 6, 0x0E);
+        out(&mut vga, 0x3C4, 4, 0x02);
+        assert!(mem.is_mapped(0xA0000, 1));
     }
 }

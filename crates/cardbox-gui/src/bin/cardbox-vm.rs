@@ -516,6 +516,14 @@ fn main() -> Result<()> {
         }
     };
     ui.on_power_off(power_off.clone());
+    {
+        let shared = shared.clone();
+        ui.on_acpi_shutdown(move || {
+            if let Some(s) = shared.lock().unwrap().stop.as_ref() {
+                s.acpi_power_button();
+            }
+        });
+    }
 
     let timer = Timer::default();
     {

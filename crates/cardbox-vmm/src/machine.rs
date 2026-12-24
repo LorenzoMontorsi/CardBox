@@ -22,7 +22,7 @@ use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
 use crate::devices::{IoBus, Shared};
 use crate::firmware;
-use crate::memory::{GuestMemory, HIGH_RAM_BASE};
+use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
 use cardbox_core::{Accel, Firmware, VmConfig, VmManager};
@@ -275,6 +275,7 @@ struct Monitor {
     bus: IoBus,
     flags: StopFlags,
     chipset: ChipsetHandle,
+    vga: Vga,
     mmio_warned: u32,
 }
 
@@ -299,6 +300,9 @@ impl IoHandler for Monitor {
     }
 
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]) {
+        if is_vga_window(addr) {
+            return self.vga.mmio_read(addr, data);
+        }
         if let Some(off) = ioapic_offset(addr) {
             if let Some(io) = &mut self.chipset.lock().ioapic {
                 let v = io.mmio_read(off & !3).to_le_bytes();
@@ -315,6 +319,9 @@ impl IoHandler for Monitor {
     }
 
     fn mmio_write(&mut self, addr: u64, data: &[u8]) {
+        if is_vga_window(addr) {
+            return self.vga.mmio_write(addr, data);
+        }
         if let Some(off) = ioapic_offset(addr) {
             let mut c = self.chipset.lock();
             if let Some(io) = &mut c.ioapic {
@@ -359,6 +366,11 @@ impl IoHandler for Monitor {
         self.chipset
             .wait(Duration::from_millis(100), || flags.any());
     }
+}
+
+/// The legacy VGA window traps while the card is in a planar mode.
+fn is_vga_window(addr: u64) -> bool {
+    (VGA_WINDOW..VGA_WINDOW + VGA_WINDOW_SIZE).contains(&addr)
 }
 
 fn ioapic_offset(addr: u64) -> Option<u64> {
@@ -605,6 +617,7 @@ impl Machine {
                 bus,
                 flags,
                 chipset,
+                vga: vga.clone(),
                 mmio_warned: 0,
             },
             running: Arc::new(AtomicBool::new(false)),

@@ -15,6 +15,9 @@ pub const PAGE_SIZE: usize = 4096;
 /// RAM above this address is moved above 4 GiB (room for PCI/MMIO/ROM).
 pub const LOW_RAM_LIMIT: u64 = 0xE000_0000;
 pub const HIGH_RAM_BASE: u64 = 0x1_0000_0000;
+/// The legacy VGA window (0xA0000-0xBFFFF), a region of its own.
+pub const VGA_WINDOW: u64 = 0xA0000;
+pub const VGA_WINDOW_SIZE: u64 = 0x20000;
 
 struct HostBuffer {
     ptr: *mut u8,
@@ -87,6 +90,7 @@ pub struct GuestMemory {
     regions: Vec<Region>,
     ram_bytes: u64,
     generation: AtomicU64,
+    vga_window: Option<RegionId>,
 }
 
 // SAFETY: see the type-level comment; the memory is plain bytes.
@@ -94,7 +98,9 @@ unsafe impl Send for GuestMemory {}
 unsafe impl Sync for GuestMemory {}
 
 impl GuestMemory {
-    /// RAM of `megabytes`, split around the PCI hole when needed.
+    /// RAM of `megabytes`, split around the PCI hole when needed. The VGA
+    /// window is a movable region of its own (mapped at first) so that the
+    /// video card can trap it in the modes it must emulate.
     pub fn new(megabytes: u32) -> Result<Self> {
         let total = (megabytes as u64) * 1024 * 1024;
         if total == 0 {
@@ -105,9 +111,20 @@ impl GuestMemory {
             regions: Vec::new(),
             ram_bytes: total,
             generation: AtomicU64::new(0),
+            vga_window: None,
         };
-        mem.add_region(0, low, false)
-            .map_err(|_| VmmError::OutOfMemory(megabytes))?;
+        let oom = |_| VmmError::OutOfMemory(megabytes);
+        let window_end = VGA_WINDOW + VGA_WINDOW_SIZE;
+        if low > window_end {
+            mem.add_region(0, VGA_WINDOW, false).map_err(oom)?;
+            let id = mem.add_movable(VGA_WINDOW_SIZE).map_err(oom)?;
+            mem.relocate(id, Some(VGA_WINDOW));
+            mem.vga_window = Some(id);
+            mem.add_region(window_end, low - window_end, false)
+                .map_err(oom)?;
+        } else {
+            mem.add_region(0, low, false).map_err(oom)?;
+        }
         if total > low {
             mem.add_region(HIGH_RAM_BASE, total - low, false)
                 .map_err(|_| VmmError::OutOfMemory(megabytes))?;
@@ -179,6 +196,11 @@ impl GuestMemory {
             );
         }
         ok.is_some()
+    }
+
+    /// The legacy VGA window region (absent with less than 1 MiB of RAM).
+    pub fn vga_window(&self) -> Option<RegionId> {
+        self.vga_window
     }
 
     /// Changes whenever a movable region moves.

@@ -34,8 +34,8 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - Chipset i440FX/PIIX3 sul bus PCI (routing PIRQ e `_PRT` ACPI), PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92
 - Controller PS/2 i8042: tastiera e mouse (protocollo IntelliMouse con rotellina)
 - Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
-- Scheda video **VGA standard Bochs/QEMU** (PCI 1234:1111): modo testo, VGA 256 colori (13h) e modi
-  **VBE** fino a 32 bpp con framebuffer lineare da 16 MiB sul BAR0 (driver `bochs-drm` su Linux,
+- Scheda video **VGA standard Bochs/QEMU** (PCI 1234:1111): modo testo, VGA planare a 16 colori
+  (12h e simili), 256 colori (13h e "mode X") e modi **VBE** fino a 32 bpp con framebuffer lineare da 16 MiB sul BAR0 (driver `bochs-drm` su Linux,
   VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`
 - **USB UHCI** (PIIX3) con un **tablet USB HID**: il puntatore dell'host si muove nel guest senza
   doverlo catturare; in assenza di driver USB si usa il mouse PS/2
@@ -129,8 +129,9 @@ buon punto: CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
 Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
-si spegne in modo pulito. Prossimi passi: i modi VGA planari a 16 colori
-(installer e sistemi più vecchi) e le comodità della finestra VM.
+si spegne in modo pulito (pulsante "Arresta" della finestra). Prossimi passi:
+le ultime rifiniture della fase 3, poi la fase 4 (rete, più CPU, AHCI/virtio,
+snapshot a caldo, UEFI).
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).
