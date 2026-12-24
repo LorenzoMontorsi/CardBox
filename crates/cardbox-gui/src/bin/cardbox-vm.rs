@@ -12,8 +12,8 @@
 
 use anyhow::{bail, Context, Result};
 use cardbox_core::VmManager;
-use cardbox_vmm::devices::i8042::I8042;
-use cardbox_vmm::{Display, Machine, MachineOptions, SerialInput, StopHandle, StopReason};
+use cardbox_vmm::devices::i8042::{I8042, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
+use cardbox_vmm::{Display, Machine, MachineOptions, Pointer, SerialInput, StopHandle, StopReason};
 use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -28,6 +28,7 @@ slint::include_modules!();
 struct Current {
     display: Option<Display>,
     keyboard: Option<I8042>,
+    pointer: Option<Pointer>,
     stop: Option<StopHandle>,
     backend: &'static str,
     firmware: String,
@@ -101,6 +102,7 @@ fn machine_thread(
                 let mut c = shared.lock().unwrap();
                 c.display = Some(machine.display());
                 c.keyboard = Some(machine.keyboard());
+                c.pointer = Some(machine.pointer());
                 c.stop = Some(machine.stop_handle());
                 c.backend = machine.backend_name();
                 c.firmware = machine.firmware().to_string();
@@ -222,6 +224,41 @@ impl Renderer {
         }
         Some(Some(Image::from_rgb8(buf)))
     }
+}
+
+/// Logical pixels of wheel motion per wheel click.
+const WHEEL_STEP: f32 = 40.0;
+
+#[derive(Default)]
+struct MouseState {
+    /// Last position over the guest screen, 0..1 (None: outside it).
+    pos: Option<(f64, f64)>,
+    buttons: u8,
+    wheel_accum: f32,
+}
+
+impl MouseState {
+    fn send(&self, shared: &Shared, wheel: i32) {
+        let Some((x, y)) = self.pos else { return };
+        if let Some(p) = shared.lock().unwrap().pointer.as_ref() {
+            p.update(x, y, self.buttons, wheel);
+        }
+    }
+}
+
+/// Where (`x`, `y`) falls on an image of `size` drawn with `image-fit:
+/// contain` in a `w` x `h` area, as fractions of the image (None outside).
+fn image_position(x: f32, y: f32, w: f32, h: f32, size: (usize, usize)) -> Option<(f64, f64)> {
+    let (iw, ih) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let scale = (w / iw).min(h / ih);
+    if scale <= 0.0 {
+        return None;
+    }
+    let (dw, dh) = (iw * scale, ih * scale);
+    let (ox, oy) = ((w - dw) / 2.0, (h - dh) / 2.0);
+    let (fx, fy) = ((x - ox) / dw, (y - oy) / dh);
+    ((-0.02..=1.02).contains(&fx) && (-0.02..=1.02).contains(&fy))
+        .then(|| (fx.clamp(0.0, 1.0) as f64, fy.clamp(0.0, 1.0) as f64))
 }
 
 /// PC/AT scan code set 1 for a Slint key text: (code, extended).
@@ -371,6 +408,7 @@ impl KeyboardState {
 }
 
 fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = parse_args()?;
     let manager = match &args.home {
         Some(h) => VmManager::new(h)?,
@@ -425,6 +463,49 @@ fn main() -> Result<()> {
             }
         });
     }
+    // Mouse: positions are mapped onto the guest screen as drawn (the
+    // image is centred and scaled to fit the area, keeping its shape).
+    let mouse = Arc::new(Mutex::new(MouseState::default()));
+    let screen_size = Arc::new(Mutex::new((640usize, 480usize)));
+    {
+        let (shared, mouse, size) = (shared.clone(), mouse.clone(), screen_size.clone());
+        ui.on_pointer_moved(move |x, y, w, h| {
+            let mut m = mouse.lock().unwrap();
+            m.pos = image_position(x, y, w, h, *size.lock().unwrap());
+            m.send(&shared, 0);
+        });
+    }
+    {
+        let (shared, mouse) = (shared.clone(), mouse.clone());
+        ui.on_pointer_button(move |button, pressed| {
+            let bit = match button {
+                0 => MOUSE_LEFT,
+                1 => MOUSE_RIGHT,
+                2 => MOUSE_MIDDLE,
+                _ => return,
+            };
+            let mut m = mouse.lock().unwrap();
+            if pressed {
+                m.buttons |= bit;
+            } else {
+                m.buttons &= !bit;
+            }
+            m.send(&shared, 0);
+        });
+    }
+    {
+        let (shared, mouse) = (shared.clone(), mouse.clone());
+        ui.on_wheel(move |delta| {
+            let mut m = mouse.lock().unwrap();
+            m.wheel_accum += delta;
+            let clicks = (m.wheel_accum / WHEEL_STEP).trunc();
+            if clicks != 0.0 {
+                m.wheel_accum -= clicks * WHEEL_STEP;
+                m.send(&shared, clicks as i32);
+            }
+        });
+    }
+
     let power_off = {
         let shared = shared.clone();
         move || {
@@ -451,6 +532,7 @@ fn main() -> Result<()> {
             start: Instant::now(),
         };
         let mut closing_at: Option<Instant> = None;
+        let screen_size = screen_size.clone();
         timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             let Some(ui) = weak.upgrade() else { return };
             let (display, finished, status) = {
@@ -463,6 +545,8 @@ fn main() -> Result<()> {
                 (c.display.clone(), c.finished.clone(), status)
             };
             ui.set_status(status.into());
+            let absolute = shared.lock().unwrap().pointer.as_ref().is_some_and(Pointer::absolute);
+            ui.set_hide_pointer(absolute);
             if let Some(msg) = finished {
                 ui.set_running(false);
                 ui.set_message(msg.into());
@@ -476,6 +560,8 @@ fn main() -> Result<()> {
             if let Some(d) = display {
                 match renderer.render(&d) {
                     Some(Some(img)) => {
+                        let s = img.size();
+                        *screen_size.lock().unwrap() = (s.width as usize, s.height as usize);
                         ui.set_screen(img);
                         ui.set_message("".into());
                     }
@@ -501,6 +587,20 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use slint::platform::Key;
+
+    #[test]
+    fn pointer_mapping_letterboxed() {
+        // 640x480 image in a 1000x480 area: 180 px bars on each side.
+        assert_eq!(
+            image_position(180.0, 0.0, 1000.0, 480.0, (640, 480)),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            image_position(500.0, 240.0, 1000.0, 480.0, (640, 480)),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(image_position(50.0, 240.0, 1000.0, 480.0, (640, 480)), None);
+    }
 
     #[test]
     fn letters_shift_and_extended_keys() {

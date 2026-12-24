@@ -1,5 +1,5 @@
 //! i8042 PS/2 controller with a keyboard (scan code set 1 via translation)
-//! and a minimal mouse port.
+//! and a PS/2 mouse (IntelliMouse protocol: three buttons and a wheel).
 
 use super::PortDevice;
 use super::chipset::ChipsetHandle;
@@ -16,6 +16,78 @@ const CB_KBD_INT: u8 = 0x01;
 const CB_AUX_INT: u8 = 0x02;
 const CB_SYS: u8 = 0x04;
 const CB_KBD_DISABLED: u8 = 0x10;
+const CB_AUX_DISABLED: u8 = 0x20;
+
+/// Mouse buttons for [`I8042::push_mouse`].
+pub const MOUSE_LEFT: u8 = 1;
+pub const MOUSE_RIGHT: u8 = 2;
+pub const MOUSE_MIDDLE: u8 = 4;
+
+struct Mouse {
+    enabled: bool,
+    remote: bool,
+    wrap: bool,
+    scaling_2to1: bool,
+    rate: u8,
+    resolution: u8,
+    /// 0 = standard, 3 = IntelliMouse (4-byte packets with the wheel).
+    id: u8,
+    /// Last sample rates set, to spot the IntelliMouse knock (200, 100, 80).
+    rates: [u8; 3],
+    buttons: u8,
+    /// Motion not sent yet (x right, y down as on screen, z wheel down).
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    dirty: bool,
+}
+
+impl Mouse {
+    fn new() -> Self {
+        Mouse {
+            enabled: false,
+            remote: false,
+            wrap: false,
+            scaling_2to1: false,
+            rate: 100,
+            resolution: 2,
+            id: 0,
+            rates: [0; 3],
+            buttons: 0,
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            dirty: false,
+        }
+    }
+
+    fn set_defaults(&mut self) {
+        let id = self.id;
+        *self = Mouse::new();
+        self.id = id;
+    }
+
+    /// The next movement packet (the rest of large motions stays queued).
+    fn packet(&mut self) -> Vec<u8> {
+        let dx = self.dx.clamp(-255, 255);
+        // PS/2 counts y upwards.
+        let dy = (-self.dy).clamp(-255, 255);
+        let dz = self.dz.clamp(-7, 7);
+        self.dx -= dx;
+        self.dy += dy;
+        self.dz -= dz;
+        self.dirty = self.dx != 0 || self.dy != 0 || self.dz != 0;
+        let b0 = 0x08
+            | (self.buttons & 7)
+            | if dx < 0 { 0x10 } else { 0 }
+            | if dy < 0 { 0x20 } else { 0 };
+        let mut p = vec![b0, dx as u8, dy as u8];
+        if self.id == 3 {
+            p.push(dz as u8);
+        }
+        p
+    }
+}
 
 struct State {
     out: VecDeque<(u8, bool)>,
@@ -26,6 +98,7 @@ struct State {
     pending_aux: Option<u8>,
     scanning: bool,
     reset_requested: bool,
+    mouse: Mouse,
 }
 
 /// Shared handle: the UI pushes keys, the bus reads ports.
@@ -47,6 +120,7 @@ impl I8042 {
                 pending_aux: None,
                 scanning: true,
                 reset_requested: false,
+                mouse: Mouse::new(),
             })),
             chipset,
         }
@@ -65,6 +139,40 @@ impl I8042 {
         if irq {
             self.chipset.pulse_irq(1);
         }
+    }
+
+    /// Mouse motion from the host (x right, y down, wheel clicks down) and
+    /// the buttons now held (`MOUSE_*`).
+    pub fn push_mouse(&self, dx: i32, dy: i32, dz: i32, buttons: u8) {
+        let mut s = self.state.lock().unwrap();
+        let m = &mut s.mouse;
+        if !m.enabled || m.remote || m.wrap {
+            return;
+        }
+        m.dx = m.dx.saturating_add(dx).clamp(-4096, 4096);
+        m.dy = m.dy.saturating_add(dy).clamp(-4096, 4096);
+        m.dz = m.dz.saturating_add(dz).clamp(-64, 64);
+        if dx != 0 || dy != 0 || dz != 0 || buttons != m.buttons {
+            m.buttons = buttons;
+            m.dirty = true;
+        }
+        self.send_motion(&mut s);
+    }
+
+    /// Queues a mouse packet if there is motion and no mouse data waiting
+    /// (so a fast mouse cannot flood the controller).
+    fn send_motion(&self, s: &mut State) {
+        if !s.mouse.dirty || s.cmd_byte & CB_AUX_DISABLED != 0 || s.out.iter().any(|&(_, aux)| aux)
+        {
+            return;
+        }
+        let p = s.mouse.packet();
+        self.reply(s, &p, true);
+    }
+
+    /// Whether the guest has turned the mouse on (data reporting).
+    pub fn mouse_enabled(&self) -> bool {
+        self.state.lock().unwrap().mouse.enabled
     }
 
     /// The guest asked the controller to reset the CPU.
@@ -131,19 +239,89 @@ impl I8042 {
     }
 
     fn aux_command(&self, s: &mut State, v: u8) {
-        if s.pending_aux.take().is_some() {
+        let m = &mut s.mouse;
+        if let Some(cmd) = s.pending_aux.take() {
+            match cmd {
+                0xF3 => {
+                    m.rate = v;
+                    m.rates = [m.rates[1], m.rates[2], v];
+                    if m.rates == [200, 100, 80] {
+                        m.id = 3;
+                    }
+                }
+                _ => m.resolution = v & 3,
+            }
             self.reply(s, &[0xFA], true);
             return;
         }
+        if m.wrap && v != 0xEC && v != 0xFF {
+            self.reply(s, &[v], true); // wrap mode echoes
+            return;
+        }
         match v {
-            0xFF => self.reply(s, &[0xFA, 0xAA, 0x00], true),
-            0xF2 => self.reply(s, &[0xFA, 0x00], true),
-            0xE9 => self.reply(s, &[0xFA, 0x00, 0x02, 0x64], true),
+            0xFF => {
+                *m = Mouse::new();
+                self.reply(s, &[0xFA, 0xAA, 0x00], true);
+            }
+            0xFE => self.reply(s, &[0xFA], true),
+            0xF6 => {
+                m.set_defaults();
+                self.reply(s, &[0xFA], true);
+            }
+            0xF5 => {
+                m.enabled = false;
+                self.reply(s, &[0xFA], true);
+            }
+            0xF4 => {
+                m.enabled = true;
+                m.dirty = false;
+                (m.dx, m.dy, m.dz) = (0, 0, 0);
+                self.reply(s, &[0xFA], true);
+            }
+            0xF2 => {
+                let id = m.id;
+                self.reply(s, &[0xFA, id], true);
+            }
+            0xF0 => {
+                m.remote = true;
+                self.reply(s, &[0xFA], true);
+            }
+            0xEE => {
+                m.wrap = true;
+                self.reply(s, &[0xFA], true);
+            }
+            0xEC => {
+                m.wrap = false;
+                self.reply(s, &[0xFA], true);
+            }
+            0xEB => {
+                let mut p = vec![0xFA];
+                p.extend(m.packet());
+                self.reply(s, &p, true);
+            }
+            0xEA => {
+                m.remote = false;
+                self.reply(s, &[0xFA], true);
+            }
+            0xE9 => {
+                let status = (m.remote as u8) << 6
+                    | (m.enabled as u8) << 5
+                    | (m.scaling_2to1 as u8) << 4
+                    | (m.buttons & 1) << 2
+                    | (m.buttons & 4) >> 1
+                    | (m.buttons & 2) >> 1;
+                let (res, rate) = (m.resolution, m.rate);
+                self.reply(s, &[0xFA, status, res, rate], true);
+            }
+            0xE7 | 0xE6 => {
+                m.scaling_2to1 = v == 0xE7;
+                self.reply(s, &[0xFA], true);
+            }
             0xE8 | 0xF3 => {
                 s.pending_aux = Some(v);
                 self.reply(s, &[0xFA], true);
             }
-            _ => self.reply(s, &[0xFA], true),
+            _ => self.reply(s, &[0xFE], true), // resend: unknown command
         }
     }
 }
@@ -155,7 +333,11 @@ impl PortDevice for I8042 {
         match offset {
             0 => {
                 let v = s.out.pop_front().map(|(b, _)| b).unwrap_or(0);
-                self.raise_for_front(&s);
+                if s.out.is_empty() {
+                    self.send_motion(&mut s);
+                } else {
+                    self.raise_for_front(&s);
+                }
                 v as u32
             }
             4 => {
@@ -186,8 +368,8 @@ impl PortDevice for I8042 {
                     self.reply(&mut s, &[cb], false);
                 }
                 0x60 | 0xD1 | 0xD2 | 0xD3 | 0xD4 => s.pending_ctrl = Some(v),
-                0xA7 => s.cmd_byte |= 0x20,
-                0xA8 => s.cmd_byte &= !0x20,
+                0xA7 => s.cmd_byte |= CB_AUX_DISABLED,
+                0xA8 => s.cmd_byte &= !CB_AUX_DISABLED,
                 0xA9 | 0xAB => self.reply(&mut s, &[0x00], false),
                 0xAA => self.reply(&mut s, &[0x55], false),
                 0xAD => s.cmd_byte |= CB_KBD_DISABLED,
@@ -236,5 +418,38 @@ mod tests {
         assert_eq!(k.read(4, 1) & 1, 0);
         k.write(4, 1, 0xFE);
         assert!(k.take_reset_request());
+    }
+
+    fn aux(k: &mut I8042, cmd: u8) -> u32 {
+        k.write(4, 1, 0xD4);
+        k.write(0, 1, cmd as u32);
+        k.read(0, 1)
+    }
+
+    #[test]
+    fn intellimouse_packets() {
+        let mut k = I8042::new(ChipsetHandle::new());
+        assert_eq!(aux(&mut k, 0xFF), 0xFA);
+        assert_eq!((k.read(0, 1), k.read(0, 1)), (0xAA, 0x00));
+        k.push_mouse(5, 5, 0, 0);
+        assert_eq!(k.read(4, 1) & 1, 0, "disabled: nothing reported");
+        for rate in [200, 100, 80] {
+            assert_eq!(aux(&mut k, 0xF3), 0xFA);
+            assert_eq!(aux(&mut k, rate), 0xFA);
+        }
+        assert_eq!(aux(&mut k, 0xF2), 0xFA);
+        assert_eq!(k.read(0, 1), 3, "IntelliMouse ID");
+        assert_eq!(aux(&mut k, 0xF4), 0xFA);
+        // Right 300 (split in two packets), up 2, wheel down 1, left button.
+        k.push_mouse(300, -2, 1, MOUSE_LEFT);
+        assert_eq!(k.read(4, 1) & 0x21, 0x21, "mouse data");
+        let p: Vec<u32> = (0..4).map(|_| k.read(0, 1)).collect();
+        assert_eq!(p, vec![0x09, 255, 2, 1]);
+        let p: Vec<u32> = (0..4).map(|_| k.read(0, 1)).collect();
+        assert_eq!(p, vec![0x09, 45, 0, 0]);
+        assert_eq!(k.read(4, 1) & 1, 0);
+        k.push_mouse(-1, 1, 0, 0);
+        let p: Vec<u32> = (0..4).map(|_| k.read(0, 1)).collect();
+        assert_eq!(p, vec![0x38, 0xFF, 0xFF, 0]);
     }
 }

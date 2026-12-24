@@ -48,11 +48,14 @@ l'obiettivo sono tutti i sistemi guest (Windows, BSD, DOS...).
 - ✅ CLI `start --power-button SECONDI`: preme il pulsante ACPI (spegnimento pulito)
 
 ## Fase 3: desktop grafico ⏳
-Traguardo: Cinnamon live a schermo.
-1. VGA grafica e VBE (Bochs dispi 0x1CE/0x1CF), framebuffer lineare
-2. Dispositivo PCI "bochs-display" per il driver `bochs-drm`
-3. Mouse PS/2, poi tablet USB per il puntatore assoluto
-4. Finestra VM: scaling, cattura del mouse, scorciatoie (tasto host)
+Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
+1. ✅ VGA standard Bochs/QEMU su PCI (1234:1111): VBE dispi 0x1CE/0x1CF, framebuffer
+   lineare da 16 MiB sul BAR0 (regione di memoria spostabile, rimappata da WHP/KVM),
+   SeaVGABIOS stdvga, modo 13h; Linux usa `bochs-drm`
+2. ✅ Mouse PS/2 (IntelliMouse) e tablet USB HID su UHCI PIIX3 per il puntatore assoluto;
+   IRQ PCI tramite PIRQ del PIIX3 e `_PRT` ACPI
+3. ⏳ Modi VGA planari a 16 colori (12h e simili) e finestra bancata VBE
+4. ⏳ Finestra VM: dimensioni, scorciatoie (tasto host), cattura del mouse per il PS/2
 
 ## Fase 4: VirtualBox completo ⏳
 - Più vCPU (SMP), rete (NAT, e1000/virtio-net), audio

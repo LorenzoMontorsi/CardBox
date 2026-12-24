@@ -251,6 +251,26 @@ fn madt() -> Vec<u8> {
     m
 }
 
+/// PCI interrupt routing for every slot and pin: the GSI the PIIX3 PIRQ
+/// line of that pin is wired to (`pci::pci_irq`), the same in PIC and
+/// I/O APIC mode.
+fn pci_routing() -> Vec<u8> {
+    use aml::*;
+    let entries: Vec<Vec<u8>> = (1u8..32)
+        .flat_map(|dev| {
+            (0u8..4).map(move |pin| {
+                package(&[
+                    int((dev as u64) << 16 | 0xFFFF),
+                    int(pin as u64),
+                    int(0),
+                    int(crate::devices::pci::pci_irq(dev, pin) as u64),
+                ])
+            })
+        })
+        .collect();
+    package(&entries)
+}
+
 fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
     use aml::*;
     let pci_crs = {
@@ -286,6 +306,7 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
             name("_ADR", &int(0)),
             name("_UID", &int(0)),
             name("_CRS", &resources(&pci_crs)),
+            name("_PRT", &pci_routing()),
             isa_bridge,
         ]
         .concat(),

@@ -15,8 +15,10 @@ use crate::devices::fwcfg;
 use crate::devices::i8042::I8042;
 use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
-use crate::devices::pci::{self, PciBus};
+use crate::devices::pci::{self, PciBus, PciIrq};
 use crate::devices::serial::{COM1, Serial};
+use crate::devices::usb::tablet::{Tablet, TabletHandle};
+use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
 use crate::devices::{IoBus, Shared};
 use crate::firmware;
@@ -197,6 +199,57 @@ impl Display {
         let r = self.vga.regs();
         (r.text_palette(), r.blink_enabled())
     }
+
+    /// The guest screen size in pixels.
+    pub fn size(&self) -> (usize, usize) {
+        let r = self.vga.regs();
+        match r.graphics_mode() {
+            Some(m) => (m.width, m.height),
+            None => self
+                .text_screen()
+                .map_or((640, 480), |t| (t.cols * 8, t.rows * 16)),
+        }
+    }
+}
+
+/// Host pointer input: the USB tablet once the guest drives it (absolute
+/// positions, so the host pointer needs no capture), otherwise the PS/2
+/// mouse with relative motion.
+#[derive(Clone)]
+pub struct Pointer {
+    tablet: TabletHandle,
+    mouse: I8042,
+    display: Display,
+    /// Last position (0..1) and the sub-pixel motion not sent yet.
+    last: Arc<Mutex<Option<(f64, f64, f64, f64)>>>,
+}
+
+impl Pointer {
+    /// Pointer at (`x`, `y`) in 0..=1 over the guest screen, `buttons` held
+    /// (`i8042::MOUSE_*` bits), `wheel` clicks (positive = away from the
+    /// user).
+    pub fn update(&self, x: f64, y: f64, buttons: u8, wheel: i32) {
+        let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        let mut last = self.last.lock().unwrap();
+        if self.tablet.active() {
+            *last = Some((x, y, 0.0, 0.0));
+            let s = |v: f64| (v * 0x7FFF as f64).round() as u16;
+            self.tablet.update(s(x), s(y), buttons, wheel);
+            return;
+        }
+        let (w, h) = self.display.size();
+        let (lx, ly, rx, ry) = last.unwrap_or((x, y, 0.0, 0.0));
+        let fx = (x - lx) * w as f64 + rx;
+        let fy = (y - ly) * h as f64 + ry;
+        let (dx, dy) = (fx.trunc(), fy.trunc());
+        *last = Some((x, y, fx - dx, fy - dy));
+        self.mouse.push_mouse(dx as i32, dy as i32, -wheel, buttons);
+    }
+
+    /// Whether the guest follows the host pointer exactly (USB tablet).
+    pub fn absolute(&self) -> bool {
+        self.tablet.active()
+    }
 }
 
 #[derive(Clone)]
@@ -323,6 +376,7 @@ pub struct Machine {
     firmware: Firmware,
     serial: Serial,
     pm: AcpiPm,
+    tablet: TabletHandle,
 }
 
 /// Opens the disks attached to a machine (by slot).
@@ -479,8 +533,18 @@ impl Machine {
                 }),
             ),
         );
+        let uhci_base = Arc::new(AtomicU32::new(0));
+        pci.add(1, 2, pci::piix3_uhci(uhci_base.clone()));
+        let tablet = TabletHandle::default();
+        let uhci = Uhci::new(
+            mem.clone(),
+            PciIrq::new(pci.pirq_routing(), chipset.clone(), 1, 3),
+            [Some(Box::new(Tablet::new(tablet.clone()))), None],
+        );
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
+        let id = bus.add(Box::new(uhci));
+        bus.map_dynamic(id, 32, uhci_base);
 
         let id = bus.add(Box::new(vga.clone()));
         bus.map_at(id, 0x3B0, 0x30, 0x3B0);
@@ -548,6 +612,7 @@ impl Machine {
             firmware,
             serial,
             pm,
+            tablet,
         })
     }
 
@@ -595,6 +660,15 @@ impl Machine {
     /// Keyboard input (set-1 scan codes).
     pub fn keyboard(&self) -> I8042 {
         self.monitor.flags.keyboard.clone()
+    }
+
+    pub fn pointer(&self) -> Pointer {
+        Pointer {
+            tablet: self.tablet.clone(),
+            mouse: self.monitor.flags.keyboard.clone(),
+            display: self.display(),
+            last: Default::default(),
+        }
     }
 
     /// Wakes the vCPU when a timer fires or a device raises an interrupt

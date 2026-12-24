@@ -31,9 +31,14 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 
 - CPU x86 (1 vCPU): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
 - Firmware **SeaBIOS** + SeaVGABIOS dal vettore di reset, oppure avvio diretto del settore di boot
-- Chipset i440FX/PIIX3 sul bus PCI, PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92, controller PS/2 i8042 (tastiera)
+- Chipset i440FX/PIIX3 sul bus PCI (routing PIRQ e `_PRT` ACPI), PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92
+- Controller PS/2 i8042: tastiera e mouse (protocollo IntelliMouse con rotellina)
 - Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
-- VGA in modo testo (registri, palette, cursore), mostrata nella finestra `cardbox-vm`
+- Scheda video **VGA standard Bochs/QEMU** (PCI 1234:1111): modo testo, VGA 256 colori (13h) e modi
+  **VBE** fino a 32 bpp con framebuffer lineare da 16 MiB sul BAR0 (driver `bochs-drm` su Linux,
+  VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`
+- **USB UHCI** (PIIX3) con un **tablet USB HID**: il puntatore dell'host si muove nel guest senza
+  doverlo catturare; in assenza di driver USB si usa il mouse PS/2
 - IDE PIIX3 con DMA bus-master: dischi ATA sul canale primario, **CD-ROM ATAPI** sul secondario (boot El Torito)
 - UART 16550A su COM1 (`0x3F8`, IRQ 4), fw_cfg (`0x510`), debugcon (`0x402`), porta di uscita debug (`0xF4`)
 
@@ -119,12 +124,13 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 
 ## Stato e prossimi passi
 
-Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete: CardBox emula un
-PC standard (i440FX/PIIX3, APIC, ACPI), quindi è pensato per qualsiasi
-sistema guest. La ISO live di Linux Mint 27 (usata come test) si avvia fino
-al login in circa 30 secondi e si spegne in modo pulito, su Windows (WHP) e
-su Linux (KVM). Prossimo passo (fase 3): la grafica (VGA/VBE e framebuffer)
-e il mouse, per arrivare ai desktop grafici.
+Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete e la fase 3 è a
+buon punto: CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
+Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
+di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
+della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
+si spegne in modo pulito. Prossimi passi: i modi VGA planari a 16 colori
+(installer e sistemi più vecchi) e le comodità della finestra VM.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

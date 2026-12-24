@@ -15,6 +15,8 @@ pub struct Chipset {
     pub pit: Pit,
     /// Port 0x61 bits 0-3 (PIT gate 2, speaker, parity/check enables).
     port61: u8,
+    /// PCI pins asserted on each I/O APIC input (wired-OR).
+    pci_lines: [u8; 24],
     start: Instant,
 }
 
@@ -33,6 +35,25 @@ impl Chipset {
     pub fn pulse(&mut self, irq: u8) {
         self.set_irq(irq, true);
         self.set_irq(irq, false);
+    }
+
+    /// A PCI interrupt pin (shareable, level-triggered, active low on the
+    /// wire) asserted or released: `pic` is the ISA IRQ the PIIX3 steers
+    /// it to, if any, `gsi` the I/O APIC input.
+    pub fn set_pci_irq(&mut self, pic: Option<u8>, gsi: u8, asserted: bool) {
+        let g = gsi as usize % self.pci_lines.len();
+        if asserted {
+            self.pci_lines[g] += 1;
+        } else {
+            self.pci_lines[g] = self.pci_lines[g].saturating_sub(1);
+        }
+        let any = self.pci_lines[g] > 0;
+        if let Some(irq) = pic {
+            self.pic.set_irq(irq, any);
+        }
+        if let Some(io) = &mut self.ioapic {
+            io.set_line(g, !any);
+        }
     }
 
     /// The PIC or the local APIC still holds an IRQ0 the guest has not
@@ -79,6 +100,7 @@ impl ChipsetHandle {
                 ioapic: None,
                 pit: Pit::new(),
                 port61: 0,
+                pci_lines: [0; 24],
                 start: Instant::now(),
             }),
             Condvar::new(),
@@ -105,6 +127,11 @@ impl ChipsetHandle {
 
     pub fn set_irq(&self, irq: u8, level: bool) {
         self.lock().set_irq(irq, level);
+        self.0.1.notify_all();
+    }
+
+    pub fn set_pci_irq(&self, pic: Option<u8>, gsi: u8, asserted: bool) {
+        self.lock().set_pci_irq(pic, gsi, asserted);
         self.0.1.notify_all();
     }
 

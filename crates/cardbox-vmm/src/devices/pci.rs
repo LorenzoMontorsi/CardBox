@@ -13,10 +13,84 @@
 //! bus-master DMA registers, decoded wherever the guest maps it.
 //!
 //! Port 0xCF9 is the PIIX reset control register.
+//!
+//! PCI interrupts: pin INTx of device `d` drives PIIX3 line PIRQ
+//! `(x + d - 1) mod 4`, which the PIIX3 steers to the ISA IRQ in its
+//! register 0x60+n (SeaBIOS programs 10, 10, 11, 11) and which reaches the
+//! I/O APIC on the pin of the same number; the ACPI `_PRT` says so.
 
 use super::PortDevice;
+use super::chipset::ChipsetHandle;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+/// ISA IRQs / GSIs of PIRQA-D (as SeaBIOS assigns them).
+pub const PIRQ_IRQS: [u8; 4] = [10, 10, 11, 11];
+
+/// PIRQ line of pin `pin` (0 = INTA) of device `dev` (1-31).
+pub fn pirq_index(dev: u8, pin: u8) -> usize {
+    (pin as usize + dev as usize + 3) & 3
+}
+
+/// GSI of pin `pin` of device `dev`.
+pub fn pci_irq(dev: u8, pin: u8) -> u8 {
+    PIRQ_IRQS[pirq_index(dev, pin)]
+}
+
+/// The PIIX3 PIRQ route control registers (0x60-0x63 of function 01.0):
+/// ISA IRQ in bits 0-3, bit 7 = disabled.
+#[derive(Clone)]
+pub struct PirqRouting(Arc<[AtomicU8; 4]>);
+
+impl Default for PirqRouting {
+    fn default() -> Self {
+        PirqRouting(Arc::new([0x80, 0x80, 0x80, 0x80].map(AtomicU8::new)))
+    }
+}
+
+impl PirqRouting {
+    fn pic_irq(&self, line: usize) -> Option<u8> {
+        let v = self.0[line].load(Ordering::Relaxed);
+        (v & 0x80 == 0 && matches!(v & 0x0F, 3..=7 | 9..=12 | 14 | 15)).then_some(v & 0x0F)
+    }
+}
+
+/// The interrupt pin of a PCI function, level-triggered.
+pub struct PciIrq {
+    routing: PirqRouting,
+    line: usize,
+    gsi: u8,
+    chipset: ChipsetHandle,
+    /// The PIC input asserted, while the pin is asserted.
+    asserted: Option<Option<u8>>,
+}
+
+impl PciIrq {
+    pub fn new(routing: PirqRouting, chipset: ChipsetHandle, dev: u8, pin: u8) -> Self {
+        PciIrq {
+            routing,
+            line: pirq_index(dev, pin),
+            gsi: pci_irq(dev, pin),
+            chipset,
+            asserted: None,
+        }
+    }
+
+    pub fn set(&mut self, level: bool) {
+        match (level, self.asserted) {
+            (true, None) => {
+                let pic = self.routing.pic_irq(self.line);
+                self.chipset.set_pci_irq(pic, self.gsi, true);
+                self.asserted = Some(pic);
+            }
+            (false, Some(pic)) => {
+                self.chipset.set_pci_irq(pic, self.gsi, false);
+                self.asserted = None;
+            }
+            _ => {}
+        }
+    }
+}
 
 pub const CONFIG_ADDRESS: u16 = 0xCF8;
 
@@ -171,6 +245,16 @@ pub fn i440fx_piix3(ide_bm: Arc<AtomicU32>) -> Vec<(u8, u8, PciFunction)> {
     vec![(0, 0, host), (1, 0, isa), (1, 1, ide)]
 }
 
+/// PIIX3 USB UHCI (function 01.2): BAR4 holds its 32 I/O registers.
+pub fn piix3_uhci(base: Arc<AtomicU32>) -> PciFunction {
+    let mut f = PciFunction::new(0x8086, 0x7020, 0x01, 0x0C_03_00, 0x00);
+    f.set8(0x3D, 4); // INTD#
+    f.set8(0x60, 0x10); // USB release 1.0
+    f.set16(0xC0, 0x2000); // legacy support: PIRQ enable
+    f.add_io_bar(4, 32, base);
+    f
+}
+
 /// Bochs/QEMU standard VGA (1234:1111): BAR0 is the linear framebuffer.
 pub fn std_vga(vram_size: u32, framebuffer: BarSink) -> PciFunction {
     let mut f = PciFunction::new(0x1234, 0x1111, 0x02, 0x03_00_00, 0x00);
@@ -185,6 +269,7 @@ pub struct PciBus {
     functions: Vec<(u8, u8, PciFunction)>,
     reset_control: u8,
     reset: Arc<AtomicBool>,
+    pirq: PirqRouting,
 }
 
 impl PciBus {
@@ -200,7 +285,13 @@ impl PciBus {
             functions,
             reset_control: 0,
             reset,
+            pirq: PirqRouting::default(),
         }
+    }
+
+    /// The PIRQ routing the guest programs in the PIIX3.
+    pub fn pirq_routing(&self) -> PirqRouting {
+        self.pirq.clone()
     }
 
     fn target(&mut self) -> Option<&mut PciFunction> {
@@ -246,8 +337,15 @@ impl PortDevice for PciBus {
             }
             (4..=7, _) => {
                 let reg = (self.address & 0xFC) as usize + (offset as usize - 4);
+                let isa_bridge = self.address & 0xFF00 == 1 << 11;
                 if let Some(f) = self.target() {
                     f.write(reg, size as usize, value);
+                    if isa_bridge {
+                        let routes: [u8; 4] = std::array::from_fn(|i| f.get8(0x60 + i));
+                        for (r, v) in self.pirq.0.iter().zip(routes) {
+                            r.store(v, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
             _ => {}

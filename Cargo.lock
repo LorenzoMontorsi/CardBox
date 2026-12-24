@@ -717,6 +717,7 @@ dependencies = [
  "anyhow",
  "cardbox-core",
  "cardbox-vmm",
+ "env_logger",
  "slint",
  "slint-build",
 ]

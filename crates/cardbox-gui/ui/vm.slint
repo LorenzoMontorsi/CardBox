@@ -1,4 +1,4 @@
-// CardBox VM window: the guest screen and keyboard.
+// CardBox VM window: the guest screen, keyboard and mouse.
 
 import { Button } from "std-widgets.slint";
 
@@ -8,7 +8,15 @@ export component VmWindow inherits Window {
     in property <string> message;
     in property <string> status;
     in property <bool> running: true;
+    // The guest follows the host pointer (USB tablet): hide the host one.
+    in property <bool> hide-pointer;
     callback key(string, bool);
+    // Pointer position over the screen area, and the area size.
+    callback pointer-moved(length, length, length, length);
+    // Button 0 left, 1 right, 2 middle.
+    callback pointer-button(int, bool);
+    // Wheel motion, positive away from the user.
+    callback wheel(length);
     callback power-off();
     callback ctrl-alt-del();
 
@@ -53,9 +61,23 @@ export component VmWindow inherits Window {
             }
             Rectangle {
                 background: black;
-                TouchArea {
-                    clicked => {
-                        fs.focus();
+                ta := TouchArea {
+                    mouse-cursor: root.hide-pointer && root.running ? MouseCursor.none : MouseCursor.default;
+                    moved => {
+                        root.pointer-moved(self.mouse-x, self.mouse-y, self.width, self.height);
+                    }
+                    pointer-event(event) => {
+                        root.pointer-moved(self.mouse-x, self.mouse-y, self.width, self.height);
+                        if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
+                            fs.focus();
+                            root.pointer-button(
+                                event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.right ? 1 : event.button == PointerEventButton.middle ? 2 : -1,
+                                event.kind == PointerEventKind.down);
+                        }
+                    }
+                    scroll-event(event) => {
+                        root.wheel(event.delta-y);
+                        accept
                     }
                 }
                 Image {

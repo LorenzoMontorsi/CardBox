@@ -17,6 +17,7 @@ pub mod pci;
 pub mod pic;
 pub mod pit;
 pub mod serial;
+pub mod usb;
 pub mod vga;
 
 /// A device occupying a range of I/O ports. `offset` is relative to the
