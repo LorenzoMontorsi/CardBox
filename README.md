@@ -92,8 +92,11 @@ cardbox list --long
 cardbox info Ubuntu
 cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
 cardbox modify Ubuntu --firmware direct          # auto | bios | direct
+cardbox modify Ubuntu --vram 32 --usb-tablet off --boot disk,cdrom
+cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22
+cardbox nic Ubuntu --adapter 2 --attach off      # nat | none | off; --mac random
 cardbox cdrom Ubuntu --eject
-cardbox attach Ubuntu ./altro.cbd --slot 1
+cardbox attach Ubuntu ./altro.cbd --slot 1      # 0, 1 o 3 (il 2 è il CD/DVD)
 cardbox snapshot Ubuntu take pulito
 cardbox snapshot Ubuntu restore pulito
 cardbox clone Ubuntu Ubuntu-2

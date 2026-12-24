@@ -1,8 +1,12 @@
 //! `cardbox`: command-line front end (the CardBox equivalent of VBoxManage).
 
 use anyhow::{Context, Result, bail};
+use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{Accel, DiskAttachment, Firmware, SerialMode, VmConfig, VmManager};
+use cardbox_core::{
+    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
+    SerialMode, VmConfig, VmManager,
+};
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
 use clap::{Parser, Subcommand};
@@ -74,6 +78,33 @@ enum Command {
         /// console, none, or file:PATH
         #[arg(long)]
         serial: Option<String>,
+        /// Video memory in MB (1-256).
+        #[arg(long)]
+        vram: Option<u32>,
+        /// USB tablet (absolute pointer): on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        usb_tablet: Option<bool>,
+        /// Boot order, e.g. "cdrom,disk" or "disk".
+        #[arg(long)]
+        boot: Option<String>,
+    },
+    /// Configure a network adapter (1-4).
+    Nic {
+        vm: String,
+        #[arg(long, default_value_t = 1)]
+        adapter: usize,
+        /// nat, none (cable unplugged) or off (adapter disabled).
+        #[arg(long)]
+        attach: Option<String>,
+        /// A MAC address, or "random".
+        #[arg(long)]
+        mac: Option<String>,
+        /// Forward a host port to the guest: tcp:HOST:GUEST or udp:HOST:GUEST.
+        #[arg(long)]
+        forward: Vec<String>,
+        /// Stop forwarding a host port: tcp:HOST or udp:HOST.
+        #[arg(long)]
+        unforward: Vec<String>,
     },
     /// Delete a machine and the disks stored in its folder.
     Delete { vm: String },
@@ -83,7 +114,8 @@ enum Command {
     Attach {
         vm: String,
         path: PathBuf,
-        /// 0 = primary master (boot disk), 1 = primary slave.
+        /// 0 = primary master (boot disk), 1 = primary slave,
+        /// 3 = secondary slave (secondary master is the CD/DVD drive).
         #[arg(long, default_value_t = 0)]
         slot: u8,
     },
@@ -250,6 +282,39 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             SerialMode::Disconnected => "disconnected".to_string(),
         }
     );
+    println!("Video memory:  {} MB", cfg.display.vram_mb);
+    println!(
+        "USB tablet:    {}",
+        if cfg.usb_tablet { "on" } else { "off" }
+    );
+    println!(
+        "Boot order:    {}",
+        cfg.boot_order
+            .iter()
+            .map(|d| boot_label(*d))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (i, n) in cfg.network.iter().enumerate() {
+        let att = match (n.enabled, n.attachment) {
+            (false, _) => "disabled".to_string(),
+            (true, NetAttachment::Nat) => "NAT".to_string(),
+            (true, NetAttachment::None) => "not connected".to_string(),
+        };
+        println!(
+            "NIC {}:         Intel PRO/1000 MT, {att}, MAC {}",
+            i + 1,
+            n.mac
+        );
+        for f in &n.port_forwards {
+            println!(
+                "               forward {} host {} -> guest {}",
+                protocol_label(f.protocol),
+                f.host_port,
+                f.guest_port
+            );
+        }
+    }
     if !cfg.description.is_empty() {
         println!("Description:   {}", cfg.description);
     }
@@ -268,9 +333,94 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             ),
             Err(e) => format!("unavailable: {e}"),
         };
-        println!("Disk slot {}:   {} ({detail})", d.slot, path.display());
+        println!(
+            "Disk slot {} ({}): {} ({detail})",
+            d.slot,
+            match d.slot {
+                0 => "primary master",
+                1 => "primary slave",
+                2 => "secondary master",
+                _ => "secondary slave",
+            },
+            path.display()
+        );
     }
     println!("Snapshots:     {}", cfg.snapshots.len());
+}
+
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(format!("expected on or off, got '{s}'")),
+    }
+}
+
+fn boot_label(d: BootDevice) -> &'static str {
+    match d {
+        BootDevice::Cdrom => "cdrom",
+        BootDevice::Disk => "disk",
+        BootDevice::Floppy => "floppy",
+    }
+}
+
+fn parse_boot(s: &str) -> Result<Vec<BootDevice>> {
+    let mut order = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let d = match part {
+            "cdrom" | "cd" | "dvd" => BootDevice::Cdrom,
+            "disk" | "hdd" => BootDevice::Disk,
+            "floppy" => BootDevice::Floppy,
+            _ => bail!("unknown boot device '{part}' (cdrom, disk, floppy)"),
+        };
+        if order.contains(&d) {
+            bail!("'{part}' is listed twice");
+        }
+        order.push(d);
+    }
+    if order.is_empty() {
+        bail!("the boot order needs at least one device");
+    }
+    Ok(order)
+}
+
+fn protocol_label(p: Protocol) -> &'static str {
+    match p {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+    }
+}
+
+fn parse_protocol(s: &str) -> Result<Protocol> {
+    match s {
+        "tcp" => Ok(Protocol::Tcp),
+        "udp" => Ok(Protocol::Udp),
+        _ => bail!("unknown protocol '{s}' (tcp, udp)"),
+    }
+}
+
+fn parse_forward(s: &str) -> Result<PortForward> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let [proto, host, guest] = parts[..] else {
+        bail!("expected tcp:HOST:GUEST, got '{s}'");
+    };
+    Ok(PortForward {
+        protocol: parse_protocol(proto)?,
+        host_port: host.parse().with_context(|| format!("bad port '{host}'"))?,
+        guest_port: guest
+            .parse()
+            .with_context(|| format!("bad port '{guest}'"))?,
+    })
+}
+
+fn parse_unforward(s: &str) -> Result<(Protocol, u16)> {
+    let Some((proto, host)) = s.split_once(':') else {
+        bail!("expected tcp:HOST, got '{s}'");
+    };
+    Ok((
+        parse_protocol(proto)?,
+        host.parse().with_context(|| format!("bad port '{host}'"))?,
+    ))
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -365,6 +515,9 @@ fn run(cli: Cli) -> Result<i32> {
             firmware,
             description,
             serial,
+            vram,
+            usb_tablet,
+            boot,
         } => {
             let mut cfg = manager.get(&vm)?;
             if manager.is_running(&cfg.name) {
@@ -391,8 +544,76 @@ fn run(cli: Cli) -> Result<i32> {
             if let Some(v) = serial {
                 cfg.serial = parse_serial(&v)?;
             }
+            if let Some(v) = vram {
+                cfg.display.vram_mb = v;
+            }
+            if let Some(v) = usb_tablet {
+                cfg.usb_tablet = v;
+            }
+            if let Some(v) = boot {
+                cfg.boot_order = parse_boot(&v)?;
+            }
             manager.save(&cfg)?;
             println!("Settings of '{}' saved.", cfg.name);
+        }
+        Command::Nic {
+            vm,
+            adapter,
+            attach,
+            mac,
+            forward,
+            unforward,
+        } => {
+            let mut cfg = manager.get(&vm)?;
+            if manager.is_running(&cfg.name) {
+                bail!("'{}' is running; power it off first", cfg.name);
+            }
+            if !(1..=NetAdapter::MAX).contains(&adapter) {
+                bail!("adapters are numbered 1 to {}", NetAdapter::MAX);
+            }
+            while cfg.network.len() < adapter {
+                let mut n = NetAdapter::new_nat();
+                n.enabled = false;
+                cfg.network.push(n);
+            }
+            let n = &mut cfg.network[adapter - 1];
+            match attach.as_deref() {
+                None => {}
+                Some("nat") => {
+                    n.enabled = true;
+                    n.attachment = NetAttachment::Nat;
+                }
+                Some("none") => {
+                    n.enabled = true;
+                    n.attachment = NetAttachment::None;
+                }
+                Some("off") => n.enabled = false,
+                Some(other) => bail!("unknown attachment '{other}' (nat, none, off)"),
+            }
+            match mac.as_deref() {
+                None => {}
+                Some("random") => n.mac = random_mac(),
+                Some(m) => {
+                    if parse_mac(m).is_none() {
+                        bail!("invalid MAC address '{m}'");
+                    }
+                    n.mac = m.to_ascii_lowercase();
+                }
+            }
+            for f in &unforward {
+                let (protocol, host_port) = parse_unforward(f)?;
+                let before = n.port_forwards.len();
+                n.port_forwards
+                    .retain(|p| !(p.protocol == protocol && p.host_port == host_port));
+                if n.port_forwards.len() == before {
+                    bail!("host port {f} is not forwarded");
+                }
+            }
+            for f in &forward {
+                n.port_forwards.push(parse_forward(f)?);
+            }
+            manager.save(&cfg)?;
+            println!("Adapter {adapter} of '{}' saved.", cfg.name);
         }
         Command::Delete { vm } => {
             let cfg = manager.get(&vm)?;

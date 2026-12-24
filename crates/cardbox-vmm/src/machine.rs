@@ -17,6 +17,7 @@ use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
 use crate::devices::pci::{self, PciBus, PciIrq};
 use crate::devices::serial::{COM1, Serial};
+use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
@@ -25,7 +26,7 @@ use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
-use cardbox_core::{Accel, Firmware, VmConfig, VmManager};
+use cardbox_core::{Accel, BootDevice, Firmware, VmConfig, VmManager};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -368,6 +369,21 @@ impl IoHandler for Monitor {
     }
 }
 
+/// SeaBIOS's QEMU boot order: device codes (1 floppy, 2 disk, 3 CD) in
+/// nibbles, first device lowest (CMOS 0x3D, then the high nibble of 0x38).
+fn boot_order_nibbles(order: &[BootDevice]) -> u16 {
+    let mut v = 0u16;
+    for (i, d) in order.iter().take(3).enumerate() {
+        let code = match d {
+            BootDevice::Floppy => 1,
+            BootDevice::Disk => 2,
+            BootDevice::Cdrom => 3,
+        };
+        v |= code << (4 * i);
+    }
+    if v == 0 { 0x0023 } else { v }
+}
+
 /// The legacy VGA window traps while the card is in a planar mode.
 fn is_vga_window(addr: u64) -> bool {
     (VGA_WINDOW..VGA_WINDOW + VGA_WINDOW_SIZE).contains(&addr)
@@ -443,10 +459,12 @@ impl Machine {
 
         let mut master = None;
         let mut slave = None;
+        let mut secondary_slave = None;
         for (slot, disk) in disks {
             match slot {
                 0 => master = Some(disk),
-                _ => slave = Some(disk),
+                1 => slave = Some(disk),
+                _ => secondary_slave = Some(disk),
             }
         }
 
@@ -470,7 +488,9 @@ impl Machine {
                 BootState::reset()
             }
         };
-        let vram = mem.add_movable(vga::VRAM_SIZE as u64)?;
+        // A BAR is a power of two: 1-256 MB, rounded up.
+        let vram_size = (cfg.display.vram_mb.clamp(1, 256) << 20).next_power_of_two();
+        let vram = mem.add_movable(vram_size as u64)?;
         let mem = Arc::new(mem);
         let mut vcpu = create_vcpu(accel, mem.clone())?;
         vcpu.set_boot_state(&boot)?;
@@ -500,8 +520,9 @@ impl Machine {
         cmos.set(0x5F, 0); // CPUs - 1
         // Boot order for SeaBIOS: nibbles 1=floppy 2=hdd 3=cdrom.
         let has_cd = cdrom.is_some();
-        cmos.set(0x3D, if has_cd { 0x23 } else { 0x32 });
-        cmos.set(0x38, 0x01); // skip the floppy signature check
+        let order = boot_order_nibbles(&cfg.boot_order);
+        cmos.set(0x3D, (order & 0xFF) as u8);
+        cmos.set(0x38, ((order >> 4) & 0xF0) as u8 | 0x01); // + skip the floppy signature check
         let id = bus.add(Box::new(cmos));
         bus.map(id, 0x70, 2);
 
@@ -539,7 +560,7 @@ impl Machine {
             2,
             0,
             pci::std_vga(
-                vga::VRAM_SIZE,
+                vram_size,
                 Arc::new(move |gpa| {
                     fb_mem.relocate(vram, gpa);
                 }),
@@ -551,7 +572,11 @@ impl Machine {
         let uhci = Uhci::new(
             mem.clone(),
             PciIrq::new(pci.pirq_routing(), chipset.clone(), 1, 3),
-            [Some(Box::new(Tablet::new(tablet.clone()))), None],
+            [
+                cfg.usb_tablet
+                    .then(|| Box::new(Tablet::new(tablet.clone())) as Box<dyn UsbDevice>),
+                None,
+            ],
         );
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
@@ -573,9 +598,13 @@ impl Machine {
             Some(chipset.clone()),
         )
         .with_dma(mem.clone());
-        let secondary =
-            AtaChannel::new(cdrom.map(AtaDevice::Cdrom), None, 15, Some(chipset.clone()))
-                .with_dma(mem.clone());
+        let secondary = AtaChannel::new(
+            cdrom.map(AtaDevice::Cdrom),
+            secondary_slave.map(AtaDevice::Disk),
+            15,
+            Some(chipset.clone()),
+        )
+        .with_dma(mem.clone());
         let primary = Arc::new(Mutex::new(primary));
         let secondary = Arc::new(Mutex::new(secondary));
         let id = bus.add(Box::new(Shared(primary.clone())));

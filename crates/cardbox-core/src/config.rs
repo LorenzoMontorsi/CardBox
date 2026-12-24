@@ -87,13 +87,153 @@ pub enum SerialMode {
     Disconnected,
 }
 
+/// IDE positions: the CD/DVD drive is always the secondary master.
+pub const SLOT_PRIMARY_MASTER: u8 = 0;
+pub const SLOT_PRIMARY_SLAVE: u8 = 1;
+pub const SLOT_SECONDARY_SLAVE: u8 = 3;
+/// Slots a hard disk can use.
+pub const DISK_SLOTS: [u8; 3] = [
+    SLOT_PRIMARY_MASTER,
+    SLOT_PRIMARY_SLAVE,
+    SLOT_SECONDARY_SLAVE,
+];
+
+/// Human name of an IDE slot.
+pub fn slot_name(slot: u8) -> &'static str {
+    match slot {
+        0 => "IDE primario master",
+        1 => "IDE primario slave",
+        2 => "IDE secondario master",
+        _ => "IDE secondario slave",
+    }
+}
+
 /// A disk attached to the IDE controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskAttachment {
-    /// Slot: 0 = primary master, 1 = primary slave.
+    /// Slot: 0 = primary master, 1 = primary slave, 3 = secondary slave.
     pub slot: u8,
     /// Path of the image, absolute or relative to the machine folder.
     pub path: PathBuf,
+}
+
+/// What a network adapter is connected to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NetAttachment {
+    /// Built-in NAT: the guest reaches the host's network through CardBox
+    /// (DHCP, DNS, TCP and UDP), like VirtualBox's "NAT".
+    #[default]
+    Nat,
+    /// Cable unplugged.
+    None,
+}
+
+/// Emulated network card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NicModel {
+    /// Intel PRO/1000 MT Desktop (82540EM): drivers in every common OS.
+    #[default]
+    E1000,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+/// NAT port forwarding: host port -> guest port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForward {
+    pub protocol: Protocol,
+    pub host_port: u16,
+    pub guest_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetAdapter {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub attachment: NetAttachment,
+    #[serde(default)]
+    pub model: NicModel,
+    /// "52:54:00:12:34:56"
+    pub mac: String,
+    #[serde(default)]
+    pub port_forwards: Vec<PortForward>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl NetAdapter {
+    pub const MAX: usize = 4;
+
+    /// An enabled NAT adapter with a new random MAC address.
+    pub fn new_nat() -> Self {
+        NetAdapter {
+            enabled: true,
+            attachment: NetAttachment::Nat,
+            model: NicModel::E1000,
+            mac: random_mac(),
+            port_forwards: Vec::new(),
+        }
+    }
+
+    /// The MAC address as bytes, if well formed.
+    pub fn mac_bytes(&self) -> Option<[u8; 6]> {
+        parse_mac(&self.mac)
+    }
+}
+
+/// A locally administered unicast MAC with the 52:54:00 prefix.
+pub fn random_mac() -> String {
+    let b = Uuid::new_v4().into_bytes();
+    format!("52:54:00:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2])
+}
+
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<u8> = s
+        .split([':', '-'])
+        .map(|p| u8::from_str_radix(p, 16).ok())
+        .collect::<Option<_>>()?;
+    let mac: [u8; 6] = parts.try_into().ok()?;
+    (mac[0] & 1 == 0).then_some(mac) // not multicast
+}
+
+fn default_network() -> Vec<NetAdapter> {
+    vec![NetAdapter::new_nat()]
+}
+
+/// Video card settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayConfig {
+    /// Video memory in MB (VBE modes need width x height x 4 bytes).
+    pub vram_mb: u32,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        DisplayConfig { vram_mb: 16 }
+    }
+}
+
+/// A device the BIOS can boot from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BootDevice {
+    Cdrom,
+    Disk,
+    Floppy,
+}
+
+fn default_boot_order() -> Vec<BootDevice> {
+    vec![BootDevice::Cdrom, BootDevice::Disk]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +266,16 @@ pub struct VmConfig {
     /// ISO image in the CD/DVD drive (secondary IDE master).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdrom: Option<PathBuf>,
+    #[serde(default = "default_network")]
+    pub network: Vec<NetAdapter>,
+    #[serde(default)]
+    pub display: DisplayConfig,
+    /// USB tablet for an absolute pointer (the PS/2 mouse is always there).
+    #[serde(default = "yes")]
+    pub usb_tablet: bool,
+    /// BIOS boot order.
+    #[serde(default = "default_boot_order")]
+    pub boot_order: Vec<BootDevice>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -140,6 +290,8 @@ impl VmConfig {
     pub const MIN_MEMORY_MB: u32 = 1;
     pub const MAX_MEMORY_MB: u32 = 65536;
     pub const MAX_CPUS: u32 = 64;
+    pub const MIN_VRAM_MB: u32 = 1;
+    pub const MAX_VRAM_MB: u32 = 256;
 
     pub fn new(name: impl Into<String>) -> Self {
         VmConfig {
@@ -153,8 +305,19 @@ impl VmConfig {
             firmware: Firmware::Auto,
             disks: Vec::new(),
             cdrom: None,
+            network: default_network(),
+            display: DisplayConfig::default(),
+            usb_tablet: true,
+            boot_order: default_boot_order(),
             description: String::new(),
             snapshots: Vec::new(),
+        }
+    }
+
+    /// New MAC addresses (for clones, which must not share them).
+    pub fn regenerate_macs(&mut self) {
+        for n in &mut self.network {
+            n.mac = random_mac();
         }
     }
 
@@ -177,9 +340,93 @@ impl VmConfig {
         if slots.windows(2).any(|w| w[0] == w[1]) {
             return Err(crate::Error::Invalid("two disks use the same slot".into()));
         }
-        if slots.iter().any(|&s| s > 1) {
-            return Err(crate::Error::Invalid("disk slot must be 0 or 1".into()));
+        if slots.iter().any(|s| !DISK_SLOTS.contains(s)) {
+            return Err(crate::Error::Invalid(
+                "disk slot must be 0, 1 or 3 (2 is the CD/DVD drive)".into(),
+            ));
+        }
+        if !(Self::MIN_VRAM_MB..=Self::MAX_VRAM_MB).contains(&self.display.vram_mb) {
+            return Err(crate::Error::Invalid(format!(
+                "video memory must be between {} and {} MB",
+                Self::MIN_VRAM_MB,
+                Self::MAX_VRAM_MB
+            )));
+        }
+        if self.network.len() > NetAdapter::MAX {
+            return Err(crate::Error::Invalid(format!(
+                "at most {} network adapters",
+                NetAdapter::MAX
+            )));
+        }
+        for (i, n) in self.network.iter().enumerate() {
+            if n.mac_bytes().is_none() {
+                return Err(crate::Error::Invalid(format!(
+                    "adapter {}: invalid MAC address '{}'",
+                    i + 1,
+                    n.mac
+                )));
+            }
+            let mut ports: Vec<(Protocol, u16)> = n
+                .port_forwards
+                .iter()
+                .map(|f| (f.protocol, f.host_port))
+                .collect();
+            ports.sort_by_key(|&(p, h)| (p as u8, h));
+            if ports.windows(2).any(|w| w[0] == w[1]) {
+                return Err(crate::Error::Invalid(format!(
+                    "adapter {}: a host port is forwarded twice",
+                    i + 1
+                )));
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_get_defaults_and_round_trip() {
+        let old = "uuid = \"277a0114-6db5-46dc-a751-fe4bb5f09ea1\"\nname = \"x\"\nmemory_mb = 64\ncpus = 1\n";
+        let cfg: VmConfig = toml::from_str(old).unwrap();
+        assert_eq!(cfg.network.len(), 1);
+        assert!(cfg.network[0].mac_bytes().is_some());
+        assert_eq!(cfg.display.vram_mb, 16);
+        assert!(cfg.usb_tablet);
+        assert_eq!(cfg.boot_order, vec![BootDevice::Cdrom, BootDevice::Disk]);
+        cfg.validate().unwrap();
+        let back: VmConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn validation() {
+        let mut cfg = VmConfig::new("x");
+        cfg.network[0].mac = "01:00:00:00:00:00".into();
+        assert!(cfg.validate().is_err(), "multicast MAC");
+        cfg.network[0].mac = "52:54:00:aa:bb:cc".into();
+        cfg.network[0].port_forwards = vec![
+            PortForward {
+                protocol: Protocol::Tcp,
+                host_port: 2222,
+                guest_port: 22,
+            },
+            PortForward {
+                protocol: Protocol::Udp,
+                host_port: 2222,
+                guest_port: 22,
+            },
+        ];
+        cfg.validate().unwrap();
+        cfg.network[0].port_forwards[1].protocol = Protocol::Tcp;
+        assert!(cfg.validate().is_err(), "same host port twice");
+        cfg.network[0].port_forwards.clear();
+        cfg.disks.push(DiskAttachment {
+            slot: 2,
+            path: "a.img".into(),
+        });
+        assert!(cfg.validate().is_err(), "slot 2 is the CD");
     }
 }

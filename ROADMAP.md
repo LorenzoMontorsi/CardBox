@@ -61,7 +61,12 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 5. ⏳ Finestra bancata VBE, modi CGA 4-6, scorciatoie (tasto host), cattura del mouse per il PS/2
 
 ## Fase 4: VirtualBox completo ⏳
-- Più vCPU (SMP), rete (NAT, e1000/virtio-net), audio
+1. ✅ Impostazioni per ogni macchina, come in VirtualBox (manager e CLI): generale,
+   sistema (RAM, CPU, accelerazione, firmware, ordine di avvio), schermo (VRAM),
+   archiviazione (dischi su 3 posizioni IDE: scegli, crea, rimuovi; ISO), rete
+   (4 schede, NAT/non connessa, MAC, inoltro delle porte), USB (tablet), porta seriale
+2. ⏳ Scheda di rete Intel e1000 (82540EM) e NAT in modalità utente (DHCP, DNS, TCP, UDP, inoltro delle porte)
+- Più vCPU (SMP), virtio-net, audio
 - Controller AHCI/virtio-blk, dischi più veloci
 - Snapshot "a caldo" (stato della RAM e dei dispositivi)
 - UEFI (OVMF)

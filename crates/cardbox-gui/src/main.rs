@@ -8,9 +8,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod settings;
+
 use anyhow::{bail, Context, Result};
+use cardbox_core::config::slot_name;
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{Accel, DiskAttachment, Firmware, VmConfig, VmManager};
+use cardbox_core::{Accel, DiskAttachment, NetAttachment, VmConfig, VmManager};
 use slint::{
     ComponentHandle, ModelRc, SharedString, StandardListViewItem, Timer, TimerMode, VecModel,
 };
@@ -65,6 +68,8 @@ struct State {
     running: HashMap<String, RunningVm>,
     consoles: HashMap<String, Arc<Mutex<Console>>>,
     shown_console: Option<String>,
+    /// The settings page's copy of the selected machine.
+    draft: Option<settings::Draft>,
 }
 
 /// The VM window program, next to this executable.
@@ -81,22 +86,6 @@ fn vm_path() -> Result<PathBuf> {
         );
     }
     Ok(path)
-}
-
-fn accel_index(a: Accel) -> i32 {
-    match a {
-        Accel::Auto => 0,
-        Accel::Hw => 1,
-        Accel::Interp => 2,
-    }
-}
-
-fn accel_from_index(i: i32) -> Accel {
-    match i {
-        1 => Accel::Hw,
-        2 => Accel::Interp,
-        _ => Accel::Auto,
-    }
 }
 
 fn accel_label(a: Accel) -> &'static str {
@@ -134,11 +123,7 @@ impl State {
                 .iter()
                 .map(|d| {
                     let path = self.manager.resolve_disk(cfg, &d.path);
-                    let slot = if d.slot == 0 {
-                        "Primario master"
-                    } else {
-                        "Primario slave"
-                    };
+                    let slot = slot_name(d.slot);
                     match disk::open_disk(&path, true) {
                         Ok(img) => format!(
                             "{slot}: {} ({}, {} virtuali, {} usati)",
@@ -152,6 +137,39 @@ impl State {
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+        };
+        let disks = match &cfg.cdrom {
+            Some(iso) => {
+                let cd = format!(
+                    "{}: {}",
+                    slot_name(2),
+                    iso.file_name().unwrap_or_default().to_string_lossy()
+                );
+                if cfg.disks.is_empty() {
+                    cd
+                } else {
+                    format!("{disks}\n{cd}")
+                }
+            }
+            None => disks,
+        };
+        let network = cfg
+            .network
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.enabled)
+            .map(|(i, n)| {
+                let att = match n.attachment {
+                    NetAttachment::Nat => "NAT",
+                    NetAttachment::None => "non connessa",
+                };
+                format!("Scheda {}: Intel PRO/1000 MT ({att}, {})", i + 1, n.mac)
+            })
+            .collect::<Vec<_>>();
+        let network = if network.is_empty() {
+            "disabilitata".to_string()
+        } else {
+            network.join("\n")
         };
         let backend = self
             .consoles
@@ -170,6 +188,14 @@ impl State {
             accel: accel_label(cfg.accel).into(),
             backend: backend.into(),
             disks: disks.into(),
+            network: network.into(),
+            vram: cfg.display.vram_mb as i32,
+            usb: if cfg.usb_tablet {
+                "tablet USB"
+            } else {
+                "nessun dispositivo"
+            }
+            .into(),
             description: cfg.description.as_str().into(),
             folder: self.manager.vm_dir(&cfg.name).display().to_string().into(),
             snapshots: cfg.snapshots.len() as i32,
@@ -211,6 +237,9 @@ impl State {
             self.on_selected(ui);
         } else {
             self.fill_snapshots(ui);
+            // A machine that started or stopped locks or unlocks its settings.
+            let locked = self.selected(ui).is_some_and(|c| self.is_running(&c.name));
+            ui.global::<Settings>().set_locked(locked);
         }
     }
 
@@ -241,23 +270,9 @@ impl State {
             ui.set_console_text("".into());
             return;
         };
-        ui.set_edit_memory(cfg.memory_mb as i32);
-        ui.set_edit_cpus(cfg.cpus as i32);
-        ui.set_edit_accel(accel_index(cfg.accel));
-        ui.set_edit_os(cfg.os_type.as_str().into());
-        ui.set_edit_firmware(match cfg.firmware {
-            Firmware::Auto => 0,
-            Firmware::Bios => 1,
-            Firmware::Direct => 2,
-        });
-        ui.set_edit_cdrom(
-            cfg.cdrom
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-                .into(),
-        );
-        ui.set_edit_description(cfg.description.as_str().into());
+        let draft = settings::Draft::new(&cfg);
+        settings::load(ui, &self.manager, &draft, self.is_running(&cfg.name));
+        self.draft = Some(draft);
         self.fill_snapshots(ui);
         let console = self.console(&cfg.name);
         let mut c = console.lock().unwrap();
@@ -450,6 +465,7 @@ fn main() -> Result<()> {
         running: HashMap::new(),
         consoles: HashMap::new(),
         shown_console: None,
+        draft: None,
     }));
     state.borrow_mut().reload(&ui, None);
     status(
@@ -539,36 +555,162 @@ fn main() -> Result<()> {
         report(&ui, r.map(|n| format!("Clone '{n}' creato.")));
     });
 
-    handler!(on_save_settings, |st, ui, i: i32| {
-        let r = st.selected_index(i).and_then(|mut cfg| {
-            if st.is_running(&cfg.name) {
+    // ---- settings page ---------------------------------------------------
+    macro_rules! settings_handler {
+        ($setter:ident, |$st:ident, $ui:ident $(, $arg:ident : $ty:ty)*| $body:block) => {{
+            let state = state.clone();
+            let weak = weak.clone();
+            ui.global::<Settings>().$setter(move |$($arg: $ty),*| {
+                let Some($ui) = weak.upgrade() else { return };
+                let mut guard = state.borrow_mut();
+                let $st = &mut *guard;
+                $body
+            });
+        }};
+    }
+    /// Runs an edit on the draft, then refreshes the lists.
+    macro_rules! edit {
+        ($st:ident, $ui:ident, |$d:ident| $body:expr) => {{
+            let r: Result<()> = match $st.draft.as_mut() {
+                Some($d) => $body,
+                None => Ok(()),
+            };
+            match r {
+                Ok(()) => {
+                    if let Some(d) = &$st.draft {
+                        settings::refresh(&$ui, &$st.manager, d);
+                    }
+                    settings::mark_dirty(&$ui);
+                }
+                Err(e) => report(&$ui, Err(e)),
+            }
+        }};
+    }
+
+    settings_handler!(on_changed, |_st, ui| {
+        settings::mark_dirty(&ui);
+    });
+    settings_handler!(on_boot_move, |st, ui, i: i32, delta: i32| {
+        edit!(st, ui, |d| {
+            settings::boot_move(d, i as usize, delta);
+            Ok(())
+        });
+    });
+    settings_handler!(on_boot_toggle, |st, ui, i: i32, on: bool| {
+        edit!(st, ui, |d| {
+            settings::boot_toggle(d, i as usize, on);
+            Ok(())
+        });
+    });
+    settings_handler!(on_storage_choose, |st, ui, slot: i32| {
+        let manager = &st.manager;
+        let mut picked = false;
+        edit!(st, ui, |d| settings::storage_choose(d, manager, slot as u8)
+            .map(|p| picked = p));
+        let _ = picked;
+    });
+    settings_handler!(on_storage_new, |st, ui, slot: i32, size_mb: i32| {
+        let manager = &st.manager;
+        let mut created = String::new();
+        edit!(st, ui, |d| settings::storage_new(
+            d,
+            manager,
+            slot as u8,
+            size_mb.max(1) as u64
+        )
+        .map(|f| created = f));
+        if !created.is_empty() {
+            status(
+                &ui,
+                &format!("Disco {created} creato: premi «Salva» per collegarlo."),
+                false,
+            );
+        }
+    });
+    settings_handler!(on_storage_remove, |st, ui, slot: i32| {
+        edit!(st, ui, |d| {
+            settings::storage_remove(d, slot as u8);
+            Ok(())
+        });
+    });
+    settings_handler!(on_net_enabled, |st, ui, i: i32, on: bool| {
+        edit!(st, ui, |d| {
+            if let Some(n) = d.cfg.network.get_mut(i as usize) {
+                n.enabled = on;
+            }
+            Ok(())
+        });
+    });
+    settings_handler!(on_net_attachment, |st, ui, i: i32, a: i32| {
+        edit!(st, ui, |d| {
+            if let Some(n) = d.cfg.network.get_mut(i as usize) {
+                n.attachment = if a == 1 {
+                    NetAttachment::None
+                } else {
+                    NetAttachment::Nat
+                };
+            }
+            Ok(())
+        });
+    });
+    settings_handler!(on_net_mac, |st, ui, i: i32, mac: SharedString| {
+        // Typed text: no refresh, which would move the cursor.
+        if let Some(n) = st
+            .draft
+            .as_mut()
+            .and_then(|d| d.cfg.network.get_mut(i as usize))
+        {
+            n.mac = mac.to_string();
+        }
+        settings::mark_dirty(&ui);
+    });
+    settings_handler!(on_net_new_mac, |st, ui, i: i32| {
+        edit!(st, ui, |d| {
+            if let Some(n) = d.cfg.network.get_mut(i as usize) {
+                n.mac = cardbox_core::config::random_mac();
+            }
+            Ok(())
+        });
+    });
+    settings_handler!(
+        on_net_add_forward,
+        |st, ui, i: i32, proto: i32, host: i32, guest: i32| {
+            edit!(st, ui, |d| settings::net_forward(
+                d, i as usize, proto, host, guest
+            ));
+        }
+    );
+    settings_handler!(on_net_remove_forward, |st, ui, i: i32, k: i32| {
+        edit!(st, ui, |d| {
+            if let Some(n) = d.cfg.network.get_mut(i as usize) {
+                if (k as usize) < n.port_forwards.len() {
+                    n.port_forwards.remove(k as usize);
+                }
+            }
+            Ok(())
+        });
+    });
+    settings_handler!(on_save, |st, ui| {
+        let r = (|| {
+            let d = st.draft.as_ref().context("nessuna macchina selezionata")?;
+            if st.is_running(&d.cfg.name) {
                 bail!("spegni la macchina prima di modificarla");
             }
-            cfg.memory_mb = ui.get_edit_memory().max(1) as u32;
-            cfg.cpus = ui.get_edit_cpus().max(1) as u32;
-            cfg.accel = accel_from_index(ui.get_edit_accel());
-            cfg.os_type = ui.get_edit_os().trim().to_string();
-            cfg.firmware = match ui.get_edit_firmware() {
-                1 => Firmware::Bios,
-                2 => Firmware::Direct,
-                _ => Firmware::Auto,
-            };
-            let iso = ui.get_edit_cdrom().trim().trim_matches('"').to_string();
-            cfg.cdrom = if iso.is_empty() {
-                None
-            } else {
-                let path = PathBuf::from(&iso);
-                if !path.is_file() {
-                    bail!("file ISO non trovato: {iso}");
-                }
-                Some(path)
-            };
-            cfg.description = ui.get_edit_description().trim().to_string();
+            let cfg = settings::collect(&ui, d)?;
             st.manager.save(&cfg)?;
+            if let Some(d) = st.draft.as_mut() {
+                d.commit(&st.manager, &cfg);
+            }
             Ok(cfg.name)
-        });
-        st.reload(&ui, None);
+        })();
+        if let Ok(name) = &r {
+            st.reload(&ui, Some(name));
+        }
         report(&ui, r.map(|n| format!("Impostazioni di '{n}' salvate.")));
+    });
+    settings_handler!(on_revert, |st, ui| {
+        st.on_selected(&ui);
+        status(&ui, "Modifiche annullate.", false);
     });
 
     handler!(on_take_snapshot, |st, ui, i: i32, name: SharedString| {

@@ -20,6 +20,7 @@ pub mod demo;
 pub mod devices;
 pub mod error;
 pub mod firmware;
+pub mod host;
 pub mod machine;
 pub mod memory;
 

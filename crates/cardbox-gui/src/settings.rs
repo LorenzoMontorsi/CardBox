@@ -1,0 +1,415 @@
+//! The settings page: a draft copy of the selected machine's configuration
+//! that the page edits and "Salva" writes back.
+
+use crate::{AppWindow, BootItem, DiskSlot, NetItem, Settings};
+use anyhow::{bail, Context, Result};
+use cardbox_core::config::{slot_name, DISK_SLOTS};
+use cardbox_core::disk::{self, DiskFormat};
+use cardbox_core::{
+    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, PortForward, Protocol,
+    SerialMode, VmConfig, VmManager,
+};
+use slint::{ComponentHandle, ModelRc, SharedString, StandardListViewItem, VecModel};
+use std::path::{Path, PathBuf};
+
+/// Video memory choices of the page, in MB.
+const VRAM_CHOICES: [u32; 7] = [4, 8, 16, 32, 64, 128, 256];
+/// Devices the BIOS can boot from (no floppy controller).
+const BOOT_DEVICES: [BootDevice; 2] = [BootDevice::Cdrom, BootDevice::Disk];
+
+pub struct Draft {
+    pub cfg: VmConfig,
+    /// Every boot device in order, with whether it is enabled.
+    boot: Vec<(BootDevice, bool)>,
+    /// Disks made with "Nuovo…" and not saved yet: deleted if the draft
+    /// is dropped unsaved, so that cancelling leaves no stray files.
+    created: Vec<PathBuf>,
+}
+
+impl Draft {
+    /// The draft was saved as `saved`: keep the new disks it uses.
+    pub fn commit(&mut self, m: &VmManager, saved: &VmConfig) {
+        let used: Vec<PathBuf> = saved
+            .disks
+            .iter()
+            .map(|a| m.resolve_disk(saved, &a.path))
+            .collect();
+        self.created.retain(|p| !used.contains(p));
+        self.discard_created();
+    }
+
+    fn discard_created(&mut self) {
+        for p in self.created.drain(..) {
+            if let Err(e) = std::fs::remove_file(&p) {
+                log::warn!("cannot remove {}: {e}", p.display());
+            }
+        }
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.discard_created();
+    }
+}
+
+impl Draft {
+    pub fn new(cfg: &VmConfig) -> Self {
+        let mut cfg = cfg.clone();
+        while cfg.network.len() < NetAdapter::MAX {
+            let mut n = NetAdapter::new_nat();
+            n.enabled = false;
+            cfg.network.push(n);
+        }
+        let mut boot: Vec<(BootDevice, bool)> = cfg.boot_order.iter().map(|&d| (d, true)).collect();
+        for d in BOOT_DEVICES {
+            if !boot.iter().any(|(b, _)| *b == d) {
+                boot.push((d, false));
+            }
+        }
+        boot.retain(|(d, _)| BOOT_DEVICES.contains(d));
+        Draft {
+            cfg,
+            boot,
+            created: Vec::new(),
+        }
+    }
+}
+
+fn boot_name(d: BootDevice) -> &'static str {
+    match d {
+        BootDevice::Cdrom => "CD/DVD",
+        BootDevice::Disk => "Disco fisso",
+        BootDevice::Floppy => "Floppy",
+    }
+}
+
+fn human(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.0} MB")
+    }
+}
+
+/// Fills the whole page from a draft (after selecting a machine).
+pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
+    let s = ui.global::<Settings>();
+    let c = &d.cfg;
+    s.set_name(c.name.as_str().into());
+    s.set_os(c.os_type.as_str().into());
+    s.set_description(c.description.as_str().into());
+    s.set_host_memory(cardbox_vmm::host::memory_mb().unwrap_or(8192) as i32);
+    s.set_host_cpus(cardbox_vmm::host::cpus() as i32);
+    s.set_memory(c.memory_mb as i32);
+    s.set_cpus(c.cpus as i32);
+    s.set_accel(match c.accel {
+        Accel::Auto => 0,
+        Accel::Hw => 1,
+        Accel::Interp => 2,
+    });
+    s.set_firmware(match c.firmware {
+        Firmware::Auto => 0,
+        Firmware::Bios => 1,
+        Firmware::Direct => 2,
+    });
+    let vram = VRAM_CHOICES
+        .iter()
+        .position(|&v| v >= c.display.vram_mb)
+        .unwrap_or(VRAM_CHOICES.len() - 1);
+    s.set_vram_index(vram as i32);
+    s.set_usb_tablet(c.usb_tablet);
+    let (mode, path) = match &c.serial {
+        SerialMode::Console => (0, String::new()),
+        SerialMode::File(p) => (1, p.display().to_string()),
+        SerialMode::Disconnected => (2, String::new()),
+    };
+    s.set_serial_mode(mode);
+    s.set_serial_path(path.into());
+    s.set_locked(locked);
+    s.set_dirty(false);
+    refresh(ui, m, d);
+}
+
+/// Refreshes the lists (storage, boot order, adapters) after an edit.
+pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
+    let s = ui.global::<Settings>();
+    let c = &d.cfg;
+    let mut slots = Vec::new();
+    for slot in [0u8, 1, 2, 3] {
+        let cdrom = slot == 2;
+        let path = if cdrom {
+            c.cdrom.clone()
+        } else {
+            c.disks
+                .iter()
+                .find(|a| a.slot == slot)
+                .map(|a| a.path.clone())
+        };
+        let (image, detail) = match &path {
+            None => (String::new(), String::new()),
+            Some(p) if cdrom => (
+                file_name(p),
+                std::fs::metadata(p)
+                    .map(|md| format!("{} · {}", human(md.len()), p.display()))
+                    .unwrap_or_else(|_| format!("file non trovato: {}", p.display())),
+            ),
+            Some(p) => {
+                let full = m.resolve_disk(c, p);
+                let detail = match disk::open_disk(&full, true) {
+                    Ok(img) => format!(
+                        "{} · {} virtuali, {} usati · {}",
+                        img.format(),
+                        human(img.sector_count() * disk::SECTOR_SIZE as u64),
+                        human(img.allocated_bytes()),
+                        full.display()
+                    ),
+                    Err(e) => format!("non disponibile: {e}"),
+                };
+                (file_name(p), detail)
+            }
+        };
+        slots.push(DiskSlot {
+            slot: slot as i32,
+            position: slot_name(slot).into(),
+            empty: path.is_none(),
+            image: image.into(),
+            detail: detail.into(),
+            cdrom,
+        });
+    }
+    s.set_slots(ModelRc::new(VecModel::from(slots)));
+
+    let boot: Vec<BootItem> = d
+        .boot
+        .iter()
+        .map(|&(dev, on)| BootItem {
+            name: boot_name(dev).into(),
+            enabled: on,
+        })
+        .collect();
+    s.set_boot(ModelRc::new(VecModel::from(boot)));
+
+    let adapters: Vec<NetItem> = c
+        .network
+        .iter()
+        .map(|n| {
+            let fwd: Vec<StandardListViewItem> = n
+                .port_forwards
+                .iter()
+                .map(|f| {
+                    let p = match f.protocol {
+                        Protocol::Tcp => "TCP",
+                        Protocol::Udp => "UDP",
+                    };
+                    StandardListViewItem::from(SharedString::from(format!(
+                        "{p}   host {}  →  guest {}",
+                        f.host_port, f.guest_port
+                    )))
+                })
+                .collect();
+            NetItem {
+                enabled: n.enabled,
+                attachment: match n.attachment {
+                    NetAttachment::Nat => 0,
+                    NetAttachment::None => 1,
+                },
+                model: 0,
+                mac: n.mac.as_str().into(),
+                forwards: ModelRc::new(VecModel::from(fwd)),
+            }
+        })
+        .collect();
+    s.set_adapters(ModelRc::new(VecModel::from(adapters)));
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+pub fn mark_dirty(ui: &AppWindow) {
+    ui.global::<Settings>().set_dirty(true);
+}
+
+pub fn boot_move(d: &mut Draft, i: usize, delta: i32) {
+    let j = i as i32 + delta;
+    if j >= 0 && (j as usize) < d.boot.len() && i < d.boot.len() {
+        d.boot.swap(i, j as usize);
+    }
+}
+
+pub fn boot_toggle(d: &mut Draft, i: usize, on: bool) {
+    if let Some(b) = d.boot.get_mut(i) {
+        b.1 = on;
+    }
+}
+
+/// "Scegli…": an existing disk image or ISO through the system's dialog.
+pub fn storage_choose(d: &mut Draft, m: &VmManager, slot: u8) -> Result<bool> {
+    let dir = m.vm_dir(&d.cfg.name);
+    if slot == 2 {
+        let Some(iso) = rfd::FileDialog::new()
+            .set_title("Scegli un'immagine ISO")
+            .add_filter("Immagini CD/DVD", &["iso"])
+            .add_filter("Tutti i file", &["*"])
+            .pick_file()
+        else {
+            return Ok(false);
+        };
+        d.cfg.cdrom = Some(iso);
+        return Ok(true);
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Scegli un disco virtuale")
+        .set_directory(&dir)
+        .add_filter("Dischi virtuali", &["cbd", "img", "raw"])
+        .add_filter("Tutti i file", &["*"])
+        .pick_file()
+    else {
+        return Ok(false);
+    };
+    disk::open_disk(&path, true)
+        .with_context(|| format!("{} non è un disco valido", path.display()))?;
+    if d.cfg
+        .disks
+        .iter()
+        .any(|a| a.slot != slot && m.resolve_disk(&d.cfg, &a.path) == path)
+    {
+        bail!("questo disco è già collegato a un'altra posizione");
+    }
+    attach(d, slot, relative_to(&path, &dir));
+    Ok(true)
+}
+
+/// "Nuovo…": a new dynamic disk in the machine folder.
+pub fn storage_new(d: &mut Draft, m: &VmManager, slot: u8, size_mb: u64) -> Result<String> {
+    if !DISK_SLOTS.contains(&slot) {
+        bail!("posizione non valida");
+    }
+    let dir = m.vm_dir(&d.cfg.name);
+    let mut n = 1;
+    let file = loop {
+        let name = if n == 1 {
+            format!("{}.cbd", d.cfg.name)
+        } else {
+            format!("{}-{n}.cbd", d.cfg.name)
+        };
+        if !dir.join(&name).exists() {
+            break name;
+        }
+        n += 1;
+    };
+    disk::create_disk(&dir.join(&file), size_mb * 1024 * 1024, DiskFormat::Cbd)?;
+    d.created.push(dir.join(&file));
+    attach(d, slot, PathBuf::from(&file));
+    Ok(file)
+}
+
+pub fn storage_remove(d: &mut Draft, slot: u8) {
+    if slot == 2 {
+        d.cfg.cdrom = None;
+    } else {
+        d.cfg.disks.retain(|a| a.slot != slot);
+    }
+}
+
+fn attach(d: &mut Draft, slot: u8, path: PathBuf) {
+    d.cfg.disks.retain(|a| a.slot != slot);
+    d.cfg.disks.push(DiskAttachment { slot, path });
+    d.cfg.disks.sort_by_key(|a| a.slot);
+}
+
+/// Paths inside the machine folder are stored relative to it, so that the
+/// folder can be moved.
+fn relative_to(path: &Path, dir: &Path) -> PathBuf {
+    path.strip_prefix(dir)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn net_forward(d: &mut Draft, i: usize, proto: i32, host: i32, guest: i32) -> Result<()> {
+    let n = d.cfg.network.get_mut(i).context("scheda non valida")?;
+    let protocol = if proto == 1 {
+        Protocol::Udp
+    } else {
+        Protocol::Tcp
+    };
+    let host_port = u16::try_from(host).context("porta non valida")?;
+    if n.port_forwards
+        .iter()
+        .any(|f| f.protocol == protocol && f.host_port == host_port)
+    {
+        bail!("la porta {host_port} dell'host è già inoltrata");
+    }
+    n.port_forwards.push(PortForward {
+        protocol,
+        host_port,
+        guest_port: u16::try_from(guest).context("porta non valida")?,
+    });
+    Ok(())
+}
+
+/// Reads the page into the draft and returns the configuration to save.
+pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
+    let s = ui.global::<Settings>();
+    let mut c = d.cfg.clone();
+    c.os_type = s.get_os().trim().to_string();
+    c.description = s.get_description().trim().to_string();
+    c.memory_mb = s.get_memory().max(1) as u32;
+    c.cpus = s.get_cpus().max(1) as u32;
+    c.accel = match s.get_accel() {
+        1 => Accel::Hw,
+        2 => Accel::Interp,
+        _ => Accel::Auto,
+    };
+    c.firmware = match s.get_firmware() {
+        1 => Firmware::Bios,
+        2 => Firmware::Direct,
+        _ => Firmware::Auto,
+    };
+    c.display.vram_mb =
+        VRAM_CHOICES[(s.get_vram_index().max(0) as usize).min(VRAM_CHOICES.len() - 1)];
+    c.usb_tablet = s.get_usb_tablet();
+    c.serial = match s.get_serial_mode() {
+        1 => {
+            let p = s.get_serial_path().trim().trim_matches('"').to_string();
+            if p.is_empty() {
+                bail!("indica il file per la porta seriale");
+            }
+            SerialMode::File(p.into())
+        }
+        2 => SerialMode::Disconnected,
+        _ => SerialMode::Console,
+    };
+    c.boot_order = d
+        .boot
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(dev, _)| *dev)
+        .collect();
+    if c.boot_order.is_empty() {
+        bail!("abilita almeno un dispositivo di avvio");
+    }
+    // Trailing disabled adapters are not worth storing.
+    while c
+        .network
+        .last()
+        .is_some_and(|n| !n.enabled && n.port_forwards.is_empty())
+        && c.network.len() > 1
+    {
+        c.network.pop();
+    }
+    for n in &mut c.network {
+        n.mac = n.mac.trim().to_ascii_lowercase();
+    }
+    if let Some(iso) = &c.cdrom {
+        if !iso.is_file() {
+            bail!("file ISO non trovato: {}", iso.display());
+        }
+    }
+    c.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(c)
+}

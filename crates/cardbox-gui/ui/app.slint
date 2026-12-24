@@ -2,7 +2,9 @@
 
 import { Button, LineEdit, SpinBox, CheckBox, ComboBox, StandardListView, ScrollView,
          TabWidget, GroupBox, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { SettingsPanel, Settings, DiskSlot, BootItem, NetItem } from "settings.slint";
 export { VmWindow } from "vm.slint";
+export { Settings, DiskSlot, BootItem, NetItem }
 
 export struct VmItem {
     name: string,
@@ -15,6 +17,9 @@ export struct VmItem {
     accel: string,
     backend: string,
     disks: string,
+    network: string,
+    vram: int,
+    usb: string,
     description: string,
     folder: string,
     snapshots: int,
@@ -116,14 +121,8 @@ export component AppWindow inherits Window {
     in property <bool> status-error;
     in property <string> host-info;
 
-    // Settings form (filled from Rust when the selection changes).
-    in-out property <int> edit-memory: 64;
-    in-out property <int> edit-cpus: 1;
-    in-out property <int> edit-accel: 0;
-    in-out property <string> edit-os;
-    in-out property <int> edit-firmware;
-    in-out property <string> edit-cdrom;
-    in-out property <string> edit-description;
+    // Details tab, settings, snapshots, console.
+    in-out property <int> tab: 0;
 
     // Dialogs.
     in-out property <bool> show-new;
@@ -136,7 +135,6 @@ export component AppWindow inherits Window {
     callback stop-vm(int);
     callback delete-vm(int);
     callback clone-vm(int, string);
-    callback save-settings(int);
     callback take-snapshot(int, string);
     callback restore-snapshot(int, int);
     callback delete-snapshot(int, int);
@@ -172,6 +170,14 @@ export component AppWindow inherits Window {
                     tint: #c0392b;
                     enabled: has-selection && current.running;
                     clicked => { root.stop-vm(root.selected); }
+                }
+                ToolButton {
+                    icon: "M12 8.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M4.9 4.9l2.1 2.1 M17 17l2.1 2.1 M4.9 19.1l2.1-2.1 M17 7l2.1-2.1";
+                    outline: true;
+                    label: "Impostazioni";
+                    tint: #5b6b82;
+                    enabled: has-selection;
+                    clicked => { root.tab = 1; }
                 }
                 ToolButton {
                     icon: "M9 9h11v11H9z M5 15V4h11";
@@ -293,6 +299,7 @@ export component AppWindow inherits Window {
                     font-size: 16px;
                 }
                 if root.has-selection: TabWidget {
+                    current-index <=> root.tab;
                     Tab {
                         title: "Dettagli";
                         ScrollView {
@@ -324,8 +331,20 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 GroupBox {
+                                    title: "Schermo";
+                                    InfoRow { label: "Memoria video"; value: root.current.vram + " MB (VGA Bochs/QEMU, VBE)"; }
+                                }
+                                GroupBox {
                                     title: "Archiviazione (controller IDE)";
-                                    InfoRow { label: "Dischi"; value: root.current.disks; }
+                                    InfoRow { label: "Dispositivi"; value: root.current.disks; }
+                                }
+                                GroupBox {
+                                    title: "Rete";
+                                    InfoRow { label: "Schede"; value: root.current.network; }
+                                }
+                                GroupBox {
+                                    title: "USB";
+                                    InfoRow { label: "Dispositivi"; value: root.current.usb; }
                                 }
                                 GroupBox {
                                     title: "Altro";
@@ -340,82 +359,7 @@ export component AppWindow inherits Window {
                     }
                     Tab {
                         title: "Impostazioni";
-                        VerticalBox {
-                            alignment: start;
-                            if root.current.running: Text {
-                                text: "La macchina è in esecuzione: spegnila per modificare le impostazioni.";
-                                color: #c0392b;
-                                wrap: word-wrap;
-                            }
-                            GridLayout {
-                                spacing: 10px;
-                                Row {
-                                    Text { text: "Memoria (MB)"; vertical-alignment: center; }
-                                    SpinBox {
-                                        minimum: 1;
-                                        maximum: 65536;
-                                        value <=> root.edit-memory;
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                                Row {
-                                    Text { text: "Processori"; vertical-alignment: center; }
-                                    SpinBox {
-                                        minimum: 1;
-                                        maximum: 64;
-                                        value <=> root.edit-cpus;
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                                Row {
-                                    Text { text: "Accelerazione"; vertical-alignment: center; }
-                                    ComboBox {
-                                        model: ["Automatica", "Solo hardware (WHP/KVM)", "Interprete software"];
-                                        current-index <=> root.edit-accel;
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                                Row {
-                                    Text { text: "Firmware"; vertical-alignment: center; }
-                                    ComboBox {
-                                        model: ["Automatico", "BIOS (SeaBIOS)", "Avvio diretto dal disco"];
-                                        current-index <=> root.edit-firmware;
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                                Row {
-                                    Text { text: "CD/DVD (file ISO)"; vertical-alignment: center; }
-                                    LineEdit {
-                                        text <=> root.edit-cdrom;
-                                        placeholder-text: "vuoto: nessun disco";
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                                Row {
-                                    Text { text: "Sistema operativo"; vertical-alignment: center; }
-                                    LineEdit {
-                                        text <=> root.edit-os;
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                                Row {
-                                    Text { text: "Descrizione"; vertical-alignment: center; }
-                                    LineEdit {
-                                        text <=> root.edit-description;
-                                        enabled: !root.current.running;
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                alignment: end;
-                                Button {
-                                    text: "Salva impostazioni";
-                                    primary: true;
-                                    enabled: !root.current.running;
-                                    clicked => { root.save-settings(root.selected); }
-                                }
-                            }
-                        }
+                        SettingsPanel { }
                     }
                     Tab {
                         title: "Snapshot";

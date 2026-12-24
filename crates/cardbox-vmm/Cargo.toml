@@ -9,12 +9,15 @@ log = "0.4.35"
 thiserror = "2.0.24"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.101.0", features = ["Win32_System_Hypervisor", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Media"] }
+windows = { version = "0.101.0", features = ["Win32_System_Hypervisor", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Media", "Win32_System_SystemInformation"] }
 
 # KVM on 64-bit x86 Linux only; 32-bit hosts use the interpreter.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 kvm-bindings = "0.14.2"
 kvm-ioctls = "0.25.1"
+libc = "0.2.192"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.192"
 
 [dev-dependencies]

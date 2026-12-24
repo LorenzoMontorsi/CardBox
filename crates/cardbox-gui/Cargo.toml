@@ -10,6 +10,8 @@ anyhow = "1.0.105"
 cardbox-core.workspace = true
 cardbox-vmm.workspace = true
 env_logger = "0.11.13"
+log = "0.4.35"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 slint = "1.19.1"
 
 [build-dependencies]

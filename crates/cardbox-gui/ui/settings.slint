@@ -1,0 +1,571 @@
+// CardBox Manager: per-machine settings, organised like VirtualBox
+// (General, System, Display, Storage, Network, USB, Serial port).
+// The state lives in the `Settings` global, filled and read by Rust.
+
+import { Button, LineEdit, SpinBox, Slider, CheckBox, ComboBox, StandardListView,
+         ScrollView, GroupBox, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct DiskSlot {
+    slot: int,
+    position: string,
+    image: string,
+    detail: string,
+    cdrom: bool,
+    empty: bool,
+}
+
+export struct BootItem {
+    name: string,
+    enabled: bool,
+}
+
+export struct NetItem {
+    enabled: bool,
+    attachment: int,
+    model: int,
+    mac: string,
+    forwards: [StandardListViewItem],
+}
+
+export global Settings {
+    // General
+    in-out property <string> name;
+    in-out property <string> os;
+    in-out property <string> description;
+    // System
+    in-out property <int> memory: 64;
+    in property <int> host-memory: 8192;
+    in-out property <int> cpus: 1;
+    in property <int> host-cpus: 4;
+    in-out property <int> accel;
+    in-out property <int> firmware;
+    in property <[BootItem]> boot;
+    // Display
+    in-out property <int> vram-index: 2;
+    // Storage
+    in property <[DiskSlot]> slots;
+    // Network
+    in property <[NetItem]> adapters;
+    // USB
+    in-out property <bool> usb-tablet: true;
+    // Serial port
+    in-out property <int> serial-mode;
+    in-out property <string> serial-path;
+    // Unsaved changes / machine running.
+    in property <bool> dirty;
+    in property <bool> locked;
+
+    callback changed();
+    callback boot-move(int, int);
+    callback boot-toggle(int, bool);
+    callback storage-choose(int);
+    callback storage-new(int, int);
+    callback storage-remove(int);
+    callback net-enabled(int, bool);
+    callback net-attachment(int, int);
+    callback net-mac(int, string);
+    callback net-new-mac(int);
+    callback net-add-forward(int, int, int, int);
+    callback net-remove-forward(int, int);
+    callback save();
+    callback revert();
+}
+
+component Label inherits Text {
+    vertical-alignment: center;
+    min-width: 150px;
+    color: Palette.foreground.with-alpha(0.85);
+}
+
+component Hint inherits Text {
+    font-size: 11px;
+    wrap: word-wrap;
+    color: Palette.foreground.with-alpha(0.6);
+}
+
+component Category inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> active;
+    callback clicked;
+    height: 38px;
+    border-radius: 6px;
+    background: active ? Palette.selection-background : ta.has-hover ? Palette.selection-background.with-alpha(0.25) : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            // SVG path in a 24x24 box, as the toolbar icons.
+            Path {
+                width: 18px;
+                height: 18px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                fill: transparent;
+                stroke: root.active ? Palette.selection-foreground : Palette.accent-background;
+                stroke-width: 2px;
+            }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-size: 13px;
+            color: root.active ? Palette.selection-foreground : Palette.foreground;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsPanel inherits Rectangle {
+    property <int> page: 0;
+    property <int> net-index: 0;
+    property <int> new-disk-slot: -1;
+
+    HorizontalLayout {
+        spacing: 10px;
+        // ---- categories ---------------------------------------------------
+        VerticalLayout {
+            width: 190px;
+            spacing: 2px;
+            alignment: start;
+            Category { icon: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z M12 10.5v6 M12 7v1.5"; text: "Generale"; active: page == 0; clicked => { page = 0; } }
+            Category { icon: "M7 7h10v10H7z M10 3v4 M14 3v4 M10 17v4 M14 17v4 M3 10h4 M3 14h4 M17 10h4 M17 14h4"; text: "Sistema"; active: page == 1; clicked => { page = 1; } }
+            Category { icon: "M3 4h18v12H3z M8 20h8 M12 16v4"; text: "Schermo"; active: page == 2; clicked => { page = 2; } }
+            Category { icon: "M4 5h16v14H4z M4 14h16 M15 16.5h2"; text: "Archiviazione"; active: page == 3; clicked => { page = 3; } }
+            Category { icon: "M9 3h6v5H9z M12 8v4 M5 12h14 M5 12v4 M19 12v4 M2.5 16h5v5h-5z M16.5 16h5v5h-5z"; text: "Rete"; active: page == 4; clicked => { page = 4; } }
+            Category { icon: "M12 3v13 M12 16a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z M12 8l-4 3v2 M12 11l4 2.5v2 M10 3h4"; text: "USB"; active: page == 5; clicked => { page = 5; } }
+            Category { icon: "M2 8h20v8H2z M6 12h1 M10 12h1 M14 12h1 M18 12h1"; text: "Porta seriale"; active: page == 6; clicked => { page = 6; } }
+        }
+
+        // ---- page ---------------------------------------------------------
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 8px;
+            if Settings.locked: Text {
+                text: "La macchina è in esecuzione: spegnila per modificare le impostazioni.";
+                color: #c0392b;
+                wrap: word-wrap;
+            }
+            sv := ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    width: sv.visible-width;
+                    alignment: start;
+                    spacing: 10px;
+                    padding-right: 12px;
+
+                    // General
+                    if page == 0: GroupBox {
+                        title: "Generale";
+                        enabled: !Settings.locked;
+                        GridLayout {
+                            spacing: 10px;
+                            Row {
+                                Label { text: "Nome"; }
+                                Text { text: Settings.name; vertical-alignment: center; font-weight: 600; }
+                            }
+                            Row {
+                                Label { text: "Sistema operativo"; }
+                                LineEdit {
+                                    text <=> Settings.os;
+                                    placeholder-text: "es. Linux, Windows 10, FreeBSD";
+                                    edited => { Settings.changed(); }
+                                }
+                            }
+                            Row {
+                                Label { text: "Descrizione"; }
+                                LineEdit {
+                                    text <=> Settings.description;
+                                    edited => { Settings.changed(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // System
+                    if page == 1: GroupBox {
+                        title: "Scheda madre e processore";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Memoria di base"; }
+                                Slider {
+                                    horizontal-stretch: 1;
+                                    minimum: 4;
+                                    maximum: Settings.host-memory;
+                                    value: Settings.memory;
+                                    changed(v) => {
+                                        Settings.memory = v < 1024 ? round(v / 4) * 4 : round(v / 64) * 64;
+                                        Settings.changed();
+                                    }
+                                }
+                                SpinBox {
+                                    width: 130px;
+                                    minimum: 1;
+                                    maximum: 65536;
+                                    value <=> Settings.memory;
+                                    edited => { Settings.changed(); }
+                                }
+                                Text { text: "MB"; vertical-alignment: center; }
+                            }
+                            Hint {
+                                text: "Memoria dell'host: " + Settings.host-memory + " MB. Lascia all'host almeno metà della sua memoria.";
+                                color: Settings.memory > Settings.host-memory / 2 ? #c0392b : Palette.foreground.with-alpha(0.6);
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Processori"; }
+                                Slider {
+                                    horizontal-stretch: 1;
+                                    minimum: 1;
+                                    maximum: Settings.host-cpus;
+                                    value: Settings.cpus;
+                                    changed(v) => {
+                                        Settings.cpus = round(v);
+                                        Settings.changed();
+                                    }
+                                }
+                                SpinBox {
+                                    width: 130px;
+                                    minimum: 1;
+                                    maximum: 64;
+                                    value <=> Settings.cpus;
+                                    edited => { Settings.changed(); }
+                                }
+                                Rectangle { width: 22px; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Accelerazione"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Automatica (hardware se disponibile)", "Solo hardware (WHP/KVM)", "Interprete software"];
+                                    current-index <=> Settings.accel;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Firmware"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Automatico", "BIOS (SeaBIOS)", "Avvio diretto dal disco"];
+                                    current-index <=> Settings.firmware;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
+                        }
+                    }
+                    if page == 1: GroupBox {
+                        title: "Ordine di avvio";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 4px;
+                            for item[i] in Settings.boot: HorizontalLayout {
+                                spacing: 8px;
+                                CheckBox {
+                                    text: item.name;
+                                    checked: item.enabled;
+                                    horizontal-stretch: 1;
+                                    toggled => { Settings.boot-toggle(i, self.checked); }
+                                }
+                                Button {
+                                    text: "▲";
+                                    enabled: i > 0;
+                                    clicked => { Settings.boot-move(i, -1); }
+                                }
+                                Button {
+                                    text: "▼";
+                                    enabled: i < Settings.boot.length - 1;
+                                    clicked => { Settings.boot-move(i, 1); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Display
+                    if page == 2: GroupBox {
+                        title: "Scheda video (VGA standard Bochs/QEMU, VBE)";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Memoria video"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["4 MB", "8 MB", "16 MB", "32 MB", "64 MB", "128 MB", "256 MB"];
+                                    current-index <=> Settings.vram-index;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
+                            Hint {
+                                text: "16 MB bastano fino a 1920×1080 a 32 bit; serve di più solo per risoluzioni maggiori.";
+                            }
+                        }
+                    }
+
+                    // Storage
+                    if page == 3: GroupBox {
+                        title: "Controller IDE (PIIX3)";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 8px;
+                            for s in Settings.slots: Rectangle {
+                                border-radius: 6px;
+                                background: Palette.alternate-background;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Path {
+                                            width: 26px;
+                                            height: 26px;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: s.cdrom
+                                                ? "M12 2.5a9.5 9.5 0 1 0 0 19a9.5 9.5 0 1 0 0-19z M12 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z"
+                                                : "M4 5h16v14H4z M4 14h16 M15 16.5h2";
+                                            fill: transparent;
+                                            stroke: s.empty ? Palette.foreground.with-alpha(0.4) : Palette.accent-background;
+                                            stroke-width: 1.8px;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Text {
+                                            text: s.position + (s.cdrom ? " · lettore CD/DVD" : " · disco fisso");
+                                            font-size: 11px;
+                                            color: Palette.foreground.with-alpha(0.6);
+                                        }
+                                        Text {
+                                            text: s.empty ? (s.cdrom ? "vuoto" : "nessun disco") : s.image;
+                                            font-weight: s.empty ? 400 : 600;
+                                            overflow: elide;
+                                        }
+                                        if s.detail != "": Text {
+                                            text: s.detail;
+                                            font-size: 11px;
+                                            color: Palette.foreground.with-alpha(0.6);
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Button {
+                                        text: s.cdrom ? "Scegli ISO…" : "Scegli disco…";
+                                        clicked => { Settings.storage-choose(s.slot); }
+                                    }
+                                    if !s.cdrom: Button {
+                                        text: "Nuovo…";
+                                        clicked => { new-disk-slot = s.slot; }
+                                    }
+                                    Button {
+                                        text: s.cdrom ? "Espelli" : "Rimuovi";
+                                        enabled: !s.empty;
+                                        clicked => { Settings.storage-remove(s.slot); }
+                                    }
+                                }
+                            }
+                            if new-disk-slot >= 0: Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Palette.accent-background;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 10px;
+                                    Text { text: "Nuovo disco dinamico (.cbd) da"; vertical-alignment: center; }
+                                    new-size := SpinBox {
+                                        width: 140px;
+                                        minimum: 16;
+                                        maximum: 2097152;
+                                        value: 20480;
+                                    }
+                                    Text { text: "MB"; vertical-alignment: center; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button {
+                                        text: "Annulla";
+                                        clicked => { new-disk-slot = -1; }
+                                    }
+                                    Button {
+                                        text: "Crea";
+                                        primary: true;
+                                        clicked => {
+                                            Settings.storage-new(new-disk-slot, new-size.value);
+                                            new-disk-slot = -1;
+                                        }
+                                    }
+                                }
+                            }
+                            Hint {
+                                text: "I dischi .cbd occupano spazio solo quando il sistema ospite li scrive. Si possono usare anche immagini raw (.img).";
+                            }
+                        }
+                    }
+
+                    // Network
+                    if page == 4: HorizontalLayout {
+                        spacing: 6px;
+                        for a[i] in Settings.adapters: Button {
+                            text: "Scheda " + (i + 1);
+                            primary: i == net-index;
+                            clicked => { net-index = i; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if page == 4 && net-index < Settings.adapters.length: GroupBox {
+                        title: "Scheda di rete " + (net-index + 1);
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            CheckBox {
+                                text: "Abilita la scheda di rete";
+                                checked: Settings.adapters[net-index].enabled;
+                                toggled => { Settings.net-enabled(net-index, self.checked); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Connessa a"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["NAT", "Non connessa"];
+                                    enabled: Settings.adapters[net-index].enabled;
+                                    current-index: Settings.adapters[net-index].attachment;
+                                    selected => { Settings.net-attachment(net-index, self.current-index); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Tipo di scheda"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Intel PRO/1000 MT Desktop (82540EM)"];
+                                    enabled: Settings.adapters[net-index].enabled;
+                                    current-index: 0;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Indirizzo MAC"; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    enabled: Settings.adapters[net-index].enabled;
+                                    text: Settings.adapters[net-index].mac;
+                                    edited(t) => { Settings.net-mac(net-index, t); }
+                                }
+                                Button {
+                                    text: "Rigenera";
+                                    enabled: Settings.adapters[net-index].enabled;
+                                    clicked => { Settings.net-new-mac(net-index); }
+                                }
+                            }
+                            Text { text: "Inoltro delle porte (NAT)"; font-weight: 600; }
+                            fwd-list := StandardListView {
+                                height: 110px;
+                                model: Settings.adapters[net-index].forwards;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                proto := ComboBox { model: ["TCP", "UDP"]; width: 90px; }
+                                Text { text: "host"; vertical-alignment: center; }
+                                host-port := SpinBox { minimum: 1; maximum: 65535; value: 2222; horizontal-stretch: 1; }
+                                Text { text: "→ guest"; vertical-alignment: center; }
+                                guest-port := SpinBox { minimum: 1; maximum: 65535; value: 22; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+                                Button {
+                                    text: "Aggiungi";
+                                    enabled: Settings.adapters[net-index].enabled;
+                                    clicked => { Settings.net-add-forward(net-index, proto.current-index, host-port.value, guest-port.value); }
+                                }
+                                Button {
+                                    text: "Rimuovi";
+                                    enabled: fwd-list.current-item >= 0;
+                                    clicked => { Settings.net-remove-forward(net-index, fwd-list.current-item); }
+                                }
+                            }
+                            Hint {
+                                text: "Con la NAT il sistema ospite ottiene l'indirizzo 10.0.2.15 via DHCP e raggiunge Internet attraverso l'host; dall'host lo si raggiunge con l'inoltro delle porte (es. host 2222 → guest 22 per SSH).";
+                            }
+                        }
+                    }
+
+                    // USB
+                    if page == 5: GroupBox {
+                        title: "Controller USB (UHCI PIIX3)";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            CheckBox {
+                                text: "Tablet USB (puntatore assoluto, senza cattura del mouse)";
+                                checked <=> Settings.usb-tablet;
+                                toggled => { Settings.changed(); }
+                            }
+                            Hint {
+                                text: "Senza tablet il sistema ospite usa il mouse PS/2, che resta sempre disponibile.";
+                            }
+                        }
+                    }
+
+                    // Serial port
+                    if page == 6: GroupBox {
+                        title: "Porta seriale COM1 (16550A, 0x3F8, IRQ 4)";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Modalità"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Console (scheda Console del manager)", "Su file", "Disconnessa"];
+                                    current-index <=> Settings.serial-mode;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
+                            if Settings.serial-mode == 1: HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "File"; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> Settings.serial-path;
+                                    placeholder-text: "percorso del file di log";
+                                    edited => { Settings.changed(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                if Settings.dirty: Text {
+                    text: "Modifiche non salvate";
+                    vertical-alignment: center;
+                    color: #e0a526;
+                }
+                Button {
+                    text: "Annulla modifiche";
+                    enabled: Settings.dirty && !Settings.locked;
+                    clicked => { Settings.revert(); }
+                }
+                Button {
+                    text: "Salva";
+                    primary: true;
+                    enabled: Settings.dirty && !Settings.locked;
+                    clicked => { Settings.save(); }
+                }
+            }
+        }
+    }
+}

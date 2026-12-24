@@ -60,10 +60,20 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 fn read_config(path: &Path) -> Result<VmConfig> {
     let text = fs::read_to_string(path)?;
-    toml::from_str(&text).map_err(|source| Error::ConfigParse {
+    let parse_err = |source| Error::ConfigParse {
         path: path.to_path_buf(),
         source,
-    })
+    };
+    let table: toml::Table = toml::from_str(&text).map_err(parse_err)?;
+    let cfg: VmConfig = toml::from_str(&text).map_err(parse_err)?;
+    // Definitions from before network settings get a random MAC address by
+    // default: store it now, so that it stays the same from run to run.
+    if !table.contains_key("network") {
+        if let Err(e) = write_config(path, &cfg) {
+            log::warn!("cannot update {}: {e}", path.display());
+        }
+    }
+    Ok(cfg)
 }
 
 fn write_config(path: &Path, cfg: &VmConfig) -> Result<()> {
@@ -237,6 +247,7 @@ impl VmManager {
             cfg.uuid = Uuid::new_v4();
             cfg.name = new_name.to_string();
             cfg.snapshots.clear();
+            cfg.regenerate_macs();
             for disk in &mut cfg.disks {
                 let from = self.resolve_disk(&src, &disk.path);
                 let file = from
@@ -347,6 +358,23 @@ mod tests {
     use super::*;
     use crate::config::DiskAttachment;
     use crate::disk::{DiskFormat, create_disk, open_disk};
+
+    #[test]
+    fn old_definitions_keep_their_mac() {
+        let home = tempfile::tempdir().unwrap();
+        let m = VmManager::new(home.path()).unwrap();
+        let cfg = m.create(VmConfig::new("Old")).unwrap();
+        // Strip the network section, as in definitions from older versions.
+        let path = m.config_path("Old");
+        let text = fs::read_to_string(&path).unwrap();
+        let mut table: toml::Table = toml::from_str(&text).unwrap();
+        table.remove("network");
+        fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+        let a = m.get("Old").unwrap().network[0].mac.clone();
+        let b = m.get("Old").unwrap().network[0].mac.clone();
+        assert_eq!(a, b);
+        assert_eq!(cfg.name, "Old");
+    }
 
     #[test]
     fn names() {
