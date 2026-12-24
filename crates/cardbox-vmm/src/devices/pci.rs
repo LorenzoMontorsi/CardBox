@@ -71,6 +71,18 @@ pub struct PciIrq {
 }
 
 impl PciIrq {
+    /// Saves whether the pin is asserted (and on which PIC input).
+    pub fn save(&self, w: &mut crate::state::StateWriter) {
+        w.put(&self.asserted);
+    }
+
+    /// Restores the pin as saved; the chipset's line counts are restored
+    /// with the chipset.
+    pub fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        self.asserted = r.get()?;
+        Ok(())
+    }
+
     pub fn new(routing: PirqRouting, chipset: ChipsetHandle, dev: u8, pin: u8) -> Self {
         PciIrq {
             routing,
@@ -313,6 +325,42 @@ impl PciBus {
 }
 
 impl PortDevice for PciBus {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        crate::save_fields!(w, self; address, reset_control);
+        w.put(&(self.functions.len() as u32));
+        for (dev, func, f) in &self.functions {
+            w.put(&(*dev, *func));
+            w.put(&f.config[..]);
+        }
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        crate::load_fields!(r, self; address, reset_control);
+        let n: u32 = r.get()?;
+        if n as usize != self.functions.len() {
+            return Err(crate::VmmError::State(
+                "the PCI devices differ from the saved state".into(),
+            ));
+        }
+        for (dev, func, f) in &mut self.functions {
+            if r.get::<(u8, u8)>()? != (*dev, *func) {
+                return Err(crate::VmmError::State(
+                    "the PCI devices differ from the saved state".into(),
+                ));
+            }
+            r.fill(&mut f.config)?;
+            // Decode the BARs where the guest had put them.
+            f.update_bars();
+        }
+        // PIIX3 PIRQ routing (ISA bridge registers 0x60-0x63).
+        if let Some((_, _, isa)) = self.functions.iter().find(|(d, f, _)| (*d, *f) == (1, 0)) {
+            for (i, r) in self.pirq.0.iter().enumerate() {
+                r.store(isa.config[0x60 + i], Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     /// Mapped at 0xCF8 with 8 ports: offsets 0-3 are CONFIG_ADDRESS (and
     /// 0xCF9 reset control), offsets 4-7 CONFIG_DATA.
     fn read(&mut self, offset: u16, size: u8) -> u32 {

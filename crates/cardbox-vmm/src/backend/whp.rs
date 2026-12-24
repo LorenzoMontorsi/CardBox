@@ -98,7 +98,16 @@ struct Api {
         *const WHV_MEMORY_ACCESS_CONTEXT,
         *mut WHV_EMULATOR_STATUS,
     ) -> HRESULT,
+    // For saved states; missing on old Windows versions.
+    GetLapicState: Option<GetStateFn>,
+    SetLapicState: Option<SetStateFn>,
+    GetXsaveState: Option<GetStateFn>,
+    SetXsaveState: Option<SetStateFn>,
 }
+
+type GetStateFn =
+    unsafe extern "system" fn(PartitionHandle, u32, *mut c_void, u32, *mut u32) -> HRESULT;
+type SetStateFn = unsafe extern "system" fn(PartitionHandle, u32, *const c_void, u32) -> HRESULT;
 
 fn api() -> std::result::Result<&'static Api, String> {
     static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
@@ -136,6 +145,20 @@ fn api() -> std::result::Result<&'static Api, String> {
             EmulatorDestroy: load!(emu, "WHvEmulatorDestroyEmulator"),
             EmulatorTryIo: load!(emu, "WHvEmulatorTryIoEmulation"),
             EmulatorTryMmio: load!(emu, "WHvEmulatorTryMmioEmulation"),
+            GetLapicState: GetProcAddress(
+                hv,
+                s!("WHvGetVirtualProcessorInterruptControllerState2"),
+            )
+            .map(|f| std::mem::transmute(f)),
+            SetLapicState: GetProcAddress(
+                hv,
+                s!("WHvSetVirtualProcessorInterruptControllerState2"),
+            )
+            .map(|f| std::mem::transmute(f)),
+            GetXsaveState: GetProcAddress(hv, s!("WHvGetVirtualProcessorXsaveState"))
+                .map(|f| std::mem::transmute(f)),
+            SetXsaveState: GetProcAddress(hv, s!("WHvSetVirtualProcessorXsaveState"))
+                .map(|f| std::mem::transmute(f)),
         })
     })
     .as_ref()
@@ -459,6 +482,154 @@ static CALLBACKS: WHV_EMULATOR_CALLBACKS = WHV_EMULATOR_CALLBACKS {
     WHvEmulatorTranslateGvaPage: Some(emu_translate),
 };
 
+/// Registers kept in a saved state, in the order they are restored.
+const STATE_REGISTERS: &[WHV_REGISTER_NAME] = &[
+    WHvX64RegisterApicBase,
+    WHvX64RegisterEfer,
+    WHvX64RegisterCr0,
+    WHvX64RegisterCr2,
+    WHvX64RegisterCr3,
+    WHvX64RegisterCr4,
+    WHvX64RegisterCr8,
+    WHvX64RegisterXCr0,
+    // Supervisor XSAVE components: XRSTORS faults without them.
+    WHvX64RegisterXss,
+    WHvX64RegisterXfd,
+    WHvX64RegisterXfdErr,
+    WHvX64RegisterUCet,
+    WHvX64RegisterSCet,
+    WHvX64RegisterSsp,
+    WHvX64RegisterPl0Ssp,
+    WHvX64RegisterPl1Ssp,
+    WHvX64RegisterPl2Ssp,
+    WHvX64RegisterPl3Ssp,
+    WHvX64RegisterInterruptSspTableAddr,
+    WHvX64RegisterTscAdjust,
+    WHvX64RegisterTsxCtrl,
+    WHvX64RegisterUmwaitControl,
+    WHvX64RegisterBndcfgs,
+    WHvX64RegisterRax,
+    WHvX64RegisterRcx,
+    WHvX64RegisterRdx,
+    WHvX64RegisterRbx,
+    WHvX64RegisterRsp,
+    WHvX64RegisterRbp,
+    WHvX64RegisterRsi,
+    WHvX64RegisterRdi,
+    WHvX64RegisterR8,
+    WHvX64RegisterR9,
+    WHvX64RegisterR10,
+    WHvX64RegisterR11,
+    WHvX64RegisterR12,
+    WHvX64RegisterR13,
+    WHvX64RegisterR14,
+    WHvX64RegisterR15,
+    WHvX64RegisterRip,
+    WHvX64RegisterRflags,
+    WHvX64RegisterEs,
+    WHvX64RegisterCs,
+    WHvX64RegisterSs,
+    WHvX64RegisterDs,
+    WHvX64RegisterFs,
+    WHvX64RegisterGs,
+    WHvX64RegisterLdtr,
+    WHvX64RegisterTr,
+    WHvX64RegisterIdtr,
+    WHvX64RegisterGdtr,
+    WHvX64RegisterDr0,
+    WHvX64RegisterDr1,
+    WHvX64RegisterDr2,
+    WHvX64RegisterDr3,
+    WHvX64RegisterDr6,
+    WHvX64RegisterDr7,
+    WHvX64RegisterPat,
+    WHvX64RegisterKernelGsBase,
+    WHvX64RegisterSysenterCs,
+    WHvX64RegisterSysenterEip,
+    WHvX64RegisterSysenterEsp,
+    WHvX64RegisterStar,
+    WHvX64RegisterLstar,
+    WHvX64RegisterCstar,
+    WHvX64RegisterSfmask,
+    WHvX64RegisterTscAux,
+    WHvX64RegisterSpecCtrl,
+    WHvX64RegisterMsrMtrrDefType,
+    WHvX64RegisterMsrMtrrPhysBase0,
+    WHvX64RegisterMsrMtrrPhysMask0,
+    WHvX64RegisterMsrMtrrPhysBase1,
+    WHvX64RegisterMsrMtrrPhysMask1,
+    WHvX64RegisterMsrMtrrPhysBase2,
+    WHvX64RegisterMsrMtrrPhysMask2,
+    WHvX64RegisterMsrMtrrPhysBase3,
+    WHvX64RegisterMsrMtrrPhysMask3,
+    WHvX64RegisterMsrMtrrPhysBase4,
+    WHvX64RegisterMsrMtrrPhysMask4,
+    WHvX64RegisterMsrMtrrPhysBase5,
+    WHvX64RegisterMsrMtrrPhysMask5,
+    WHvX64RegisterMsrMtrrPhysBase6,
+    WHvX64RegisterMsrMtrrPhysMask6,
+    WHvX64RegisterMsrMtrrPhysBase7,
+    WHvX64RegisterMsrMtrrPhysMask7,
+    WHvX64RegisterMsrMtrrFix64k00000,
+    WHvX64RegisterMsrMtrrFix16k80000,
+    WHvX64RegisterMsrMtrrFix16kA0000,
+    WHvX64RegisterMsrMtrrFix4kC0000,
+    WHvX64RegisterMsrMtrrFix4kC8000,
+    WHvX64RegisterMsrMtrrFix4kD0000,
+    WHvX64RegisterMsrMtrrFix4kD8000,
+    WHvX64RegisterMsrMtrrFix4kE0000,
+    WHvX64RegisterMsrMtrrFix4kE8000,
+    WHvX64RegisterMsrMtrrFix4kF0000,
+    WHvX64RegisterMsrMtrrFix4kF8000,
+    WHvX64RegisterFpMmx0,
+    WHvX64RegisterFpMmx1,
+    WHvX64RegisterFpMmx2,
+    WHvX64RegisterFpMmx3,
+    WHvX64RegisterFpMmx4,
+    WHvX64RegisterFpMmx5,
+    WHvX64RegisterFpMmx6,
+    WHvX64RegisterFpMmx7,
+    WHvX64RegisterFpControlStatus,
+    WHvX64RegisterXmmControlStatus,
+    WHvX64RegisterXmm0,
+    WHvX64RegisterXmm1,
+    WHvX64RegisterXmm2,
+    WHvX64RegisterXmm3,
+    WHvX64RegisterXmm4,
+    WHvX64RegisterXmm5,
+    WHvX64RegisterXmm6,
+    WHvX64RegisterXmm7,
+    WHvX64RegisterXmm8,
+    WHvX64RegisterXmm9,
+    WHvX64RegisterXmm10,
+    WHvX64RegisterXmm11,
+    WHvX64RegisterXmm12,
+    WHvX64RegisterXmm13,
+    WHvX64RegisterXmm14,
+    WHvX64RegisterXmm15,
+    WHvX64RegisterTsc,
+    WHvRegisterPendingInterruption,
+    WHvRegisterInterruptState,
+    WHvRegisterPendingEvent,
+    WHvX64RegisterDeliverabilityNotifications,
+    WHvRegisterInternalActivityState,
+];
+
+/// A `WHV_REGISTER_VALUE` vector with the 16-byte alignment WHP needs.
+struct AlignedVec(Vec<Aligned<[WHV_REGISTER_VALUE; 1]>>);
+
+impl AlignedVec {
+    fn from(v: Vec<WHV_REGISTER_VALUE>) -> Self {
+        AlignedVec(v.into_iter().map(|x| Aligned([x])).collect())
+    }
+
+    fn as_slice(&self) -> &[WHV_REGISTER_VALUE] {
+        // SAFETY: Aligned<[T; 1]> is repr(C) with one T at offset 0 and a
+        // size that is a multiple of 16 = size_of::<T>().
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len()) }
+    }
+}
+
 /// CPUID leaves that exit so that each processor sees its own topology.
 const CPUID_EXIT_LEAVES: [u32; 4] = [1, 4, 0xB, 0x1F];
 
@@ -593,6 +764,35 @@ impl WhpVcpu {
             check("WHvEmulatorCreateEmulator", hr)?;
         }
         Ok(vcpus)
+    }
+
+    /// The registers of [`STATE_REGISTERS`] this hypervisor can read.
+    fn state_registers(&self) -> Vec<WHV_REGISTER_NAME> {
+        static SUPPORTED: OnceLock<Vec<WHV_REGISTER_NAME>> = OnceLock::new();
+        SUPPORTED
+            .get_or_init(|| {
+                STATE_REGISTERS
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        let mut v = Aligned([WHV_REGISTER_VALUE::default()]);
+                        let hr = unsafe {
+                            (self.api.GetVirtualProcessorRegisters)(
+                                self.part(),
+                                self.vp,
+                                n,
+                                1,
+                                v.0.as_mut_ptr(),
+                            )
+                        };
+                        if hr.is_err() {
+                            log::debug!("WHP: register {:#x} not available for saved states", n.0);
+                        }
+                        hr.is_ok()
+                    })
+                    .collect()
+            })
+            .clone()
     }
 
     /// Answers a CPUID exit: the hypervisor's result with the leaf-1
@@ -1120,6 +1320,129 @@ impl Vcpu for WhpVcpu {
                 ss: v[13].Segment.Selector,
             })
         }
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>> {
+        let names = self.state_registers();
+        let mut vals = vec![WHV_REGISTER_VALUE::default(); names.len()];
+        check("WHvGetVirtualProcessorRegisters", unsafe {
+            (self.api.GetVirtualProcessorRegisters)(
+                self.part(),
+                self.vp,
+                names.as_ptr(),
+                names.len() as u32,
+                vals.as_mut_ptr(),
+            )
+        })?;
+        let mut w = crate::state::StateWriter::new();
+        let regs: Vec<(i32, [u8; 16])> = names
+            .iter()
+            .zip(&vals)
+            .map(|(n, v)| {
+                (n.0, unsafe {
+                    std::mem::transmute::<WHV_REGISTER_VALUE, [u8; 16]>(*v)
+                })
+            })
+            .collect();
+        w.put(&regs);
+        let blob = |f: Option<GetStateFn>, what: &str| -> Result<Vec<u8>> {
+            let Some(f) = f else {
+                return Ok(Vec::new());
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut written = 0u32;
+            check(what, unsafe {
+                f(
+                    self.part(),
+                    self.vp,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut written,
+                )
+            })?;
+            buf.truncate(written as usize);
+            Ok(buf)
+        };
+        let lapic = if self.apic {
+            blob(
+                self.api.GetLapicState,
+                "WHvGetVirtualProcessorInterruptControllerState2",
+            )?
+        } else {
+            Vec::new()
+        };
+        if self.apic && lapic.is_empty() {
+            return Err(VmmError::State(
+                "this Windows version cannot save the local APIC state".into(),
+            ));
+        }
+        w.put(&lapic);
+        w.put(&blob(
+            self.api.GetXsaveState,
+            "WHvGetVirtualProcessorXsaveState",
+        )?);
+        w.put(&self.pic_window);
+        Ok(w.into_bytes())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<()> {
+        let mut r = crate::state::StateReader::new(data);
+        let regs: Vec<(i32, [u8; 16])> = r.get()?;
+        let names: Vec<WHV_REGISTER_NAME> =
+            regs.iter().map(|(n, _)| WHV_REGISTER_NAME(*n)).collect();
+        let vals: Vec<WHV_REGISTER_VALUE> = regs
+            .iter()
+            .map(|(_, b)| unsafe { std::mem::transmute::<[u8; 16], WHV_REGISTER_VALUE>(*b) })
+            .collect();
+        let vals = AlignedVec::from(vals);
+        let set = |names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]| unsafe {
+            (self.api.SetVirtualProcessorRegisters)(
+                self.part(),
+                self.vp,
+                names.as_ptr(),
+                names.len() as u32,
+                vals.as_ptr(),
+            )
+        };
+        if set(&names, vals.as_slice()).is_err() {
+            // One by one: some registers can be read but not written.
+            let mut refused = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                if set(std::slice::from_ref(n), &vals.as_slice()[i..i + 1]).is_err() {
+                    refused.push(n.0);
+                }
+            }
+            log::debug!("WHP: registers not restored: {refused:x?}");
+        }
+        let lapic: Vec<u8> = r.get()?;
+        if !lapic.is_empty() {
+            let f = self.api.SetLapicState.ok_or_else(|| {
+                VmmError::State("this Windows version cannot restore the local APIC".into())
+            })?;
+            check("WHvSetVirtualProcessorInterruptControllerState2", unsafe {
+                f(
+                    self.part(),
+                    self.vp,
+                    lapic.as_ptr().cast(),
+                    lapic.len() as u32,
+                )
+            })?;
+        }
+        let xsave: Vec<u8> = r.get()?;
+        if !xsave.is_empty() {
+            if let Some(f) = self.api.SetXsaveState {
+                check("WHvSetVirtualProcessorXsaveState", unsafe {
+                    f(
+                        self.part(),
+                        self.vp,
+                        xsave.as_ptr().cast(),
+                        xsave.len() as u32,
+                    )
+                })?;
+            }
+        }
+        self.pic_window = r.get()?;
+        Ok(())
     }
 
     fn kicker(&self) -> Kicker {

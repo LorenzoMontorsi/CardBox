@@ -118,6 +118,16 @@ impl Cmos {
 }
 
 impl PortDevice for Cmos {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        w.put(&self.index);
+        w.put(&self.nvram[..]);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        self.index = r.get()?;
+        r.fill(&mut self.nvram)
+    }
+
     fn read(&mut self, offset: u16, _: u8) -> u32 {
         match offset {
             1 => self.read_reg(self.index) as u32,

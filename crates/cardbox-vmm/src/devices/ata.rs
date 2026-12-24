@@ -251,7 +251,7 @@ impl AtaDevice {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 enum Transfer {
     None,
     /// Guest reads `buf`; then `remaining` more sectors starting at `next_lba`.
@@ -277,7 +277,7 @@ enum Transfer {
 }
 
 /// A DMA transfer waiting for (or started by) the bus master.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum DmaOp {
     /// Disk sectors to guest memory (READ DMA).
     DiskRead { lba: u64, count: u32 },
@@ -1045,6 +1045,39 @@ pub(crate) fn put_string(words: &mut [u16], s: &str) {
 }
 
 impl PortDevice for AtaChannel {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        crate::save_fields!(w, self; error, count, lba, device, status, nien, buf, pos, transfer,
+            byte_limit, features, packet_dma, dma, bm_cmd, bm_status, bm_prd);
+        for d in &self.devices {
+            w.put(&match d {
+                Some(AtaDevice::Cdrom(cd)) => cd.sense,
+                _ => (0, 0),
+            });
+        }
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        crate::load_fields!(r, self; error, count, lba, device, status, nien, buf, pos, transfer,
+            byte_limit, features, packet_dma, dma, bm_cmd, bm_status, bm_prd);
+        for d in &mut self.devices {
+            let sense: (u8, u8) = r.get()?;
+            if let Some(AtaDevice::Cdrom(cd)) = d {
+                cd.sense = sense;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        for d in self.devices.iter_mut().flatten() {
+            if let AtaDevice::Disk(disk) = d {
+                if let Err(e) = disk.flush() {
+                    log::warn!("IDE disk flush: {e}");
+                }
+            }
+        }
+    }
+
     fn read_bulk(&mut self, offset: u16, size: u8, out: &mut [u8]) {
         if offset == 0 && size >= 2 && !self.empty() {
             self.data_read_bulk(out);

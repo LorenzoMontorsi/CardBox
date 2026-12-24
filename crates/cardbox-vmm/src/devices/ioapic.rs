@@ -60,6 +60,25 @@ pub struct IoApic {
 const IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(50);
 
 impl IoApic {
+    pub fn save(&self, w: &mut crate::state::StateWriter) {
+        crate::save_fields!(w, self; id, select, redirect, lines, paced);
+        for t in self.in_flight {
+            w.opt_time(t);
+        }
+    }
+
+    pub fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        crate::load_fields!(r, self; id, select, redirect, lines, paced);
+        for t in &mut self.in_flight {
+            *t = r.opt_time()?;
+        }
+        // The in-kernel local APIC (KVM) learns the routes again.
+        for pin in 0..PINS {
+            self.sink.route_changed(pin, self.message(pin));
+        }
+        Ok(())
+    }
+
     pub fn new(sink: ApicSink) -> Self {
         IoApic {
             id: 0,

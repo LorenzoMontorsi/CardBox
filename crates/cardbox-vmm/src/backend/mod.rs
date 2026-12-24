@@ -70,6 +70,21 @@ pub trait Vcpu: Send {
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit>;
     fn registers(&mut self) -> Result<Registers>;
     fn kicker(&self) -> Kicker;
+    /// The processor state for a saved machine (registers, local APIC,
+    /// FPU). Only called while the vCPU is not running.
+    fn save_state(&mut self) -> Result<Vec<u8>> {
+        Err(VmmError::State(format!(
+            "the {} backend cannot save the machine state",
+            self.backend_name()
+        )))
+    }
+    /// Restores what [`save_state`](Self::save_state) returned.
+    fn load_state(&mut self, _data: &[u8]) -> Result<()> {
+        Err(VmmError::State(format!(
+            "the {} backend cannot restore a saved state",
+            self.backend_name()
+        )))
+    }
     /// When the backend emulates the local APIC: where I/O APIC messages go.
     fn apic_sink(&self) -> Option<ApicSink> {
         None

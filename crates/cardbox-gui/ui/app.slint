@@ -12,6 +12,8 @@ export struct VmItem {
     os: string,
     state: string,
     running: bool,
+    // Saved state: the next start resumes it.
+    saved: bool,
     memory: int,
     cpus: int,
     accel: string,
@@ -133,6 +135,7 @@ export component AppWindow inherits Window {
     callback create-vm(string, int, int, int, bool);
     callback start-vm(int);
     callback stop-vm(int);
+    callback discard-state(int);
     callback delete-vm(int);
     callback clone-vm(int, string);
     callback take-snapshot(int, string);
@@ -159,7 +162,7 @@ export component AppWindow inherits Window {
                 }
                 ToolButton {
                     icon: "M7 4.5L20 12L7 19.5z";
-                    label: "Avvia";
+                    label: current.saved ? "Riprendi" : "Avvia";
                     tint: #2e9d4f;
                     enabled: has-selection && !current.running;
                     clicked => { root.start-vm(root.selected); }
@@ -170,6 +173,13 @@ export component AppWindow inherits Window {
                     tint: #c0392b;
                     enabled: has-selection && current.running;
                     clicked => { root.stop-vm(root.selected); }
+                }
+                if current.saved && !current.running: ToolButton {
+                    icon: "M4 12a8 8 0 1 0 2.3-5.6 M4 4v4h4";
+                    outline: true;
+                    label: "Scarta stato";
+                    tint: #b9770e;
+                    clicked => { root.discard-state(root.selected); }
                 }
                 ToolButton {
                     icon: "M12 8.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M4.9 4.9l2.1 2.1 M17 17l2.1 2.1 M4.9 19.1l2.1-2.1 M17 7l2.1-2.1";
@@ -371,7 +381,10 @@ export component AppWindow inherits Window {
                             HorizontalBox {
                                 padding: 0;
                                 snap-name := LineEdit {
-                                    placeholder-text: "Nome del nuovo snapshot";
+                                    placeholder-text: root.current.running
+                                        ? "Macchina accesa: usa il pulsante Snapshot nella sua finestra"
+                                        : "Nome del nuovo snapshot";
+                                    enabled: !root.current.running;
                                     horizontal-stretch: 1;
                                 }
                                 Button {

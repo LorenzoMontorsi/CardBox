@@ -23,6 +23,7 @@ pub const MOUSE_LEFT: u8 = 1;
 pub const MOUSE_RIGHT: u8 = 2;
 pub const MOUSE_MIDDLE: u8 = 4;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Mouse {
     enabled: bool,
     remote: bool,
@@ -89,6 +90,7 @@ impl Mouse {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct State {
     out: VecDeque<(u8, bool)>,
     cmd_byte: u8,
@@ -327,6 +329,15 @@ impl I8042 {
 }
 
 impl PortDevice for I8042 {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        w.put(&*self.state.lock().unwrap());
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        *self.state.lock().unwrap() = r.get()?;
+        Ok(())
+    }
+
     /// Offset 0 = data port 0x60, offset 4 = status/command port 0x64.
     fn read(&mut self, offset: u16, _: u8) -> u32 {
         let mut s = self.state.lock().unwrap();

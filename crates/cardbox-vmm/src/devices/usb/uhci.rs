@@ -394,6 +394,41 @@ fn frame_thread(state: Weak<Mutex<State>>) {
 }
 
 impl PortDevice for Uhci {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        let s = self.0.lock().unwrap();
+        crate::save_fields!(w, s; cmd, sts, intr, frnum, flbase, sofmod, status2);
+        for p in &s.ports {
+            w.put(&p.ctrl);
+            w.put(&p.device.is_some());
+            if let Some(d) = &p.device {
+                d.save(w);
+            }
+        }
+        s.irq.save(w);
+        w.time(s.last_frame);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut s = self.0.lock().unwrap();
+        crate::load_fields!(r, s; cmd, sts, intr, frnum, flbase, sofmod, status2);
+        for p in &mut s.ports {
+            p.ctrl = r.get()?;
+            let had: bool = r.get()?;
+            match (&mut p.device, had) {
+                (Some(d), true) => d.load(r)?,
+                (None, false) => {}
+                _ => {
+                    return Err(crate::VmmError::State(
+                        "the USB devices differ from the saved state".into(),
+                    ));
+                }
+            }
+        }
+        s.irq.load(r)?;
+        s.last_frame = r.time()?;
+        Ok(())
+    }
+
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         let s = self.0.lock().unwrap();
         let reg = offset & !1;

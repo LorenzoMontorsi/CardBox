@@ -1,6 +1,6 @@
 //! Intel 8259A programmable interrupt controllers (master + slave on IRQ2).
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Pic {
     irr: u8,
     isr: u8,
@@ -161,7 +161,7 @@ impl Pic {
 }
 
 /// The two cascaded PICs of a PC (IRQ 0-7 master, 8-15 slave).
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DualPic {
     master: Pic,
     slave: Pic,

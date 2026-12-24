@@ -28,10 +28,16 @@ pub trait UsbDevice: Send {
     /// One transaction on endpoint `ep`. IN fills `data` (up to its
     /// length, the maximum packet), SETUP/OUT read it.
     fn transfer(&mut self, pid: u8, ep: u8, data: &mut [u8]) -> UsbResult;
+
+    /// Saves the device state for a saved machine.
+    fn save(&self, _w: &mut crate::state::StateWriter) {}
+    fn load(&mut self, _r: &mut crate::state::StateReader) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// The 8-byte SETUP packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Setup {
     pub request_type: u8,
     pub request: u8,
@@ -75,7 +81,7 @@ pub mod request {
 }
 
 /// Endpoint 0: SETUP, data and status stages.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct ControlPipe {
     address: u8,
     /// SET_ADDRESS takes effect after its status stage.

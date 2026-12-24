@@ -94,6 +94,22 @@ pub struct KvmVcpu {
     thread: Arc<Mutex<u64>>,
 }
 
+/// The bytes of a plain C structure from the kernel.
+fn pod_bytes<T>(v: &T) -> Vec<u8> {
+    // SAFETY: KVM structures are plain data without padding invariants.
+    unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+        .to_vec()
+}
+
+/// The structure [`pod_bytes`] saved.
+fn pod_from<T>(b: &[u8]) -> Result<T> {
+    if b.len() != std::mem::size_of::<T>() {
+        return Err(VmmError::State("processor state of the wrong size".into()));
+    }
+    // SAFETY: any bit pattern is a valid KVM structure.
+    Ok(unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<T>()) })
+}
+
 fn err(what: &str, e: kvm_ioctls::Error) -> VmmError {
     VmmError::Backend(format!("{what}: {e}"))
 }
@@ -225,6 +241,29 @@ impl KvmVcpu {
             });
         }
         Ok(vcpus)
+    }
+
+    /// The MSRs KVM lists that this vCPU can read, for saved states.
+    fn state_msrs(&self) -> Result<kvm_bindings::Msrs> {
+        let list = self
+            .vm
+            ._kvm
+            .get_msr_index_list()
+            .map_err(|e| err("KVM_GET_MSR_INDEX_LIST", e))?;
+        let mut readable = Vec::new();
+        for &index in list.as_slice() {
+            let entry = kvm_bindings::kvm_msr_entry {
+                index,
+                ..Default::default()
+            };
+            let mut one = kvm_bindings::Msrs::from_entries(&[entry])
+                .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
+            if self.vcpu.get_msrs(&mut one) == Ok(1) {
+                readable.push(entry);
+            }
+        }
+        kvm_bindings::Msrs::from_entries(&readable)
+            .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))
     }
 
     fn next_event(&mut self) -> Result<Event> {
@@ -408,6 +447,121 @@ impl Vcpu for KvmVcpu {
                 routes: Mutex::new([None; PINS]),
             }) as ApicSink
         })
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>> {
+        // An I/O or MMIO read whose data is in kvm_run completes only on
+        // the next KVM_RUN: enter with immediate exit so it does.
+        self.vcpu.set_kvm_immediate_exit(1);
+        let _ = self.vcpu.run();
+        self.vcpu.set_kvm_immediate_exit(0);
+        let v = &self.vcpu;
+        let mut w = crate::state::StateWriter::new();
+        w.put(&pod_bytes(
+            &v.get_regs().map_err(|e| err("KVM_GET_REGS", e))?,
+        ));
+        w.put(&pod_bytes(
+            &v.get_sregs().map_err(|e| err("KVM_GET_SREGS", e))?,
+        ));
+        w.put(&pod_bytes(
+            &v.get_xsave().map_err(|e| err("KVM_GET_XSAVE", e))?,
+        ));
+        w.put(&pod_bytes(
+            &v.get_xcrs().map_err(|e| err("KVM_GET_XCRS", e))?,
+        ));
+        w.put(&pod_bytes(
+            &v.get_debug_regs()
+                .map_err(|e| err("KVM_GET_DEBUGREGS", e))?,
+        ));
+        w.put(&pod_bytes(
+            &v.get_vcpu_events()
+                .map_err(|e| err("KVM_GET_VCPU_EVENTS", e))?,
+        ));
+        let mut msrs = self.state_msrs()?;
+        let n = v.get_msrs(&mut msrs).map_err(|e| err("KVM_GET_MSRS", e))?;
+        let msrs: Vec<(u32, u64)> = msrs.as_slice()[..n]
+            .iter()
+            .map(|m| (m.index, m.data))
+            .collect();
+        w.put(&msrs);
+        w.put(&self.apic);
+        if self.apic {
+            w.put(&pod_bytes(
+                &v.get_mp_state().map_err(|e| err("KVM_GET_MP_STATE", e))?,
+            ));
+            w.put(&pod_bytes(
+                &v.get_lapic().map_err(|e| err("KVM_GET_LAPIC", e))?,
+            ));
+        }
+        let clock = self
+            .vm
+            .vm
+            .get_clock()
+            .map_err(|e| err("KVM_GET_CLOCK", e))?;
+        w.put(&clock.clock);
+        Ok(w.into_bytes())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<()> {
+        let v = &self.vcpu;
+        let mut r = crate::state::StateReader::new(data);
+        let regs: kvm_bindings::kvm_regs = pod_from(&r.get::<Vec<u8>>()?)?;
+        let sregs: kvm_bindings::kvm_sregs = pod_from(&r.get::<Vec<u8>>()?)?;
+        let xsave: kvm_bindings::kvm_xsave = pod_from(&r.get::<Vec<u8>>()?)?;
+        let xcrs: kvm_bindings::kvm_xcrs = pod_from(&r.get::<Vec<u8>>()?)?;
+        let debug: kvm_bindings::kvm_debugregs = pod_from(&r.get::<Vec<u8>>()?)?;
+        let events: kvm_bindings::kvm_vcpu_events = pod_from(&r.get::<Vec<u8>>()?)?;
+        let msrs: Vec<(u32, u64)> = r.get()?;
+        let had_apic: bool = r.get()?;
+        if had_apic != self.apic {
+            return Err(VmmError::State(
+                "the saved state was made with a different local APIC setup".into(),
+            ));
+        }
+        v.set_regs(&regs).map_err(|e| err("KVM_SET_REGS", e))?;
+        // SAFETY: a legacy 4 KiB XSAVE area, as KVM_GET_XSAVE returned it.
+        unsafe { v.set_xsave(&xsave) }.map_err(|e| err("KVM_SET_XSAVE", e))?;
+        v.set_xcrs(&xcrs).map_err(|e| err("KVM_SET_XCRS", e))?;
+        v.set_sregs(&sregs).map_err(|e| err("KVM_SET_SREGS", e))?;
+        let entries: Vec<kvm_bindings::kvm_msr_entry> = msrs
+            .iter()
+            .map(|&(index, data)| kvm_bindings::kvm_msr_entry {
+                index,
+                data,
+                ..Default::default()
+            })
+            .collect();
+        let list = kvm_bindings::Msrs::from_entries(&entries)
+            .map_err(|e| VmmError::Backend(format!("MSR list: {e:?}")))?;
+        let set = v.set_msrs(&list).map_err(|e| err("KVM_SET_MSRS", e))?;
+        if set != entries.len() {
+            log::debug!("KVM: MSR {:#x} not restored", entries[set].index);
+        }
+        if self.apic {
+            let mp: kvm_bindings::kvm_mp_state = pod_from(&r.get::<Vec<u8>>()?)?;
+            let lapic: kvm_bindings::kvm_lapic_state = pod_from(&r.get::<Vec<u8>>()?)?;
+            v.set_mp_state(mp).map_err(|e| err("KVM_SET_MP_STATE", e))?;
+            v.set_lapic(&lapic).map_err(|e| err("KVM_SET_LAPIC", e))?;
+        }
+        v.set_vcpu_events(&events)
+            .map_err(|e| err("KVM_SET_VCPU_EVENTS", e))?;
+        v.set_debug_regs(&debug)
+            .map_err(|e| err("KVM_SET_DEBUGREGS", e))?;
+        let clock: u64 = r.get()?;
+        let mut c = self
+            .vm
+            .vm
+            .get_clock()
+            .map_err(|e| err("KVM_GET_CLOCK", e))?;
+        if c.clock < clock {
+            c.clock = clock;
+            c.flags = 0;
+            self.vm
+                .vm
+                .set_clock(&c)
+                .map_err(|e| err("KVM_SET_CLOCK", e))?;
+        }
+        Ok(())
     }
 
     fn kicker(&self) -> Kicker {

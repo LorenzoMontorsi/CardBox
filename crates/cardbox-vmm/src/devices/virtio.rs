@@ -225,6 +225,22 @@ struct Transport<D: Device> {
 }
 
 impl<D: Device> Transport<D> {
+    fn save(&self, w: &mut crate::state::StateWriter) {
+        crate::save_fields!(w, self; driver_features, status, isr, queue_sel);
+        for q in &self.queues {
+            w.put(&(q.pfn, q.last_avail));
+        }
+        self.irq.save(w);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        crate::load_fields!(r, self; driver_features, status, isr, queue_sel);
+        for q in &mut self.queues {
+            (q.pfn, q.last_avail) = r.get()?;
+        }
+        self.irq.load(r)
+    }
+
     fn new(mem: Arc<GuestMemory>, irq: PciIrq, dev: D) -> Self {
         let queues = (0..dev.queues()).map(|_| Queue::default()).collect();
         Transport {
@@ -478,6 +494,16 @@ impl VirtioNetHandle {
 }
 
 impl PortDevice for VirtioNet {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        self.0.lock().unwrap().save(w)
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut t = self.0.lock().unwrap();
+        t.dev.rx_queue.clear();
+        t.load(r)
+    }
+
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         self.0.lock().unwrap().read(offset, size)
     }
@@ -617,6 +643,20 @@ impl VirtioBlk {
 }
 
 impl PortDevice for VirtioBlk {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        self.0.save(w)
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        self.0.load(r)
+    }
+
+    fn flush(&mut self) {
+        if let Err(e) = self.0.dev.disk.flush() {
+            log::warn!("virtio disk flush: {e}");
+        }
+    }
+
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         self.0.read(offset, size)
     }

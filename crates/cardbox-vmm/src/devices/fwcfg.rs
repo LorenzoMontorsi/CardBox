@@ -65,6 +65,15 @@ impl FwCfg {
 }
 
 impl PortDevice for FwCfg {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        crate::save_fields!(w, self; selector, offset);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        crate::load_fields!(r, self; selector, offset);
+        Ok(())
+    }
+
     /// Offset 0 = selector (0x510), 1 = data (0x511).
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         if offset != 1 {

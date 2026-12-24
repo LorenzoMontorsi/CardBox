@@ -183,6 +183,39 @@ impl ChipsetHandle {
 pub struct ChipsetPorts(pub ChipsetHandle);
 
 impl PortDevice for ChipsetPorts {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        let c = self.0.lock();
+        w.put(&c.pic);
+        c.pit.save(w);
+        w.put(&c.ioapic.is_some());
+        if let Some(io) = &c.ioapic {
+            io.save(w);
+        }
+        crate::save_fields!(w, c; port61, pci_lines);
+        w.time(c.start);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut c = self.0.lock();
+        c.pic = r.get()?;
+        c.pit.load(r)?;
+        let had_ioapic: bool = r.get()?;
+        match (&mut c.ioapic, had_ioapic) {
+            (Some(io), true) => io.load(r)?,
+            (None, false) => {}
+            _ => {
+                return Err(crate::VmmError::State(
+                    "the saved state was made with a different interrupt controller".into(),
+                ));
+            }
+        }
+        crate::load_fields!(r, c; port61, pci_lines);
+        c.start = r.time()?;
+        drop(c);
+        self.0.notify();
+        Ok(())
+    }
+
     fn read(&mut self, port: u16, _: u8) -> u32 {
         let now = Instant::now();
         let mut c = self.0.lock();

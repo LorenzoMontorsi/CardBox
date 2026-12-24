@@ -74,9 +74,12 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 5. ✅ Rete interna tra macchine (come "Rete interna" di VirtualBox), senza privilegi
 6. ✅ Controller SATA AHCI (Intel ICH9) per macchina: LBA48, NCQ, CD ATAPI, boot dal BIOS
 7. ✅ virtio-net e virtio-blk (trasporto PCI legacy 0.9.5, boot da virtio-blk con SeaBIOS)
-8. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+8. ✅ Salvataggio dello stato e snapshot a caldo (WHP e KVM): RAM, registri e APIC
+   di ogni vCPU, stato di tutti i dispositivi; "Salva stato" e "Snapshot" nella
+   finestra della VM, ripresa automatica all'avvio, "Scarta stato" nel manager
+9. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+- Dischi differenziali (snapshot a caldo senza copiare i dischi durante la pausa)
 - virtio moderno (1.0, MSI-X), multiqueue, audio
-- Snapshot "a caldo" (stato della RAM e dei dispositivi)
 - UEFI (OVMF)
 
 ## Fase 5: altri host ⏳

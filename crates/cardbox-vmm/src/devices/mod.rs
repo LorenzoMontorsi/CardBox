@@ -1,5 +1,7 @@
 //! Emulated devices on the x86 I/O port bus.
 
+use crate::Result;
+use crate::state::{StateReader, StateWriter};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +30,13 @@ pub mod virtio;
 pub trait MmioDevice: Send {
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]);
     fn mmio_write(&mut self, offset: u64, data: &[u8]);
+
+    /// Saves the device state (see [`PortDevice::save`]).
+    fn save(&mut self, _w: &mut StateWriter) {}
+    fn load(&mut self, _r: &mut StateReader) -> Result<()> {
+        Ok(())
+    }
+    fn flush(&mut self) {}
 }
 
 /// A device occupying a range of I/O ports. `offset` is relative to the
@@ -35,6 +44,15 @@ pub trait MmioDevice: Send {
 pub trait PortDevice: Send {
     fn read(&mut self, offset: u16, size: u8) -> u32;
     fn write(&mut self, offset: u16, size: u8, value: u32);
+
+    /// Saves the guest-visible state; stateless devices save nothing.
+    fn save(&mut self, _w: &mut StateWriter) {}
+    /// Restores what [`save`](Self::save) wrote.
+    fn load(&mut self, _r: &mut StateReader) -> Result<()> {
+        Ok(())
+    }
+    /// Writes cached data (disk images) to the host.
+    fn flush(&mut self) {}
 
     /// Repeated reads of `size` bytes each (`rep ins`), packed little
     /// endian into `out`. Devices with a data FIFO can copy it directly.
@@ -83,6 +101,17 @@ pub struct IoBus {
     dynamic: Vec<DynamicMapping>,
 }
 
+impl IoBus {
+    /// The devices, in the order they were added (saved states).
+    pub fn devices_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn PortDevice>> {
+        self.devices.iter_mut()
+    }
+
+    pub fn devices_len(&self) -> usize {
+        self.devices.len()
+    }
+}
+
 /// A port range whose base is programmed by the guest (a PCI I/O BAR):
 /// 0 in `base` means not decoded.
 struct DynamicMapping {
@@ -106,6 +135,15 @@ impl<T: PortDevice> PortDevice for Shared<T> {
     }
     fn write_bulk(&mut self, offset: u16, size: u8, data: &[u8]) {
         self.0.lock().unwrap().write_bulk(offset, size, data)
+    }
+    fn save(&mut self, w: &mut StateWriter) {
+        self.0.lock().unwrap().save(w)
+    }
+    fn load(&mut self, r: &mut StateReader) -> Result<()> {
+        self.0.lock().unwrap().load(r)
+    }
+    fn flush(&mut self) {
+        self.0.lock().unwrap().flush()
     }
 }
 

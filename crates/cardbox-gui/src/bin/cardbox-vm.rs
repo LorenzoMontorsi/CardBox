@@ -13,7 +13,10 @@
 use anyhow::{bail, Context, Result};
 use cardbox_core::VmManager;
 use cardbox_vmm::devices::i8042::{I8042, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
-use cardbox_vmm::{Display, Machine, MachineOptions, Pointer, SerialInput, StopHandle, StopReason};
+use cardbox_vmm::{
+    AfterSave, Display, Machine, MachineOptions, PausedHook, Pointer, SerialInput, StopHandle,
+    StopReason,
+};
 use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -33,6 +36,16 @@ struct Current {
     backend: &'static str,
     firmware: String,
     finished: Option<String>,
+    /// A save or snapshot is running.
+    busy: bool,
+    /// Shown in the status bar for a few seconds.
+    notice: Option<(String, Instant)>,
+}
+
+impl Current {
+    fn notify(&mut self, text: String) {
+        self.notice = Some((text, Instant::now()));
+    }
 }
 
 type Shared = Arc<Mutex<Current>>;
@@ -92,8 +105,18 @@ fn machine_thread(
                 ));
             }
             let mut machine = Machine::from_config(&manager, &cfg, opts)?;
+            let saved = manager.saved_state_path(&cfg.name);
+            let resumed = saved.is_file();
+            if resumed {
+                machine.restore_state(&saved).with_context(|| {
+                    "impossibile riprendere lo stato salvato (scartalo dal manager per riavviare da zero)"
+                })?;
+                // The disks move on from here: the state is used once.
+                std::fs::remove_file(&saved)?;
+            }
             eprintln!(
-                "[cardbox] starting '{}' (backend {}, firmware {})",
+                "[cardbox] {} '{}' (backend {}, firmware {})",
+                if resumed { "resuming" } else { "starting" },
                 cfg.name,
                 machine.backend_name(),
                 machine.firmware()
@@ -124,11 +147,13 @@ fn machine_thread(
                     eprintln!("[cardbox] restarting '{}'", cfg.name);
                     continue;
                 }
+                StopReason::Saved => return Ok("SAVED".into()),
                 r => return Ok(r.to_string()),
             }
         }
     })();
     let msg = match result {
+        Ok(reason) if reason == "SAVED" => "Stato della macchina salvato.".to_string(),
         Ok(reason) => format!("Macchina spenta: {reason}."),
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -407,6 +432,39 @@ impl KeyboardState {
     }
 }
 
+/// Snapshot of the running machine, named "Snapshot N": its state and a
+/// copy of its disks, taken while it is paused. Returns the name.
+fn live_snapshot(stop: &StopHandle, home: &std::path::Path, vm: &str) -> Result<String> {
+    let manager = VmManager::new(home)?;
+    let taken: HashSet<String> = manager
+        .get(vm)?
+        .snapshots
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    let name = (1..)
+        .map(|n| format!("Snapshot {n}"))
+        .find(|n| !taken.contains(n))
+        .unwrap();
+    let (mut info, state) = manager.begin_snapshot(vm, &name, "")?;
+    info.running = true;
+    let (home, vm_name, done) = (home.to_path_buf(), vm.to_string(), info.clone());
+    let hook: PausedHook = Box::new(move || {
+        let m = VmManager::new(home).map_err(|e| e.to_string())?;
+        m.finish_snapshot(&vm_name, &done)
+            .map_err(|e| e.to_string())
+    });
+    let r = stop
+        .save_state(state, AfterSave::Resume, Some(hook))
+        .recv()
+        .context("la macchina si è fermata")?;
+    if r.is_err() {
+        manager.abandon_snapshot(vm, &info);
+    }
+    r?;
+    Ok(name)
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = parse_args()?;
@@ -415,6 +473,7 @@ fn main() -> Result<()> {
         None => VmManager::from_env()?,
     };
     let cfg = manager.get(&args.vm)?;
+    let manager_home = VmManager::new(manager.home())?;
 
     let input: SerialInput = Default::default();
     {
@@ -518,6 +577,48 @@ fn main() -> Result<()> {
     ui.on_power_off(power_off.clone());
     {
         let shared = shared.clone();
+        let path = manager_home.saved_state_path(&cfg.name);
+        ui.on_save_state(move || {
+            let mut c = shared.lock().unwrap();
+            let Some(stop) = c.stop.clone() else { return };
+            c.busy = true;
+            c.notify("Salvataggio dello stato in corso...".into());
+            drop(c);
+            let (shared, path) = (shared.clone(), path.clone());
+            std::thread::spawn(move || {
+                let r = stop.save_state(path, AfterSave::Stop, None).recv();
+                let mut c = shared.lock().unwrap();
+                c.busy = false;
+                if let Ok(Err(e)) = r {
+                    c.notify(format!("Salvataggio non riuscito: {e}"));
+                }
+            });
+        });
+    }
+    {
+        let shared = shared.clone();
+        let home = manager_home.home().to_path_buf();
+        let name = cfg.name.clone();
+        ui.on_take_snapshot(move || {
+            let mut c = shared.lock().unwrap();
+            let Some(stop) = c.stop.clone() else { return };
+            c.busy = true;
+            c.notify("Snapshot in corso (la macchina è in pausa)...".into());
+            drop(c);
+            let (shared, home, name) = (shared.clone(), home.clone(), name.clone());
+            std::thread::spawn(move || {
+                let r = live_snapshot(&stop, &home, &name);
+                let mut c = shared.lock().unwrap();
+                c.busy = false;
+                c.notify(match r {
+                    Ok(s) => format!("Snapshot '{s}' creato."),
+                    Err(e) => format!("Snapshot non riuscito: {e:#}"),
+                });
+            });
+        });
+    }
+    {
+        let shared = shared.clone();
         ui.on_acpi_shutdown(move || {
             if let Some(s) = shared.lock().unwrap().stop.as_ref() {
                 s.acpi_power_button();
@@ -545,7 +646,14 @@ fn main() -> Result<()> {
             let Some(ui) = weak.upgrade() else { return };
             let (display, finished, status) = {
                 let c = shared.lock().unwrap();
-                let status = if c.backend.is_empty() {
+                ui.set_busy(c.busy);
+                let notice = c
+                    .notice
+                    .as_ref()
+                    .filter(|(_, at)| c.busy || at.elapsed() < Duration::from_secs(6));
+                let status = if let Some((text, _)) = notice {
+                    text.clone()
+                } else if c.backend.is_empty() {
                     String::new()
                 } else {
                     format!("Backend: {}   ·   Firmware: {}   ·   Clic sullo schermo per la tastiera", c.backend, c.firmware)

@@ -115,6 +115,7 @@ impl State {
 
     fn item(&self, cfg: &VmConfig) -> VmItem {
         let running = self.is_running(&cfg.name);
+        let saved = self.manager.has_saved_state(&cfg.name);
         let disks = if cfg.disks.is_empty() {
             "nessuno".to_string()
         } else {
@@ -185,8 +186,16 @@ impl State {
             name: cfg.name.as_str().into(),
             uuid: cfg.uuid.to_string().into(),
             os: cfg.os_type.as_str().into(),
-            state: if running { "In esecuzione" } else { "Spenta" }.into(),
+            state: if running {
+                "In esecuzione"
+            } else if saved {
+                "Salvata"
+            } else {
+                "Spenta"
+            }
+            .into(),
             running,
+            saved,
             memory: cfg.memory_mb as i32,
             cpus: cfg.cpus as i32,
             accel: accel_label(cfg.accel).into(),
@@ -254,11 +263,14 @@ impl State {
                 c.snapshots
                     .iter()
                     .map(|s| {
-                        let text = if s.description.is_empty() {
+                        let mut text = if s.description.is_empty() {
                             s.name.clone()
                         } else {
                             format!("{} — {}", s.name, s.description)
                         };
+                        if s.running {
+                            text.push_str("   (macchina accesa)");
+                        }
                         StandardListViewItem::from(SharedString::from(text))
                     })
                     .collect()
@@ -533,6 +545,18 @@ fn main() -> Result<()> {
             st.stop(&cfg.name)?;
             Ok(format!("Spegnimento di '{}'...", cfg.name))
         });
+        report(&ui, r);
+    });
+
+    handler!(on_discard_state, |st, ui, i: i32| {
+        let r = st.selected_index(i).and_then(|cfg| {
+            st.manager.discard_saved_state(&cfg.name)?;
+            Ok(format!(
+                "Stato salvato di '{}' scartato: al prossimo avvio parte da zero.",
+                cfg.name
+            ))
+        });
+        st.reload(&ui, None);
         report(&ui, r);
     });
 

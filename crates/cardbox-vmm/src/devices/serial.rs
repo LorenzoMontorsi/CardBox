@@ -128,6 +128,17 @@ impl Serial {
 }
 
 impl PortDevice for Serial {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        let s = self.inner.lock().unwrap();
+        crate::save_fields!(w, s; loopback, ier, lcr, mcr, fcr, scr, divisor, thre_pending, irq_level);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        crate::load_fields!(r, s; loopback, ier, lcr, mcr, fcr, scr, divisor, thre_pending, irq_level);
+        Ok(())
+    }
+
     fn read(&mut self, offset: u16, _: u8) -> u32 {
         let mut s = self.inner.lock().unwrap();
         let v = match offset {

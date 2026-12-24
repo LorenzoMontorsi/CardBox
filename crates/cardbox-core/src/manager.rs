@@ -5,9 +5,12 @@
 //!   <name>/
 //!     <name>.cbox              machine definition (TOML)
 //!     *.cbd / *.img            disks created for the machine
+//!     Saved.cbstate            saved machine state (resumed on start)
 //!     Snapshots/<uuid>/
 //!       machine.cbox           definition at snapshot time
 //!       slot<N>.disk           copy of each attached disk
+//!       state.cbstate          machine state, for snapshots of a running
+//!                              (or saved) machine
 //! ```
 //! `<home>` is `$CARDBOX_HOME`, or `CardBox VMs` in the user's home folder.
 
@@ -20,6 +23,8 @@ use uuid::Uuid;
 
 pub const CONFIG_EXT: &str = "cbox";
 const SNAPSHOT_DIR: &str = "Snapshots";
+const SAVED_STATE: &str = "Saved.cbstate";
+const SNAPSHOT_STATE: &str = "state.cbstate";
 
 pub struct VmManager {
     home: PathBuf,
@@ -179,11 +184,19 @@ impl VmManager {
         Err(Error::VmNotFound(name_or_uuid.to_string()))
     }
 
+    /// Writes a changed definition. While the machine has a saved state
+    /// its hardware cannot change (the state would no longer fit it).
     pub fn save(&self, cfg: &VmConfig) -> Result<()> {
         cfg.validate()?;
         let path = self.config_path(&cfg.name);
         if !path.is_file() {
             return Err(Error::VmNotFound(cfg.name.clone()));
+        }
+        if self.has_saved_state(&cfg.name) && hardware_changed(&read_config(&path)?, cfg) {
+            return Err(Error::Invalid(format!(
+                "'{}' has a saved state: discard it before changing the hardware",
+                cfg.name
+            )));
         }
         write_config(&path, cfg)
     }
@@ -280,11 +293,56 @@ impl VmManager {
             .ok_or_else(|| Error::SnapshotNotFound(name_or_id.to_string()))
     }
 
-    /// Saves the machine definition and a copy of every attached disk.
-    /// The machine must be powered off.
+    /// Where the state of a saved machine is kept until it resumes.
+    pub fn saved_state_path(&self, name: &str) -> PathBuf {
+        self.vm_dir(name).join(SAVED_STATE)
+    }
+
+    /// Whether the machine was saved and resumes where it was.
+    pub fn has_saved_state(&self, name: &str) -> bool {
+        self.saved_state_path(name).is_file()
+    }
+
+    /// Forgets the saved state: the machine boots from scratch next time.
+    pub fn discard_saved_state(&self, name: &str) -> Result<()> {
+        self.ensure_stopped(name)?;
+        match fs::remove_file(self.saved_state_path(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Saves the machine definition and a copy of every attached disk (and
+    /// the saved state, if the machine has one). The machine must not be
+    /// running: see [`begin_snapshot`](Self::begin_snapshot) for that.
     pub fn take_snapshot(&self, vm: &str, name: &str, description: &str) -> Result<SnapshotInfo> {
-        let mut cfg = self.get(vm)?;
+        let cfg = self.get(vm)?;
         self.ensure_stopped(&cfg.name)?;
+        let saved = self.saved_state_path(&cfg.name);
+        let (mut info, state) = self.begin_snapshot(vm, name, description)?;
+        if saved.is_file() {
+            if let Err(e) = fs::copy(&saved, &state) {
+                self.abandon_snapshot(vm, &info);
+                return Err(e.into());
+            }
+            info.running = true;
+        }
+        self.finish_snapshot(vm, &info)?;
+        Ok(info)
+    }
+
+    /// First step of a snapshot of a running machine, in the process that
+    /// runs it: returns the snapshot and where to write the machine state.
+    /// Then, with the machine paused and its disks written out,
+    /// [`finish_snapshot`](Self::finish_snapshot) (or
+    /// [`abandon_snapshot`](Self::abandon_snapshot) on failure).
+    pub fn begin_snapshot(
+        &self,
+        vm: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<(SnapshotInfo, PathBuf)> {
+        let cfg = self.get(vm)?;
         if name.trim().is_empty() {
             return Err(Error::Invalid("snapshot name cannot be empty".into()));
         }
@@ -296,9 +354,25 @@ impl VmManager {
             name: name.to_string(),
             description: description.to_string(),
             created: now(),
+            running: false,
         };
         let dir = self.snapshot_dir(&cfg, info.id);
         fs::create_dir_all(&dir)?;
+        Ok((info, dir.join(SNAPSHOT_STATE)))
+    }
+
+    /// Drops a snapshot started with [`begin_snapshot`](Self::begin_snapshot).
+    pub fn abandon_snapshot(&self, vm: &str, info: &SnapshotInfo) {
+        if let Ok(cfg) = self.get(vm) {
+            let _ = fs::remove_dir_all(self.snapshot_dir(&cfg, info.id));
+        }
+    }
+
+    /// Copies the disks and records the snapshot. `info.running` says
+    /// whether the machine state was written.
+    pub fn finish_snapshot(&self, vm: &str, info: &SnapshotInfo) -> Result<()> {
+        let mut cfg = self.get(vm)?;
+        let dir = self.snapshot_dir(&cfg, info.id);
         let result = (|| {
             for disk in &cfg.disks {
                 fs::copy(
@@ -316,7 +390,7 @@ impl VmManager {
         }
         cfg.snapshots.push(info.clone());
         self.save(&cfg)?;
-        Ok(info)
+        Ok(())
     }
 
     /// Returns the machine to the state saved in a snapshot. Current disk
@@ -333,10 +407,19 @@ impl VmManager {
                 self.resolve_disk(&restored, &disk.path),
             )?;
         }
+        // The machine resumes where the snapshot was taken, or boots.
+        let saved = self.saved_state_path(&cfg.name);
+        let state = dir.join(SNAPSHOT_STATE);
+        if state.is_file() {
+            fs::copy(&state, &saved)?;
+        } else if saved.is_file() {
+            fs::remove_file(&saved)?;
+        }
         restored.name = cfg.name.clone();
         restored.uuid = cfg.uuid;
         restored.snapshots = cfg.snapshots;
-        self.save(&restored)?;
+        restored.validate()?;
+        write_config(&self.config_path(&cfg.name), &restored)?;
         Ok(restored)
     }
 
@@ -351,6 +434,28 @@ impl VmManager {
         }
         Ok(())
     }
+}
+
+/// Whether `new` differs from `old` in what a saved machine state
+/// depends on: memory, processors, firmware, devices and disks. The
+/// description, network attachments, serial port, boot order and the CD
+/// image (but not the drive) may change.
+fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
+    let nics = |c: &VmConfig| -> Vec<_> {
+        c.network
+            .iter()
+            .map(|n| (n.enabled, n.model, n.mac.clone()))
+            .collect()
+    };
+    old.memory_mb != new.memory_mb
+        || old.cpus != new.cpus
+        || old.firmware != new.firmware
+        || old.storage != new.storage
+        || old.disks != new.disks
+        || old.cdrom.is_some() != new.cdrom.is_some()
+        || nics(old) != nics(new)
+        || old.display != new.display
+        || old.usb_tablet != new.usb_tablet
 }
 
 #[cfg(test)]
@@ -439,6 +544,24 @@ mod tests {
         }
         assert!(!m.is_running("test"));
 
+        // A saved machine: snapshots keep its state, restoring brings it
+        // back, restoring a powered-off snapshot drops it.
+        fs::write(m.saved_state_path("test"), b"state").unwrap();
+        let live = m.take_snapshot("test", "saved", "").unwrap();
+        assert!(live.running);
+        let mut more = m.get("test").unwrap();
+        more.memory_mb *= 2;
+        assert!(m.save(&more).is_err());
+        more.memory_mb /= 2;
+        more.description = "notes".into();
+        m.save(&more).unwrap();
+        m.discard_saved_state("test").unwrap();
+        assert!(!m.has_saved_state("test"));
+        m.restore_snapshot("test", "saved").unwrap();
+        assert_eq!(fs::read(m.saved_state_path("test")).unwrap(), b"state");
+        m.restore_snapshot("test", "clean").unwrap();
+        assert!(!m.has_saved_state("test"));
+        m.delete_snapshot("test", "saved").unwrap();
         m.delete_snapshot("test", "clean").unwrap();
         assert!(m.get("test").unwrap().snapshots.is_empty());
         assert_eq!(m.list().unwrap().len(), 2);

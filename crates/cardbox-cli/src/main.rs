@@ -8,7 +8,9 @@ use cardbox_core::{
     Protocol, SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
-use cardbox_vmm::{Machine, MachineOptions, StopReason, hardware_backend_status};
+use cardbox_vmm::{
+    AfterSave, Machine, MachineOptions, PausedHook, StopReason, hardware_backend_status,
+};
 use clap::{Parser, Subcommand};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -173,7 +175,20 @@ enum Command {
         /// keys such as {enter} {tab} {esc} {down} (repeatable).
         #[arg(long = "type", value_name = "SECONDS:TEXT")]
         type_keys: Vec<String>,
+        /// Save the machine state and stop after this many seconds (the
+        /// next start resumes it).
+        #[arg(long, value_name = "SECONDS")]
+        save_after: Option<u64>,
+        /// Take a snapshot of the running machine after a delay:
+        /// "SECONDS:NAME" (repeatable).
+        #[arg(long, value_name = "SECONDS:NAME")]
+        snapshot_after: Vec<String>,
+        /// Ignore the saved state and boot from scratch (it is discarded).
+        #[arg(long)]
+        discard_state: bool,
     },
+    /// Discard the saved state of a machine: it boots from scratch.
+    Discard { vm: String },
     /// Manage snapshots.
     Snapshot {
         vm: String,
@@ -370,6 +385,9 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
         );
     }
     println!("Snapshots:     {}", cfg.snapshots.len());
+    if m.has_saved_state(&cfg.name) {
+        println!("State:         saved (the next start resumes it)");
+    }
 }
 
 fn parse_on_off(s: &str) -> Result<bool, String> {
@@ -669,6 +687,15 @@ fn run(cli: Cli) -> Result<i32> {
             manager.save(&cfg)?;
             println!("Adapter {adapter} of '{}' saved.", cfg.name);
         }
+        Command::Discard { vm } => {
+            let cfg = manager.get(&vm)?;
+            if !manager.has_saved_state(&cfg.name) {
+                println!("'{}' has no saved state.", cfg.name);
+            } else {
+                manager.discard_saved_state(&cfg.name)?;
+                println!("Discarded the saved state of '{}'.", cfg.name);
+            }
+        }
         Command::Delete { vm } => {
             let cfg = manager.get(&vm)?;
             manager.delete(&vm)?;
@@ -739,6 +766,9 @@ fn run(cli: Cli) -> Result<i32> {
             firmware_log,
             screen,
             type_keys,
+            save_after,
+            snapshot_after,
+            discard_state,
         } => {
             let opts = StartOptions {
                 accel,
@@ -750,6 +780,9 @@ fn run(cli: Cli) -> Result<i32> {
                 firmware_log,
                 screen,
                 type_keys,
+                save_after,
+                snapshot_after,
+                discard_state,
             };
             return start(&manager, &vm, opts);
         }
@@ -764,7 +797,8 @@ fn run(cli: Cli) -> Result<i32> {
                     println!("No snapshots.");
                 }
                 for s in cfg.snapshots {
-                    println!("{}  {{{}}}  {}", s.name, s.id, s.description);
+                    let kind = if s.running { "running" } else { "powered off" };
+                    println!("{}  {{{}}}  [{kind}]  {}", s.name, s.id, s.description);
                 }
             }
             SnapshotCmd::Restore { name } => {
@@ -841,6 +875,9 @@ struct StartOptions {
     firmware_log: Option<PathBuf>,
     screen: bool,
     type_keys: Vec<String>,
+    save_after: Option<u64>,
+    snapshot_after: Vec<String>,
+    discard_state: bool,
 }
 
 type SharedStop = std::sync::Arc<std::sync::Mutex<Option<cardbox_vmm::StopHandle>>>;
@@ -913,6 +950,45 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             }
         });
     }
+    if let Some(secs) = o.save_after {
+        let current = current.clone();
+        let path = manager.saved_state_path(&cfg.name);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            let Some(stop) = current.lock().unwrap().clone() else {
+                return;
+            };
+            eprintln!("\n[cardbox] saving the machine state...");
+            let r = stop.save_state(path, AfterSave::Stop, None).recv();
+            if let Ok(Err(e)) = r {
+                eprintln!("\n[cardbox] cannot save the state: {e}");
+            }
+        });
+    }
+    for spec in &o.snapshot_after {
+        let (secs, name) = spec
+            .split_once(':')
+            .with_context(|| format!("--snapshot-after {spec:?}: expected SECONDS:NAME"))?;
+        let secs: u64 = secs
+            .trim()
+            .parse()
+            .with_context(|| format!("--snapshot-after {spec:?}: bad delay"))?;
+        let (current, name, vm) = (current.clone(), name.to_string(), cfg.name.clone());
+        let home = manager.home().to_path_buf();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            let Some(stop) = current.lock().unwrap().clone() else {
+                return;
+            };
+            match live_snapshot(&stop, &home, &vm, &name) {
+                Ok(()) => eprintln!("\n[cardbox] snapshot '{name}' taken"),
+                Err(e) => eprintln!("\n[cardbox] snapshot '{name}' failed: {e:#}"),
+            }
+        });
+    }
+    if o.discard_state {
+        manager.discard_saved_state(&cfg.name)?;
+    }
     if let Some(secs) = o.timeout {
         let p = power_off.clone();
         std::thread::spawn(move || {
@@ -956,8 +1032,21 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             None => None,
         };
         let mut machine = Machine::from_config(manager, &cfg, opts)?;
+        let saved = manager.saved_state_path(&cfg.name);
+        let resumed = saved.is_file();
+        if resumed {
+            machine.restore_state(&saved).with_context(|| {
+                format!(
+                    "cannot resume '{}' (`cardbox discard {}` boots it from scratch)",
+                    cfg.name, cfg.name
+                )
+            })?;
+            // The disks move on from here: the state is used once.
+            std::fs::remove_file(&saved)?;
+        }
         eprintln!(
-            "[cardbox] starting '{}' (backend {}, firmware {})",
+            "[cardbox] {} '{}' (backend {}, firmware {})",
+            if resumed { "resuming" } else { "starting" },
             cfg.name,
             machine.backend_name(),
             machine.firmware()
@@ -1012,6 +1101,33 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             _ => 0,
         });
     }
+}
+
+/// Snapshot of the running machine: its state and a copy of its disks,
+/// taken while it is paused.
+fn live_snapshot(
+    stop: &cardbox_vmm::StopHandle,
+    home: &std::path::Path,
+    vm: &str,
+    name: &str,
+) -> Result<()> {
+    let manager = VmManager::new(home)?;
+    let (mut info, state) = manager.begin_snapshot(vm, name, "")?;
+    info.running = true;
+    let (home, vm_name, done) = (home.to_path_buf(), vm.to_string(), info.clone());
+    let hook: PausedHook = Box::new(move || {
+        let m = VmManager::new(home).map_err(|e| e.to_string())?;
+        m.finish_snapshot(&vm_name, &done)
+            .map_err(|e| e.to_string())
+    });
+    let r = stop
+        .save_state(state, AfterSave::Resume, Some(hook))
+        .recv()
+        .context("the machine stopped")?;
+    if r.is_err() {
+        manager.abandon_snapshot(vm, &info);
+    }
+    Ok(r?)
 }
 
 fn main() {

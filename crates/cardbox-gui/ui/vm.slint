@@ -8,6 +8,8 @@ export component VmWindow inherits Window {
     in property <string> message;
     in property <string> status;
     in property <bool> running: true;
+    // A save or snapshot is in progress.
+    in property <bool> busy;
     // The guest follows the host pointer (USB tablet): hide the host one.
     in property <bool> hide-pointer;
     callback key(string, bool);
@@ -21,6 +23,10 @@ export component VmWindow inherits Window {
     // Presses the ACPI power button: the guest OS shuts down by itself.
     callback acpi-shutdown();
     callback ctrl-alt-del();
+    // Saves the machine state and closes: the next start resumes it.
+    callback save-state();
+    // Snapshot of the running machine (state and disks).
+    callback take-snapshot();
 
     title: root.vm-name + " - CardBox";
     background: #1b1b1f;
@@ -58,6 +64,21 @@ export component VmWindow inherits Window {
                 }
             }
             Rectangle { }
+            Button {
+                text: "Snapshot";
+                enabled: root.running && !root.busy;
+                clicked => {
+                    root.take-snapshot();
+                    fs.focus();
+                }
+            }
+            Button {
+                text: "Salva stato";
+                enabled: root.running && !root.busy;
+                clicked => {
+                    root.save-state();
+                }
+            }
         }
 
         fs := FocusScope {

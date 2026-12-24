@@ -110,6 +110,9 @@ cardbox cdrom Ubuntu --eject
 cardbox attach Ubuntu ./altro.cbd --slot 1      # 0, 1 o 3 (il 2 è il CD/DVD)
 cardbox snapshot Ubuntu take pulito
 cardbox snapshot Ubuntu restore pulito
+cardbox start Ubuntu --save-after 120             # salva lo stato: il prossimo start riprende da lì
+cardbox start Ubuntu --snapshot-after 60:acceso   # snapshot della macchina accesa
+cardbox discard Ubuntu                            # scarta lo stato salvato
 cardbox clone Ubuntu Ubuntu-2
 cardbox start Ubuntu --timeout 60 --regs
 cardbox disk create disco.cbd --size 8192
@@ -139,13 +142,15 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 ## Stato e prossimi passi
 
 Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete, la fase 3 è a
-buon punto e la fase 4 è iniziata (impostazioni per macchina, rete NAT): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
+buon punto e la fase 4 è a buon punto (impostazioni per macchina, rete NAT e interna, SMP,
+SATA, virtio, salvataggio dello stato e snapshot a caldo): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
 Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
 naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
-"Arresta" della finestra). Prossimi passi: snapshot a
-caldo, UEFI e le ultime rifiniture della fase 3.
+"Arresta" della finestra). Con "Salva stato" la macchina si ferma e riprende
+dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
+Prossimi passi: UEFI, dischi differenziali e le ultime rifiniture della fase 3.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

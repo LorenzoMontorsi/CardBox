@@ -595,6 +595,35 @@ impl Vga {
 }
 
 impl PortDevice for Vga {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        let r = self.regs.lock().unwrap();
+        crate::save_fields!(w, r; misc, seq_index, seq, gc_index, gc, crtc_index, crtc,
+            attr_index, attr, attr_flip, dac_read, dac_write, pel_mask, vbe_index);
+        w.put(&r.dac[..]);
+        w.put(&r.vbe[..]);
+        let p = self.planes.lock().unwrap();
+        w.put(&p.mem);
+        w.put(&p.latch);
+    }
+
+    fn load(&mut self, rd: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut r = self.regs.lock().unwrap();
+        crate::load_fields!(rd, r; misc, seq_index, seq, gc_index, gc, crtc_index, crtc,
+            attr_index, attr, attr_flip, dac_read, dac_write, pel_mask, vbe_index);
+        rd.fill(&mut r.dac)?;
+        let vbe: Vec<u16> = rd.get()?;
+        if vbe.len() != r.vbe.len() {
+            return Err(crate::VmmError::State("VGA state of the wrong size".into()));
+        }
+        r.vbe.copy_from_slice(&vbe);
+        let mut p = self.planes.lock().unwrap();
+        p.mem = rd.get()?;
+        p.latch = rd.get()?;
+        drop(p);
+        self.update_window(&r);
+        Ok(())
+    }
+
     /// Mapped with absolute ports as offsets (0x3B4-0x3DA).
     fn read(&mut self, port: u16, _: u8) -> u32 {
         let mut r = self.regs.lock().unwrap();

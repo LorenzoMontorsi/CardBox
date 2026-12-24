@@ -88,6 +88,21 @@ impl AcpiPm {
 }
 
 impl PortDevice for AcpiPm {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        let r = self.regs.lock().unwrap();
+        crate::save_fields!(w, r; status, enable, control);
+        drop(r);
+        w.time(self.start);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut g = self.regs.lock().unwrap();
+        crate::load_fields!(r, g; status, enable, control);
+        drop(g);
+        self.start = r.time()?;
+        Ok(())
+    }
+
     fn read(&mut self, offset: u16, size: u8) -> u32 {
         let r = self.regs.lock().unwrap();
         if offset == 8 && size == 4 {

@@ -156,7 +156,7 @@ pub fn bar_address() -> (Arc<AtomicU64>, BarSink) {
 }
 
 /// EEPROM Microwire bit-banging state.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Eecd {
     old: u32,
     val_in: u32,
@@ -166,6 +166,7 @@ struct Eecd {
 }
 
 /// Transmit state carried across descriptors of one packet.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Tx {
     data: Vec<u8>,
     header: Vec<u8>,
@@ -828,6 +829,25 @@ fn crc32(d: &[u8]) -> u32 {
 }
 
 impl MmioDevice for E1000 {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        let s = self.0.lock().unwrap();
+        crate::save_fields!(w, s; regs, phy, eecd, tx, io_addr);
+        w.put(&s.eeprom[..]);
+        s.irq.save(w);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        let mut s = self.0.lock().unwrap();
+        crate::load_fields!(r, s; regs, phy, eecd, tx, io_addr);
+        let eeprom: Vec<u16> = r.get()?;
+        if eeprom.len() == s.eeprom.len() {
+            s.eeprom.copy_from_slice(&eeprom);
+        }
+        s.irq.load(r)?;
+        s.rx_queue.clear();
+        Ok(())
+    }
+
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
         let mut s = self.0.lock().unwrap();
         let mut at = 0;

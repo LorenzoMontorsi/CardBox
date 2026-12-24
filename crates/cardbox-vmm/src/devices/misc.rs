@@ -19,6 +19,15 @@ impl SystemControlA {
 }
 
 impl PortDevice for SystemControlA {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        w.put(&self.value);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        self.value = r.get()?;
+        Ok(())
+    }
+
     fn read(&mut self, _: u16, _: u8) -> u32 {
         self.value as u32
     }

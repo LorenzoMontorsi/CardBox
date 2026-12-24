@@ -111,6 +111,25 @@ pub struct Pit {
 }
 
 impl Pit {
+    pub fn save(&self, w: &mut crate::state::StateWriter) {
+        for c in &self.ch {
+            crate::save_fields!(w, c; reload, mode, access, bcd, null_count, write_hi_next,
+                write_lo, read_hi_next, latched, status_latched, gate, armed);
+            w.time(c.load_time);
+            w.opt_time(c.next_irq);
+        }
+    }
+
+    pub fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        for c in &mut self.ch {
+            crate::load_fields!(r, c; reload, mode, access, bcd, null_count, write_hi_next,
+                write_lo, read_hi_next, latched, status_latched, gate, armed);
+            c.load_time = r.time()?;
+            c.next_irq = r.opt_time()?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         let now = Instant::now();
         Pit {

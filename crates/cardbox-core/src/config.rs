@@ -306,6 +306,10 @@ pub struct SnapshotInfo {
     pub description: String,
     /// Seconds since the Unix epoch.
     pub created: u64,
+    /// Taken while the machine ran: it holds the machine state and
+    /// resumes running where it was.
+    #[serde(default)]
+    pub running: bool,
 }
 
 /// Persistent definition of a virtual machine (stored as `<name>.cbox`, TOML).

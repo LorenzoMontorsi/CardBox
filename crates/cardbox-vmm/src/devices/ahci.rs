@@ -686,6 +686,40 @@ fn identify_cdrom() -> Vec<u8> {
 }
 
 impl MmioDevice for Ahci {
+    fn save(&mut self, w: &mut crate::state::StateWriter) {
+        crate::save_fields!(w, self; ghc, is);
+        for p in &self.ports {
+            crate::save_fields!(w, p; clb, fb, is, ie, cmd, tfd, sig, ssts, sctl, serr, sact, ci);
+            w.put(&match &p.dev {
+                Some(SataDevice::Cdrom(cd)) => cd.sense,
+                _ => (0, 0),
+            });
+        }
+        self.irq.save(w);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        crate::load_fields!(r, self; ghc, is);
+        for p in &mut self.ports {
+            crate::load_fields!(r, p; clb, fb, is, ie, cmd, tfd, sig, ssts, sctl, serr, sact, ci);
+            let sense: (u8, u8) = r.get()?;
+            if let Some(SataDevice::Cdrom(cd)) = &mut p.dev {
+                cd.sense = sense;
+            }
+        }
+        self.irq.load(r)
+    }
+
+    fn flush(&mut self) {
+        for p in &mut self.ports {
+            if let Some(SataDevice::Disk(d)) = &mut p.dev {
+                if let Err(e) = d.flush() {
+                    log::warn!("SATA disk flush: {e}");
+                }
+            }
+        }
+    }
+
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
         let reg = offset & !3;
         let v = match reg {

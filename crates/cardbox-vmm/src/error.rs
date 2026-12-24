@@ -14,6 +14,8 @@ pub enum VmmError {
     OutOfMemory(u32),
     #[error("no bootable disk: {0}")]
     NotBootable(String),
+    #[error("saved state: {0}")]
+    State(String),
 }
 
 pub type Result<T> = std::result::Result<T, VmmError>;

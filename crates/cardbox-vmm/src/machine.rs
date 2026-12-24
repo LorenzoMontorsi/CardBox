@@ -28,6 +28,7 @@ use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
 use crate::net::nat::{self, NatConfig};
+use crate::state::{StateIn, StateOut, StateReader, StateWriter};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE, open_disk};
 use cardbox_core::{
@@ -35,6 +36,7 @@ use cardbox_core::{
 };
 use std::collections::VecDeque;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -98,6 +100,9 @@ pub enum StopReason {
     TripleFault,
     /// The guest asked for a reset (reboot).
     Reset,
+    /// The machine state was saved ([`StopHandle::save_state`]) and the
+    /// machine stopped.
+    Saved,
 }
 
 impl std::fmt::Display for StopReason {
@@ -109,6 +114,7 @@ impl std::fmt::Display for StopReason {
             StopReason::GuestPowerOff => f.write_str("shut down by the guest (ACPI)"),
             StopReason::TripleFault => f.write_str("triple fault"),
             StopReason::Reset => f.write_str("reset requested by the guest"),
+            StopReason::Saved => f.write_str("state saved"),
         }
     }
 }
@@ -121,9 +127,31 @@ pub struct RunReport {
     pub elapsed: Duration,
 }
 
+/// What the machine does once its state is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSave {
+    /// Go on running (a snapshot of the running machine).
+    Resume,
+    /// Stop: the machine resumes later from the saved state.
+    Stop,
+}
+
+/// Runs while the machine is paused after its state was written, before
+/// it resumes (to copy the disk images that go with the state).
+pub type PausedHook = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
+
+struct SaveRequest {
+    path: PathBuf,
+    after: AfterSave,
+    hook: Option<PausedHook>,
+    done: std::sync::mpsc::Sender<Result<()>>,
+}
+
 /// Cloneable handle that powers the machine off from any thread.
 #[derive(Clone)]
 pub struct StopHandle {
+    save: Arc<Mutex<Option<SaveRequest>>>,
+    save_pending: Arc<AtomicBool>,
     power_off: Arc<AtomicBool>,
     pm: AcpiPm,
     running: Arc<AtomicBool>,
@@ -145,6 +173,45 @@ impl StopHandle {
             self.chipset.notify();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Pauses the machine, writes its whole state (memory, processors,
+    /// devices) to `path`, runs `hook` and then resumes or stops it. The
+    /// receiver gets the outcome. The disks are written out before the
+    /// hook runs.
+    pub fn save_state(
+        &self,
+        path: PathBuf,
+        after: AfterSave,
+        hook: Option<PausedHook>,
+    ) -> std::sync::mpsc::Receiver<Result<()>> {
+        let (done, rx) = std::sync::mpsc::channel();
+        if !self.is_running() {
+            let _ = done.send(Err(VmmError::State("the machine is not running".into())));
+            return rx;
+        }
+        let mut slot = self.save.lock().unwrap();
+        if slot.is_some() {
+            let _ = done.send(Err(VmmError::State("a save is already in progress".into())));
+            return rx;
+        }
+        *slot = Some(SaveRequest {
+            path,
+            after,
+            hook,
+            done,
+        });
+        drop(slot);
+        self.save_pending.store(true, Ordering::SeqCst);
+        for _ in 0..400 {
+            if !self.save_pending.load(Ordering::SeqCst) || !self.is_running() {
+                break;
+            }
+            (self.kicker)();
+            self.chipset.notify();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rx
     }
 
     /// Presses the ACPI power button: an ACPI-aware guest shuts down by
@@ -273,12 +340,23 @@ struct StopFlags {
     keyboard: I8042,
     /// One vCPU stopped: the others must stop too.
     halt_all: Arc<AtomicBool>,
+    /// A save of the machine state is waiting for the vCPUs to stop.
+    save_pending: Arc<AtomicBool>,
+    save: Arc<Mutex<Option<SaveRequest>>>,
+    /// The machine is paused for a save: received frames are dropped.
+    paused: Arc<AtomicBool>,
 }
 
 impl StopFlags {
     fn any(&self) -> bool {
         self.halt_all.load(Ordering::SeqCst)
-            || self.power_off.load(Ordering::SeqCst)
+            || self.save_pending.load(Ordering::SeqCst)
+            || self.stopping()
+    }
+
+    /// The machine is being stopped (not just paused).
+    fn stopping(&self) -> bool {
+        self.power_off.load(Ordering::SeqCst)
             || self.guest_off.load(Ordering::SeqCst)
             || self.reset.load(Ordering::SeqCst)
             || self.exit_code.load(Ordering::SeqCst) >= 0
@@ -594,6 +672,9 @@ impl Machine {
             exit_code: Arc::new(AtomicI32::new(-1)),
             keyboard: keyboard.clone(),
             halt_all: Arc::new(AtomicBool::new(false)),
+            save_pending: Arc::new(AtomicBool::new(false)),
+            save: Arc::new(Mutex::new(None)),
+            paused: Arc::new(AtomicBool::new(false)),
         };
 
         let mut bus = IoBus::new();
@@ -695,7 +776,9 @@ impl Machine {
                         size: e1000::MMIO_SIZE,
                         dev: Box::new(card),
                     });
-                    Box::new(move |f: &[u8]| handle.deliver(f))
+                    let paused = flags.paused.clone();
+                    // Dropped while paused for a save; the card stays.
+                    Box::new(move |f: &[u8]| paused.load(Ordering::SeqCst) || handle.deliver(f))
                 }
                 NicModel::Virtio => {
                     pci.add(dev, 0, virtio::net_pci_function(io_base.clone()));
@@ -703,7 +786,9 @@ impl Machine {
                     let handle = card.handle();
                     let id = bus.add(Box::new(card));
                     bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
-                    Box::new(move |f: &[u8]| handle.deliver(f))
+                    let paused = flags.paused.clone();
+                    // Dropped while paused for a save; the card stays.
+                    Box::new(move |f: &[u8]| paused.load(Ordering::SeqCst) || handle.deliver(f))
                 }
             };
             let r = match n.attachment {
@@ -900,6 +985,8 @@ impl Machine {
 
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
+            save: self.flags.save.clone(),
+            save_pending: self.flags.save_pending.clone(),
             power_off: self.flags.power_off.clone(),
             pm: self.pm.clone(),
             running: self.running.clone(),
@@ -1022,13 +1109,185 @@ impl Machine {
             .unwrap_or(CpuExit::StopRequested))
     }
 
+    /// With the vCPUs stopped: writes the disks out, the state to `path`
+    /// (through a temporary file), and runs the hook.
+    fn save_paused(&mut self, path: &Path, hook: Option<PausedHook>) -> Result<()> {
+        self.flags.paused.store(true, Ordering::SeqCst);
+        let r = (|| {
+            let started = Instant::now();
+            {
+                let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+                for d in m.bus.devices_mut() {
+                    d.flush();
+                }
+                for r in &mut m.mmio {
+                    r.dev.flush();
+                }
+            }
+            let tmp = path.with_extension("tmp");
+            let file = std::fs::File::create(&tmp)?;
+            let w = self.write_state(std::io::BufWriter::with_capacity(1 << 20, file));
+            let w = match w {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            };
+            w.into_inner()
+                .map_err(|e| VmmError::Io(e.into_error()))?
+                .sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            log::info!(
+                "machine state saved to {} in {:.1} s",
+                path.display(),
+                started.elapsed().as_secs_f64()
+            );
+            if let Some(hook) = hook {
+                hook().map_err(VmmError::State)?;
+            }
+            Ok(())
+        })();
+        self.flags.paused.store(false, Ordering::SeqCst);
+        r
+    }
+
+    fn write_state<W: std::io::Write>(&mut self, w: W) -> Result<W> {
+        let mut out = StateOut::new(w)?;
+        let regions: Vec<u64> = self.mem.regions().iter().map(|r| r.size).collect();
+        let mut info = StateWriter::new();
+        info.put(&(self.vcpus.len() as u32));
+        info.put(&regions);
+        out.section("machine", &info.into_bytes())?;
+        for (i, r) in self.mem.regions().iter().enumerate() {
+            // SAFETY: the vCPUs are stopped; the region is r.size bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(r.host_ptr(), r.size as usize) };
+            out.memory(&format!("mem.{i}"), bytes)?;
+        }
+        for (i, v) in self.vcpus.iter_mut().enumerate() {
+            out.section(&format!("cpu.{i}"), &v.save_state()?)?;
+        }
+        let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, d) in m.bus.devices_mut().enumerate() {
+            let mut w = StateWriter::new();
+            d.save(&mut w);
+            out.section(&format!("dev.port.{i}"), &w.into_bytes())?;
+        }
+        for (i, r) in m.mmio.iter_mut().enumerate() {
+            let mut w = StateWriter::new();
+            r.dev.save(&mut w);
+            out.section(&format!("dev.mmio.{i}"), &w.into_bytes())?;
+        }
+        drop(m);
+        Ok(out.finish()?)
+    }
+
+    /// Restores a state written by [`StopHandle::save_state`] into this
+    /// freshly built machine (same configuration), before [`run`](Self::run).
+    pub fn restore_state(&mut self, path: &Path) -> Result<()> {
+        let file = std::fs::File::open(path)?;
+        let mut input = StateIn::new(std::io::BufReader::with_capacity(1 << 20, file))?;
+        let mismatch = |what: &str| {
+            VmmError::State(format!(
+                "the saved state does not match the machine ({what} changed since it was saved)"
+            ))
+        };
+        let mut seen = std::collections::HashSet::new();
+        while let Some(name) = input.next_section()? {
+            let index = |prefix: &str| -> Option<usize> { name.strip_prefix(prefix)?.parse().ok() };
+            if name == "machine" {
+                let data = input.data()?;
+                let mut r = StateReader::new(&data);
+                if r.get::<u32>()? as usize != self.vcpus.len() {
+                    return Err(mismatch("the processor count"));
+                }
+                let regions: Vec<u64> = r.get()?;
+                let now: Vec<u64> = self.mem.regions().iter().map(|r| r.size).collect();
+                if regions != now {
+                    return Err(mismatch("the memory or video memory size"));
+                }
+            } else if let Some(i) = index("mem.") {
+                let r = self
+                    .mem
+                    .regions()
+                    .get(i)
+                    .ok_or_else(|| mismatch("the memory"))?;
+                // SAFETY: the machine has not started; r.size bytes.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts_mut(r.host_ptr(), r.size as usize) };
+                input.memory(bytes)?;
+            } else if let Some(i) = index("cpu.") {
+                let data = input.data()?;
+                self.vcpus
+                    .get_mut(i)
+                    .ok_or_else(|| mismatch("the processor count"))?
+                    .load_state(&data)?;
+            } else if let Some(i) = index("dev.port.") {
+                let data = input.data()?;
+                let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+                let d = m
+                    .bus
+                    .devices_mut()
+                    .nth(i)
+                    .ok_or_else(|| mismatch("the devices"))?;
+                d.load(&mut StateReader::new(&data))?;
+            } else if let Some(i) = index("dev.mmio.") {
+                let data = input.data()?;
+                let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+                let r = m.mmio.get_mut(i).ok_or_else(|| mismatch("the devices"))?;
+                r.dev.load(&mut StateReader::new(&data))?;
+            } else {
+                log::debug!("saved state: section {name} ignored");
+                continue;
+            }
+            seen.insert(name);
+        }
+        let m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        let devices = m.bus.devices_len();
+        let mmio = m.mmio.len();
+        drop(m);
+        let complete = seen.contains("machine")
+            && (0..self.mem.regions().len()).all(|i| seen.contains(&format!("mem.{i}")))
+            && (0..self.vcpus.len()).all(|i| seen.contains(&format!("cpu.{i}")))
+            && (0..devices).all(|i| seen.contains(&format!("dev.port.{i}")))
+            && (0..mmio).all(|i| seen.contains(&format!("dev.mmio.{i}")));
+        if !complete {
+            return Err(mismatch("the devices"));
+        }
+        self.chipset.notify();
+        log::info!("machine state restored from {}", path.display());
+        Ok(())
+    }
+
     /// Runs the guest until it stops. Blocks the calling thread.
     pub fn run(&mut self) -> Result<RunReport> {
         let start = Instant::now();
         let _timer_resolution = TimerResolution::fine();
         self.running.store(true, Ordering::SeqCst);
         let (ticker_stop, ticker) = self.start_ticker();
-        let result = self.run_vcpus();
+        let mut saved = false;
+        let result = loop {
+            let r = self.run_vcpus();
+            if !self.flags.save_pending.load(Ordering::SeqCst) {
+                break r;
+            }
+            let req = self.flags.save.lock().unwrap().take();
+            self.flags.save_pending.store(false, Ordering::SeqCst);
+            let Some(req) = req else { break r };
+            if !matches!(r, Ok(CpuExit::StopRequested)) || self.flags.stopping() {
+                let _ = req.done.send(Err(VmmError::State(
+                    "the machine stopped before the save".into(),
+                )));
+                break r;
+            }
+            let outcome = self.save_paused(&req.path, req.hook);
+            let stop = outcome.is_ok() && req.after == AfterSave::Stop;
+            let _ = req.done.send(outcome);
+            if stop {
+                saved = true;
+                break r;
+            }
+        };
         ticker_stop.store(true, Ordering::SeqCst);
         self.chipset.notify();
         let _ = ticker.join();
@@ -1036,7 +1295,9 @@ impl Machine {
         let exit = result?;
         let flags = &self.flags;
         let code = flags.exit_code.load(Ordering::SeqCst);
-        let reason = if code >= 0 {
+        let reason = if saved {
+            StopReason::Saved
+        } else if code >= 0 {
             StopReason::GuestExit(code as u8)
         } else if flags.power_off.load(Ordering::SeqCst) {
             StopReason::PoweredOff

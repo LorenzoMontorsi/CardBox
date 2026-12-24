@@ -24,11 +24,13 @@ pub mod host;
 pub mod machine;
 pub mod memory;
 pub mod net;
+pub mod state;
 
 pub use backend::{Kicker, hardware_backend_status};
 pub use cpu::{BootState, Registers};
 pub use error::{Result, VmmError};
 pub use machine::{
-    Display, Machine, MachineOptions, Pointer, RunReport, SerialInput, StopHandle, StopReason,
+    AfterSave, Display, Machine, MachineOptions, PausedHook, Pointer, RunReport, SerialInput,
+    StopHandle, StopReason,
 };
 pub use memory::GuestMemory;

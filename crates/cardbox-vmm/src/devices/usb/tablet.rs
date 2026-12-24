@@ -215,6 +215,22 @@ impl Tablet {
 }
 
 impl UsbDevice for Tablet {
+    fn save(&self, w: &mut crate::state::StateWriter) {
+        w.put(&self.ctl);
+        w.put(&(self.hid.idle, self.hid.protocol));
+        let i = self.hid.input.0.lock().unwrap();
+        crate::save_fields!(w, i; x, y, buttons, configured);
+    }
+
+    fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        self.ctl = r.get()?;
+        (self.hid.idle, self.hid.protocol) = r.get()?;
+        let mut i = self.hid.input.0.lock().unwrap();
+        crate::load_fields!(r, i; x, y, buttons, configured);
+        i.changed = true;
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.ctl.reset();
         self.hid.input.0.lock().unwrap().configured = false;
