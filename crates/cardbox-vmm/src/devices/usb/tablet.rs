@@ -224,6 +224,8 @@ impl UsbDevice for Tablet {
 
     fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
         self.ctl = r.get()?;
+        // Only matters while suspended, and then it was allowed.
+        self.ctl.remote_wakeup = true;
         (self.hid.idle, self.hid.protocol) = r.get()?;
         let mut i = self.hid.input.0.lock().unwrap();
         crate::load_fields!(r, i; x, y, buttons, configured);
@@ -238,6 +240,10 @@ impl UsbDevice for Tablet {
 
     fn address(&self) -> u8 {
         self.ctl.address()
+    }
+
+    fn wakes(&self) -> bool {
+        self.ctl.remote_wakeup && self.hid.input.0.lock().unwrap().changed
     }
 
     fn transfer(&mut self, pid: u8, ep: u8, data: &mut [u8]) -> UsbResult {

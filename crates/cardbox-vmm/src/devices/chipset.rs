@@ -52,7 +52,7 @@ impl Chipset {
             self.pic.set_irq(irq, any);
         }
         if let Some(io) = &mut self.ioapic {
-            io.set_line(g, !any);
+            io.set_line(g, any);
         }
     }
 

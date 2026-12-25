@@ -39,13 +39,12 @@ pub type ApicSink = Arc<dyn LocalApic>;
 const MASKED: u64 = 1 << 16;
 const LEVEL: u64 = 1 << 15;
 const REMOTE_IRR: u64 = 1 << 14;
-const ACTIVE_LOW: u64 = 1 << 13;
 
 pub struct IoApic {
     id: u8,
     select: u8,
     redirect: [u64; PINS],
-    /// Input line state (after polarity: true means asserted).
+    /// Input lines asserted by their devices.
     lines: u32,
     /// Pins whose edges must not merge in the local APIC (the timer): they
     /// are sent as level-triggered so that the guest's EOI is reported, and
@@ -113,13 +112,13 @@ impl IoApic {
         })
     }
 
-    /// Sets the level of input `pin` (true = asserted, polarity applied by
-    /// the redirection entry for active-low pins).
-    pub fn set_line(&mut self, pin: usize, high: bool) {
+    /// Asserts or releases input `pin`. The polarity bit of the redirection
+    /// entry is ignored: guests clear it when they mask a pin, and a line
+    /// released meanwhile would look asserted from then on.
+    pub fn set_line(&mut self, pin: usize, asserted: bool) {
         if pin >= PINS {
             return;
         }
-        let asserted = high != (self.redirect[pin] & ACTIVE_LOW != 0);
         let bit = 1u32 << pin;
         let was = self.lines & bit != 0;
         if asserted {
@@ -324,5 +323,35 @@ mod tests {
         assert!(io.pin_pending(2));
         io.eoi(0x30);
         assert!(!io.pin_pending(2));
+    }
+
+    /// Windows masks a pin with 0x10000 (polarity bit clear) while it
+    /// changes the handlers of a shared line. A device letting go of the
+    /// line meanwhile must not leave it asserted.
+    #[test]
+    fn pci_line_released_while_masked() {
+        let (io, sent) = ioapic();
+        let chipset = crate::devices::chipset::ChipsetHandle::new();
+        let mut c = chipset.lock();
+        c.ioapic = Some(io);
+        const PCI: u32 = 0xA000 | 0x81; // level-triggered, active low
+        program(c.ioapic.as_mut().unwrap(), 11, PCI, 1 << 24);
+        assert!(sent.lock().unwrap().is_empty(), "idle line");
+
+        c.set_pci_irq(None, 11, true);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        program(c.ioapic.as_mut().unwrap(), 11, 0x10000, 0);
+        c.set_pci_irq(None, 11, false);
+        c.ioapic.as_mut().unwrap().eoi(0x81);
+        program(c.ioapic.as_mut().unwrap(), 11, PCI, 1 << 24);
+        c.ioapic.as_mut().unwrap().eoi(0x81);
+        assert_eq!(sent.lock().unwrap().len(), 1, "nobody asserts the line");
+
+        // Asserted while masked: sent once unmasked.
+        program(c.ioapic.as_mut().unwrap(), 11, 0x10000, 0);
+        c.set_pci_irq(None, 11, true);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        program(c.ioapic.as_mut().unwrap(), 11, PCI, 1 << 24);
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
 }

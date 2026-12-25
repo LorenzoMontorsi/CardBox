@@ -9,7 +9,7 @@
 
 use super::{UsbDevice, UsbResult};
 use crate::devices::PortDevice;
-use crate::devices::pci::PciIrq;
+use crate::devices::pci::{PciIrq, UhciGate};
 use crate::memory::GuestMemory;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 const CMD_RS: u16 = 0x01;
 const CMD_HCRESET: u16 = 0x02;
 const CMD_GRESET: u16 = 0x04;
+/// Global suspend, and the resume signal that ends it.
+const CMD_EGSM: u16 = 0x08;
+const CMD_FGR: u16 = 0x10;
 
 const STS_USBINT: u16 = 0x01;
 const STS_ERROR: u16 = 0x02;
@@ -28,6 +31,8 @@ const STS_HALTED: u16 = 0x20;
 const PORT_CCS: u16 = 0x0001;
 const PORT_RESET: u16 = 0x0200;
 const PORT_EN: u16 = 0x0004;
+const PORT_RESUME: u16 = 0x0040;
+const PORT_SUSPEND: u16 = 0x1000;
 /// Bits a write does not change (status and the always-one bit 7).
 const PORT_READ_ONLY: u16 = 0x01BB;
 /// Change bits cleared by writing one.
@@ -67,6 +72,7 @@ struct State {
     status2: u8,
     ports: [Port; 2],
     irq: PciIrq,
+    gate: UhciGate,
     mem: Arc<GuestMemory>,
     last_frame: Instant,
 }
@@ -91,11 +97,12 @@ impl State {
     }
 
     fn update_irq(&mut self) {
-        let level = (self.status2 & 1 != 0 && self.intr & 0x04 != 0)
-            || (self.status2 & 2 != 0 && self.intr & 0x08 != 0)
-            || (self.sts & STS_ERROR != 0 && self.intr & 0x01 != 0)
-            || (self.sts & STS_RESUME != 0 && self.intr & 0x02 != 0)
-            || self.sts & (STS_HSE | STS_HCPE) != 0;
+        let level = self.gate.interrupt()
+            && ((self.status2 & 1 != 0 && self.intr & 0x04 != 0)
+                || (self.status2 & 2 != 0 && self.intr & 0x08 != 0)
+                || (self.sts & STS_ERROR != 0 && self.intr & 0x01 != 0)
+                || (self.sts & STS_RESUME != 0 && self.intr & 0x02 != 0)
+                || self.sts & (STS_HSE | STS_HCPE) != 0);
         self.irq.set(level);
     }
 
@@ -120,7 +127,7 @@ impl State {
     fn device(&mut self, addr: u8) -> Option<&mut Box<dyn UsbDevice>> {
         self.ports
             .iter_mut()
-            .filter(|p| p.ctrl & PORT_EN != 0)
+            .filter(|p| p.ctrl & (PORT_EN | PORT_SUSPEND) == PORT_EN)
             .filter_map(|p| p.device.as_mut())
             .find(|d| d.address() == addr)
     }
@@ -245,9 +252,36 @@ impl State {
         }
     }
 
+    /// Lets a suspended device wake the bus: resume detected on its port
+    /// and, in global suspend, the resume interrupt.
+    fn remote_wakeup(&mut self) {
+        let global = self.cmd & CMD_EGSM != 0;
+        for p in &mut self.ports {
+            let suspended = p.ctrl & PORT_SUSPEND != 0;
+            if p.ctrl & PORT_EN == 0
+                || !(suspended || global)
+                || !p.device.as_ref().is_some_and(|d| d.wakes())
+            {
+                continue;
+            }
+            if suspended {
+                p.ctrl |= PORT_RESUME;
+            }
+            if global && self.cmd & CMD_FGR == 0 {
+                self.cmd |= CMD_FGR;
+                self.sts |= STS_RESUME;
+            }
+        }
+    }
+
     /// Plays the frames due since the last call.
     fn tick(&mut self, now: Instant) {
-        if self.cmd & CMD_RS == 0 {
+        if self.gate.bus_master() {
+            self.remote_wakeup();
+        }
+        // The guest may have opened or closed the interrupt gate.
+        self.update_irq();
+        if self.cmd & CMD_RS == 0 || !self.gate.bus_master() {
             self.last_frame = now;
             return;
         }
@@ -280,6 +314,12 @@ impl State {
     }
 
     fn write16(&mut self, reg: u16, v: u16) {
+        log::trace!(
+            "UHCI: {reg:#04x} <- {v:#06x} (cmd {:#x}, sts {:#x}, intr {:#x})",
+            self.cmd,
+            self.sts,
+            self.intr
+        );
         match reg {
             0x00 => {
                 if v & CMD_GRESET != 0 || v & CMD_HCRESET != 0 {
@@ -345,6 +385,7 @@ impl Uhci {
     pub fn new(
         mem: Arc<GuestMemory>,
         irq: PciIrq,
+        gate: UhciGate,
         devices: [Option<Box<dyn UsbDevice>>; 2],
     ) -> Self {
         let [a, b] = devices;
@@ -367,6 +408,7 @@ impl Uhci {
                 },
             ],
             irq,
+            gate,
             mem,
             last_frame: Instant::now(),
         };
@@ -430,13 +472,20 @@ impl PortDevice for Uhci {
     }
 
     fn read(&mut self, offset: u16, size: u8) -> u32 {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
         let reg = offset & !1;
-        match size {
+        if reg == 0x06 {
+            // Drivers check that the frame counter moves just after
+            // starting the controller, when the thread may still sleep.
+            s.tick(Instant::now());
+        }
+        let v = match size {
             1 => (s.read16(reg) >> ((offset & 1) * 8)) as u32 & 0xFF,
             2 => s.read16(reg) as u32,
             _ => s.read16(reg) as u32 | (s.read16(reg + 2) as u32) << 16,
-        }
+        };
+        log::trace!("UHCI: {offset:#04x} -> {v:#06x}");
+        v
     }
 
     fn write(&mut self, offset: u16, size: u8, value: u32) {
@@ -467,7 +516,7 @@ mod tests {
     use super::super::tablet::{Tablet, TabletHandle};
     use super::*;
     use crate::devices::chipset::ChipsetHandle;
-    use crate::devices::pci::PirqRouting;
+    use crate::devices::pci::{PciBus, PirqRouting, piix3_uhci};
 
     /// Builds a schedule by hand, as a driver would, and enumerates the
     /// tablet through the controller.
@@ -479,6 +528,7 @@ mod tests {
         let mut u = Uhci::new(
             mem.clone(),
             irq,
+            UhciGate::default(),
             [Some(Box::new(Tablet::new(input.clone()))), None],
         );
         assert_eq!(u.read(0x10, 2) & 0x83, 0x83, "connected, change, bit 7");
@@ -545,5 +595,144 @@ mod tests {
         u.0.lock().unwrap().run_frame();
         assert_ne!(r(td0 + 4) & TD_TIMEOUT, 0);
         assert_eq!(u.read(0x02, 2) & 2, 2, "error interrupt status");
+    }
+
+    /// A driver that lets go of the controller closes the interrupt gate in
+    /// configuration space: a transfer completing later must not leave the
+    /// shared line asserted, with nobody to release it.
+    #[test]
+    fn interrupt_gate() {
+        let gate = UhciGate::default();
+        let mut pci = PciBus::new(
+            vec![(1, 2, piix3_uhci(Default::default(), &gate))],
+            Default::default(),
+        );
+        let mut config = |reg: u32, v: u32| {
+            pci.write(0, 4, 0x8000_0000 | 1 << 11 | 2 << 8 | reg);
+            pci.write(4, 2, v);
+        };
+        let chipset = ChipsetHandle::new();
+        let irq = PciIrq::new(PirqRouting::default(), chipset.clone(), 1, 3);
+        let mem = Arc::new(GuestMemory::new(2).unwrap());
+        let u = Uhci::new(mem, irq, gate.clone(), [None, None]);
+        let mut s = u.0.lock().unwrap();
+        s.intr = 0x0F;
+        (s.status2, s.sts) = (1, STS_USBINT);
+        let mut asserted = || {
+            s.tick(Instant::now());
+            s.irq.asserted()
+        };
+        config(0xC0, 0x2000);
+        assert!(asserted());
+        config(0xC0, 0);
+        assert!(!asserted());
+        config(0xC0, 0x2000);
+        assert!(asserted());
+
+        // Windows takes the bus away from a running controller: it must not
+        // read a schedule that is no longer there, and report errors.
+        (s.status2, s.sts) = (0, 0);
+        s.cmd = CMD_RS;
+        let (fl, td) = (0x10000u32, 0x11000u32);
+        s.flbase = fl;
+        for i in 0..1024 {
+            s.write32(fl + i * 4, td);
+        }
+        s.write32(td, LINK_TERMINATE);
+        s.write32(td + 4, TD_ACTIVE | TD_ERRORS);
+        s.write32(td + 8, 0x69 | 7 << 8); // IN from an absent device
+        let mut frames = || {
+            s.last_frame = Instant::now() - Duration::from_millis(5);
+            s.tick(Instant::now());
+            s.irq.asserted()
+        };
+        config(0x04, 0x00);
+        assert!(!gate.bus_master());
+        assert!(!frames());
+        config(0x04, 0x05);
+        assert!(frames(), "the error is reported once it runs");
+    }
+
+    /// Windows suspends an idle tablet, then the controller: moving the
+    /// pointer wakes both.
+    #[test]
+    fn suspend_and_remote_wakeup() {
+        let input = TabletHandle::default();
+        let mut tablet = Tablet::new(input.clone());
+        let mut feature = |request: u8| {
+            let mut setup = [0x00, request, 1, 0, 0, 0, 0, 0];
+            tablet.transfer(super::super::PID_SETUP, 0, &mut setup);
+            tablet.transfer(super::super::PID_IN, 0, &mut []);
+            let mut setup = [0x80, 0, 0, 0, 0, 0, 2, 0];
+            tablet.transfer(super::super::PID_SETUP, 0, &mut setup);
+            let mut status = [0u8; 2];
+            tablet.transfer(super::super::PID_IN, 0, &mut status);
+            status[0]
+        };
+        assert_eq!(feature(3), 2, "remote wakeup allowed");
+        assert_eq!(feature(1), 0);
+        assert_eq!(feature(3), 2);
+
+        let irq = PciIrq::new(PirqRouting::default(), ChipsetHandle::new(), 1, 3);
+        let mem = Arc::new(GuestMemory::new(2).unwrap());
+        let mut u = Uhci::new(
+            mem,
+            irq,
+            UhciGate::default(),
+            [Some(Box::new(tablet)), None],
+        );
+        let tick = |u: &Uhci| u.0.lock().unwrap().tick(Instant::now());
+        // Reset has cleared the permission: enumerate again, as a host does.
+        u.write(0x10, 2, 0x0004);
+        {
+            let mut s = u.0.lock().unwrap();
+            let d = s.ports[0].device.as_mut().unwrap();
+            let mut setup = [0x00, 3, 1, 0, 0, 0, 0, 0];
+            d.transfer(super::super::PID_SETUP, 0, &mut setup);
+            d.transfer(super::super::PID_IN, 0, &mut []);
+        }
+        u.write(0x04, 2, 0x0F);
+        u.write(0x10, 2, 0x1085);
+        assert!(u.0.lock().unwrap().device(0).is_none(), "suspended");
+        u.write(0x00, 2, 0x0088);
+        tick(&u);
+        assert_eq!(u.read(0x02, 2) & 0x04, 0, "nothing to report");
+
+        input.update(100, 100, 0, 0);
+        tick(&u);
+        assert_eq!(u.read(0x02, 2) & 0x04, 0x04, "resume interrupt");
+        assert!(u.0.lock().unwrap().irq.asserted());
+        assert_eq!(u.read(0x10, 2) & 0x40, 0x40, "resume on the port");
+        // The driver acknowledges once, and is not interrupted again.
+        u.write(0x02, 2, 0x04);
+        tick(&u);
+        assert!(!u.0.lock().unwrap().irq.asserted());
+        u.write(0x00, 2, 0x0080);
+        u.write(0x00, 2, 0x0081);
+        u.write(0x10, 2, 0x10C5);
+        u.write(0x10, 2, 0x0085);
+        assert!(u.0.lock().unwrap().device(0).is_some());
+        assert_eq!(u.read(0x10, 2) & 0x1040, 0);
+    }
+
+    /// Windows gives up on a controller whose frame counter stands still
+    /// when it has just been started.
+    #[test]
+    fn frame_counter_moves_at_once() {
+        let irq = PciIrq::new(PirqRouting::default(), ChipsetHandle::new(), 1, 3);
+        let mem = Arc::new(GuestMemory::new(2).unwrap());
+        for i in 0..1024u64 {
+            mem.write(0x10_0000 + i * 4, &LINK_TERMINATE.to_le_bytes());
+        }
+        let mut u = Uhci::new(mem, irq, UhciGate::default(), [None, None]);
+        u.write(0x08, 4, 0x10_0000);
+        for _ in 0..20 {
+            u.write(0x00, 2, 0x0080);
+            u.write(0x06, 2, 0x0401);
+            u.write(0x00, 2, 0x0081);
+            assert_eq!(u.read(0x02, 2) & 0x20, 0, "running");
+            std::thread::sleep(Duration::from_millis(2));
+            assert_ne!(u.read(0x06, 2), 0x0401);
+        }
     }
 }

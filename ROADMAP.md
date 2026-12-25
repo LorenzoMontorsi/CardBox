@@ -86,13 +86,24 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    provato con tpm2-tools
 12. ✅ Risoluzione del monitor per macchina (EDID nel BAR2 della scheda video), immagine
    ridimensionata senza sgranare, schermo intero
-13. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- virtio moderno (1.0, MSI-X), multiqueue, audio
-- Prova di un'installazione di Windows 11
+13. ✅ Windows 10 (32 bit, BIOS) e Windows 11 (UEFI, Secure Boot, TPM) installati da zero:
+   comandi dei dischi in parallelo ai processori, linee di interrupt PCI, sospensione e
+   risveglio del controller USB, topologia dei processori AMD, orologio in ora locale
+14. ✅ Tastiera: al sistema ospite arrivano i tasti fisici, con qualsiasi layout
+15. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+- Tabelle SMBIOS (marca, modello, socket dei processori) anche con UEFI
+- TPM: comando 0x171 chiesto da Windows 11 (evento 15 nel registro di sistema, senza effetti visti)
+- Audio: Intel HD Audio, con i driver già presenti nei sistemi
+- virtio moderno (1.0, MSI-X), multiqueue, virtio-gpu (risoluzione che segue la finestra)
+- CD "CardBox Guest Additions": driver virtio-win già firmati (verificare licenza e firma con
+  Secure Boot attivo) e un programma in modalità utente per appunti e cartelle condivise.
+  Mai driver non firmati né la modalità test di Windows, nel guest e sull'host
 - Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
   e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
 - HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)
 - SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
+- Alla fine: installer grafico multipiattaforma (Windows, Linux, macOS) in Rust e Slint, senza
+  runtime da installare a parte
 
 ## Fase 5: altri host ⏳
 - macOS Intel: backend Hypervisor.framework

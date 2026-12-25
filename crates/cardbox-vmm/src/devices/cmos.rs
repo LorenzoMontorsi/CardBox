@@ -11,14 +11,49 @@ pub const REG_D: usize = 0x0D;
 pub struct Cmos {
     index: usize,
     nvram: [u8; 128],
+    /// The clock shows the local time of the host, not UTC.
+    local: bool,
 }
 
-/// (year, month, day, hours, minutes, seconds, weekday 1-7) in UTC.
-fn now_utc() -> (u32, u32, u32, u32, u32, u32, u32) {
-    let secs = SystemTime::now()
+/// Seconds to add to UTC for the local time of the host, now.
+#[cfg(windows)]
+fn local_offset(_utc: u64) -> i64 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut z = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `z` is a valid structure to fill.
+    let season = match unsafe { GetTimeZoneInformation(&mut z) } {
+        1 => z.StandardBias,
+        2 => z.DaylightBias,
+        _ => 0,
+    };
+    -((z.Bias + season) as i64) * 60
+}
+
+#[cfg(unix)]
+fn local_offset(utc: u64) -> i64 {
+    let t = utc as libc::time_t;
+    // SAFETY: plain C structure, filled by the call below.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff as i64
+}
+
+/// (year, month, day, hours, minutes, seconds, weekday 1-7), in UTC or in
+/// the local time of the host.
+fn now(local: bool) -> (u32, u32, u32, u32, u32, u32, u32) {
+    let utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let offset = if local { local_offset(utc) } else { 0 };
+    civil(utc.saturating_add_signed(offset))
+}
+
+/// Calendar date and time of `secs` seconds after 1970.
+fn civil(secs: u64) -> (u32, u32, u32, u32, u32, u32, u32) {
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     // Howard Hinnant's civil_from_days.
@@ -55,7 +90,16 @@ impl Cmos {
         nvram[REG_A] = 0x26; // 32.768 kHz, 1024 Hz periodic rate
         nvram[REG_B] = 0x02; // 24 hour, BCD
         nvram[REG_D] = 0x80; // battery good
-        Cmos { index: 0, nvram }
+        Cmos {
+            index: 0,
+            nvram,
+            local: false,
+        }
+    }
+
+    /// The clock shows the local time of the host rather than UTC.
+    pub fn set_local(&mut self, local: bool) {
+        self.local = local;
     }
 
     pub fn set(&mut self, index: usize, value: u8) {
@@ -93,7 +137,7 @@ impl Cmos {
     }
 
     fn read_reg(&mut self, i: usize) -> u8 {
-        let (y, mo, d, h, mi, s, wd) = now_utc();
+        let (y, mo, d, h, mi, s, wd) = now(self.local);
         match i {
             0x00 => self.encode(s),
             0x02 => self.encode(mi),
@@ -164,5 +208,17 @@ mod tests {
         assert!(year >> 4 <= 9 && year & 0xF <= 9, "BCD year {year:#x}");
         c.write(0, 1, 0x32);
         assert_eq!(c.read(1, 1), 0x20);
+    }
+
+    #[test]
+    fn local_time() {
+        // Friday 25 December 2026, 18:30:05.
+        assert_eq!(civil(1_798_223_405), (2026, 12, 25, 18, 30, 5, 6));
+        let offset = local_offset(1_798_223_405);
+        assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0, "{offset}");
+        let minutes = |t: (u32, u32, u32, u32, u32, u32, u32)| (t.3 * 60 + t.4) as i64;
+        let apart = minutes(now(true)) - minutes(now(false)) - offset / 60;
+        // The minute may change between the two readings.
+        assert!(matches!(apart.rem_euclid(1440), 0 | 1 | 1439), "{apart}");
     }
 }

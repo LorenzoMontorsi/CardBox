@@ -11,7 +11,7 @@ use cardbox_core::disk::{BlockDevice, SECTOR_SIZE};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 
 pub const PRIMARY_CMD: u16 = 0x1F0;
 pub const PRIMARY_CTRL: u16 = 0x3F6;
@@ -294,8 +294,50 @@ const BM_ST_ACTIVE: u8 = 0x01;
 const BM_ST_ERROR: u8 = 0x02;
 const BM_ST_IRQ: u8 = 0x04;
 
+/// Work of a device that may take long on a slow host disk.
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    Flush,
+    Dma(DmaOp),
+}
+
+/// How a [`Work`] went.
+enum Outcome {
+    Done,
+    /// The transfer is over, but the PRD table did not match its size.
+    BadTable,
+    DiskError(u8),
+    CdError,
+}
+
+struct Job {
+    device: AtaDevice,
+    work: Work,
+    mem: Option<Arc<GuestMemory>>,
+    prd: u32,
+}
+
+/// Where the thread leaves the device and the result.
+type Finished = Arc<(Mutex<Option<(AtaDevice, Outcome)>>, Condvar)>;
+
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    finished: Finished,
+}
+
+/// Work in progress: the thread has the device.
+struct Busy {
+    slot: usize,
+    work: Work,
+    /// The guest reset the channel meanwhile.
+    reset: bool,
+}
+
 pub struct AtaChannel {
     devices: [Option<AtaDevice>; 2],
+    /// None: work is done at once, by the caller.
+    worker: Option<Worker>,
+    busy: Option<Busy>,
     irq: u8,
     chipset: Option<ChipsetHandle>,
     error: u8,
@@ -329,6 +371,8 @@ impl AtaChannel {
     ) -> Self {
         let mut c = AtaChannel {
             devices: [master, slave],
+            worker: None,
+            busy: None,
             irq,
             chipset,
             error: 0x01,
@@ -359,8 +403,103 @@ impl AtaChannel {
         self
     }
 
+    /// Shares the channel and gives it a thread for DMA transfers and
+    /// flushes, so a slow host disk never holds a vCPU.
+    pub fn threaded(self) -> Arc<Mutex<Self>> {
+        let empty = self.empty();
+        let channel = Arc::new(Mutex::new(self));
+        if empty {
+            return channel;
+        }
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let finished = Finished::default();
+        let (weak, results): (Weak<Mutex<Self>>, _) = (Arc::downgrade(&channel), finished.clone());
+        std::thread::Builder::new()
+            .name("cardbox-ide".into())
+            .spawn(move || {
+                for mut job in queue {
+                    let outcome = execute(&mut job.device, job.work, job.mem.as_deref(), job.prd);
+                    drop(job.mem);
+                    *results.0.lock().unwrap() = Some((job.device, outcome));
+                    results.1.notify_all();
+                    if let Some(c) = weak.upgrade() {
+                        c.lock().unwrap_or_else(|e| e.into_inner()).collect();
+                    }
+                }
+            })
+            .expect("cannot start a disk thread");
+        channel.lock().unwrap().worker = Some(Worker { jobs, finished });
+        channel
+    }
+
+    /// Runs `work` on the selected device, on the thread if there is one.
+    fn run(&mut self, work: Work) {
+        let slot = self.selected();
+        let Some(mut device) = self.devices[slot].take() else {
+            return self.abort(ERR_ABRT);
+        };
+        let (mem, prd) = (self.mem.clone(), self.bm_prd);
+        match &self.worker {
+            Some(w) => {
+                self.status = ST_BSY;
+                self.busy = Some(Busy {
+                    slot,
+                    work,
+                    reset: false,
+                });
+                let job = Job {
+                    device,
+                    work,
+                    mem,
+                    prd,
+                };
+                w.jobs.send(job).expect("the disk thread is gone");
+            }
+            None => {
+                let outcome = execute(&mut device, work, mem.as_deref(), prd);
+                self.devices[slot] = Some(device);
+                self.complete(work, outcome);
+            }
+        }
+    }
+
+    /// Takes the result of the thread, if it is ready.
+    fn collect(&mut self) {
+        let Some(w) = &self.worker else { return };
+        let result = w.finished.0.lock().unwrap().take();
+        if let Some((device, outcome)) = result {
+            self.finish_job(device, outcome);
+        }
+    }
+
+    /// Waits for the work in progress.
+    fn drain(&mut self) {
+        let (Some(_), Some(w)) = (&self.busy, &self.worker) else {
+            return;
+        };
+        let ready = w
+            .finished
+            .1
+            .wait_while(w.finished.0.lock().unwrap(), |r| r.is_none());
+        let result = ready.unwrap().take();
+        if let Some((device, outcome)) = result {
+            self.finish_job(device, outcome);
+        }
+    }
+
+    fn finish_job(&mut self, device: AtaDevice, outcome: Outcome) {
+        let Some(busy) = self.busy.take() else { return };
+        self.devices[busy.slot] = Some(device);
+        if busy.reset {
+            self.bm_status &= !BM_ST_ACTIVE;
+            self.soft_reset();
+        } else {
+            self.complete(busy.work, outcome);
+        }
+    }
+
     fn empty(&self) -> bool {
-        self.devices.iter().all(Option::is_none)
+        self.busy.is_none() && self.devices.iter().all(Option::is_none)
     }
 
     fn selected(&self) -> usize {
@@ -602,16 +741,7 @@ impl AtaChannel {
                 self.error = 0x01;
             }
             0xE7 | 0xEA => {
-                let ok = match self.dev() {
-                    Some(AtaDevice::Disk(d)) => d.flush().is_ok(),
-                    _ => true,
-                };
-                if ok {
-                    self.finish();
-                    self.raise_irq();
-                } else {
-                    self.abort(ERR_ABRT)
-                }
+                self.run(Work::Flush);
             }
             0x91 | 0xEF | 0x10..=0x1F | 0x40 | 0x41 | 0x70 | 0xE0..=0xE3 | 0xE5 | 0xC6 => {
                 if cmd == 0xE5 {
@@ -734,117 +864,56 @@ impl AtaChannel {
         }
     }
 
-    /// Calls `f(gpa, len)` for each region of the PRD table until it returns
-    /// false or the table ends.
-    fn prd_walk(&self, mem: &GuestMemory, mut f: impl FnMut(u64, usize) -> bool) {
-        let mut addr = (self.bm_prd & !3) as u64;
-        for _ in 0..8192 {
-            let mut e = [0u8; 8];
-            if !mem.read(addr, &mut e) {
-                return;
+    fn run_dma(&mut self) {
+        match (self.dma.take(), self.mem.clone()) {
+            (Some(op @ DmaOp::Reply), Some(mem)) => {
+                let data = std::mem::take(&mut self.buf);
+                let outcome = if dma_to_memory(&mem, self.bm_prd, &data) {
+                    Outcome::Done
+                } else {
+                    Outcome::BadTable
+                };
+                self.complete(Work::Dma(op), outcome);
             }
-            let base = (u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & !1) as u64;
-            let len = match u16::from_le_bytes([e[4], e[5]]) {
-                0 => 0x10000,
-                n => n as usize,
-            };
-            if !f(base, len) || e[7] & 0x80 != 0 {
-                return;
-            }
-            addr += 8;
+            (Some(op), Some(_)) => self.run(Work::Dma(op)),
+            _ => {}
         }
     }
 
-    /// Copies `data` into the buffers of the PRD table; false if it was
-    /// too small.
-    fn dma_to_memory(&self, mem: &GuestMemory, data: &[u8]) -> bool {
-        let mut pos = 0;
-        self.prd_walk(mem, |gpa, len| {
-            let n = len.min(data.len() - pos);
-            mem.write(gpa, &data[pos..pos + n]);
-            pos += n;
-            pos < data.len()
-        });
-        pos == data.len()
-    }
-
-    fn dma_from_memory(&self, mem: &GuestMemory, out: &mut [u8]) -> bool {
-        let mut pos = 0;
-        let total = out.len();
-        self.prd_walk(mem, |gpa, len| {
-            let n = len.min(total - pos);
-            if !mem.read(gpa, &mut out[pos..pos + n]) {
-                out[pos..pos + n].fill(0);
+    /// Reports the end of `work` to the guest.
+    fn complete(&mut self, work: Work, outcome: Outcome) {
+        let Work::Dma(op) = work else {
+            if matches!(outcome, Outcome::Done) {
+                self.finish();
+                self.raise_irq();
+            } else {
+                self.abort(ERR_ABRT);
             }
-            pos += n;
-            pos < total
-        });
-        pos == total
-    }
-
-    fn run_dma(&mut self) {
-        let (Some(op), Some(mem)) = (self.dma.take(), self.mem.clone()) else {
             return;
         };
-        let ok: bool;
-        match op {
-            DmaOp::DiskRead { lba, count } => {
-                let mut data = vec![0u8; count as usize * SECTOR_SIZE];
-                let res = match self.dev() {
-                    Some(AtaDevice::Disk(d)) => d.read_sectors(lba, &mut data),
-                    _ => Err(cardbox_core::Error::Invalid("no disk".into())),
-                };
-                match res {
-                    Ok(()) => ok = self.dma_to_memory(&mem, &data),
-                    Err(e) => {
-                        self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ | BM_ST_ERROR;
-                        return self.abort(Self::disk_error(&e));
-                    }
-                }
-                self.set_address(lba + count as u64 - 1);
-                self.finish();
-            }
-            DmaOp::DiskWrite { lba, count } => {
-                let mut data = vec![0u8; count as usize * SECTOR_SIZE];
-                ok = self.dma_from_memory(&mem, &mut data);
-                let res = match self.dev() {
-                    Some(AtaDevice::Disk(d)) => d.write_sectors(lba, &data),
-                    _ => Err(cardbox_core::Error::Invalid("no disk".into())),
-                };
-                if let Err(e) = res {
-                    self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ | BM_ST_ERROR;
-                    return self.abort(Self::disk_error(&e));
-                }
-                self.set_address(lba + count as u64 - 1);
-                self.finish();
-            }
-            DmaOp::CdRead { lba, count } => {
-                let mut data = Vec::with_capacity(count as usize * CD_SECTOR);
-                let res = match self.dev() {
-                    Some(AtaDevice::Cdrom(cd)) => cd.read(lba, count as usize, &mut data),
-                    _ => Err(std::io::ErrorKind::NotFound.into()),
-                };
-                if let Err(e) = res {
-                    log::warn!("CD-ROM DMA read at {lba} failed: {e}");
-                    self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ | BM_ST_ERROR;
-                    return self.atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
-                }
-                ok = self.dma_to_memory(&mem, &data);
-            }
-            DmaOp::Reply => {
-                let data = std::mem::take(&mut self.buf);
-                ok = self.dma_to_memory(&mem, &data);
-            }
-        }
-        if !ok {
-            log::debug!("bus master: PRD table smaller than the transfer");
-        }
-        // Transfer done: the bus master is idle and has an interrupt.
+        // The bus master is idle and has an interrupt.
         self.bm_status = (self.bm_status & !BM_ST_ACTIVE) | BM_ST_IRQ;
-        if matches!(op, DmaOp::CdRead { .. } | DmaOp::Reply) {
-            self.atapi_complete();
-        } else {
-            self.raise_irq();
+        match outcome {
+            Outcome::DiskError(e) => {
+                self.bm_status |= BM_ST_ERROR;
+                return self.abort(e);
+            }
+            Outcome::CdError => {
+                self.bm_status |= BM_ST_ERROR;
+                return self.atapi_check_condition(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
+            }
+            Outcome::BadTable => {
+                log::debug!("bus master: PRD table smaller than the transfer")
+            }
+            Outcome::Done => {}
+        }
+        match op {
+            DmaOp::CdRead { .. } | DmaOp::Reply => self.atapi_complete(),
+            DmaOp::DiskRead { lba, count } | DmaOp::DiskWrite { lba, count } => {
+                self.set_address(lba + count as u64 - 1);
+                self.finish();
+                self.raise_irq();
+            }
         }
     }
 
@@ -1015,14 +1084,130 @@ impl AtaChannel {
     }
 
     fn status(&self) -> u8 {
-        if self.present() { self.status } else { 0 }
+        if self.busy.is_some() || self.present() {
+            self.status
+        } else {
+            0
+        }
     }
 
     fn soft_reset(&mut self) {
+        if let Some(b) = &mut self.busy {
+            b.reset = true; // done when the device ends its work
+            return;
+        }
+        self.dma = None;
         self.transfer = Transfer::None;
         self.error = 0x01;
         self.device = 0xA0;
         self.set_signature();
+    }
+}
+
+/// Runs `work` on its device, away from the channel's state.
+fn execute(device: &mut AtaDevice, work: Work, mem: Option<&GuestMemory>, prd: u32) -> Outcome {
+    let table = |fits| {
+        if fits {
+            Outcome::Done
+        } else {
+            Outcome::BadTable
+        }
+    };
+    let (op, mem) = match (work, mem) {
+        (Work::Dma(op), Some(mem)) => (op, mem),
+        _ => {
+            let flushed = match device {
+                AtaDevice::Disk(d) => d.flush().is_ok(),
+                AtaDevice::Cdrom(_) => true,
+            };
+            return if flushed {
+                Outcome::Done
+            } else {
+                Outcome::DiskError(ERR_ABRT)
+            };
+        }
+    };
+    match (op, device) {
+        (DmaOp::DiskRead { lba, count }, AtaDevice::Disk(d)) => {
+            let mut data = vec![0u8; count as usize * SECTOR_SIZE];
+            match d.read_sectors(lba, &mut data) {
+                Ok(()) => table(dma_to_memory(mem, prd, &data)),
+                Err(e) => Outcome::DiskError(AtaChannel::disk_error(&e)),
+            }
+        }
+        (DmaOp::DiskWrite { lba, count }, AtaDevice::Disk(d)) => {
+            let mut data = vec![0u8; count as usize * SECTOR_SIZE];
+            let fits = dma_from_memory(mem, prd, &mut data);
+            match d.write_sectors(lba, &data) {
+                Ok(()) => table(fits),
+                Err(e) => Outcome::DiskError(AtaChannel::disk_error(&e)),
+            }
+        }
+        (DmaOp::CdRead { lba, count }, AtaDevice::Cdrom(cd)) => {
+            let mut data = Vec::with_capacity(count as usize * CD_SECTOR);
+            match cd.read(lba, count as usize, &mut data) {
+                Ok(()) => table(dma_to_memory(mem, prd, &data)),
+                Err(e) => {
+                    log::warn!("CD-ROM DMA read at {lba} failed: {e}");
+                    Outcome::CdError
+                }
+            }
+        }
+        _ => Outcome::DiskError(ERR_ABRT),
+    }
+}
+
+/// Calls `f(gpa, len)` for each region of the PRD table until it returns
+/// false or the table ends.
+fn prd_walk(mem: &GuestMemory, prd: u32, mut f: impl FnMut(u64, usize) -> bool) {
+    let mut addr = (prd & !3) as u64;
+    for _ in 0..8192 {
+        let mut e = [0u8; 8];
+        if !mem.read(addr, &mut e) {
+            return;
+        }
+        let base = (u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & !1) as u64;
+        let len = match u16::from_le_bytes([e[4], e[5]]) {
+            0 => 0x10000,
+            n => n as usize,
+        };
+        if !f(base, len) || e[7] & 0x80 != 0 {
+            return;
+        }
+        addr += 8;
+    }
+}
+
+/// Copies `data` into the buffers of the PRD table; false if it was
+/// too small.
+fn dma_to_memory(mem: &GuestMemory, prd: u32, data: &[u8]) -> bool {
+    let mut pos = 0;
+    prd_walk(mem, prd, |gpa, len| {
+        let n = len.min(data.len() - pos);
+        mem.write(gpa, &data[pos..pos + n]);
+        pos += n;
+        pos < data.len()
+    });
+    pos == data.len()
+}
+
+fn dma_from_memory(mem: &GuestMemory, prd: u32, out: &mut [u8]) -> bool {
+    let mut pos = 0;
+    let total = out.len();
+    prd_walk(mem, prd, |gpa, len| {
+        let n = len.min(total - pos);
+        if !mem.read(gpa, &mut out[pos..pos + n]) {
+            out[pos..pos + n].fill(0);
+        }
+        pos += n;
+        pos < total
+    });
+    pos == total
+}
+
+impl Drop for AtaChannel {
+    fn drop(&mut self) {
+        self.drain(); // the disk image is no longer in use afterwards
     }
 }
 
@@ -1046,6 +1231,7 @@ pub(crate) fn put_string(words: &mut [u16], s: &str) {
 
 impl PortDevice for AtaChannel {
     fn save(&mut self, w: &mut crate::state::StateWriter) {
+        self.drain();
         crate::save_fields!(w, self; error, count, lba, device, status, nien, buf, pos, transfer,
             byte_limit, features, packet_dma, dma, bm_cmd, bm_status, bm_prd);
         for d in &self.devices {
@@ -1057,6 +1243,7 @@ impl PortDevice for AtaChannel {
     }
 
     fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
+        self.drain();
         crate::load_fields!(r, self; error, count, lba, device, status, nien, buf, pos, transfer,
             byte_limit, features, packet_dma, dma, bm_cmd, bm_status, bm_prd);
         for d in &mut self.devices {
@@ -1069,6 +1256,7 @@ impl PortDevice for AtaChannel {
     }
 
     fn flush(&mut self) {
+        self.drain();
         for d in self.devices.iter_mut().flatten() {
             if let AtaDevice::Disk(disk) = d {
                 if let Err(e) = disk.flush() {
@@ -1107,6 +1295,9 @@ impl PortDevice for AtaChannel {
     }
 
     fn write(&mut self, offset: u16, size: u8, value: u32) {
+        if self.busy.is_some() && offset != 8 {
+            return; // as real drives do while BSY is set
+        }
         match offset {
             0 => {
                 self.data_write16(value as u16);
@@ -1228,6 +1419,37 @@ mod tests {
         setup_lba(&mut c, 9, 1);
         c.write(7, 1, 0x20);
         assert_eq!(c.read(0, 2) & 0xFF, 0x77);
+    }
+
+    #[test]
+    fn threaded_dma_and_reset() {
+        let (_dir, c) = disk_channel();
+        let mem = Arc::new(GuestMemory::new(1).unwrap());
+        let c = c.with_dma(mem.clone()).threaded();
+        mem.write(0x1000, &[0x00, 0x20, 0, 0, 0x00, 0x02, 0, 0x80]);
+        let start = || {
+            let mut c = c.lock().unwrap();
+            for (i, b) in 0x1000u32.to_le_bytes().iter().enumerate() {
+                c.bm_write(4 + i as u16, *b);
+            }
+            setup_lba(&mut c, 5, 1);
+            c.write(7, 1, 0xC8);
+            c.bm_write(0, 0x09);
+        };
+        start();
+        while c.lock().unwrap().status() & ST_BSY != 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(mem.read_u8(0x2000), 0x11);
+        assert_eq!(c.lock().unwrap().bm_read(2) & 0x05, BM_ST_IRQ);
+        c.lock().unwrap().bm_write(2, BM_ST_IRQ);
+        c.lock().unwrap().bm_write(0, 0);
+        start();
+        let mut c = c.lock().unwrap();
+        c.write(8, 1, 4); // soft reset, perhaps with the transfer running
+        c.drain();
+        assert_eq!(c.status(), ST_DRDY | ST_DSC);
+        assert_eq!(c.read(2, 1), 1); // signature
     }
 
     #[test]

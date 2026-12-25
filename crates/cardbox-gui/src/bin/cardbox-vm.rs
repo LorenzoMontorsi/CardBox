@@ -17,12 +17,21 @@ use cardbox_vmm::{
     AfterSave, Display, Machine, MachineOptions, PausedHook, Pointer, SerialInput, StopHandle,
     StopReason,
 };
+use physical_keys::PhysicalKeys;
+use slint::winit_030::winit::event::{ElementState, WindowEvent};
+use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "../physical_keys.rs"]
+mod physical_keys;
 
 slint::include_modules!();
 
@@ -538,10 +547,57 @@ fn main() -> Result<()> {
         });
     }
 
+    // Keys go to the guest as physical keys, before Slint sees them; the
+    // text of the key is the fallback for those without a scan code.
+    let sent = Rc::new(Cell::new(false));
+    {
+        let (shared, sent, weak) = (shared.clone(), sent.clone(), ui.as_weak());
+        let mut keys = PhysicalKeys::default();
+        ui.window().on_winit_window_event(move |_, event| {
+            let codes = match event {
+                WindowEvent::Focused(false) => keys.release_all(),
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic,
+                    ..
+                } => {
+                    sent.set(false);
+                    let pressed = event.state == ElementState::Pressed;
+                    let focused = weak.upgrade().is_some_and(|ui| ui.get_screen_focused());
+                    let PhysicalKey::Code(key) = event.physical_key else {
+                        return EventResult::Propagate;
+                    };
+                    // Keys held while the window gets the focus were not
+                    // meant for the guest.
+                    if pressed && (!focused || *is_synthetic) {
+                        return EventResult::Propagate;
+                    }
+                    if key == KeyCode::KeyF && pressed && keys.is_down(KeyCode::ControlRight) {
+                        // The window's own shortcut.
+                        sent.set(true);
+                        return EventResult::Propagate;
+                    }
+                    let Some(codes) = keys.event(key, pressed) else {
+                        return EventResult::Propagate;
+                    };
+                    sent.set(true);
+                    codes
+                }
+                _ => return EventResult::Propagate,
+            };
+            if let (false, Some(k)) = (codes.is_empty(), shared.lock().unwrap().keyboard.as_ref()) {
+                k.push_scancodes(&codes);
+            }
+            EventResult::Propagate
+        });
+    }
     let keyboard = Arc::new(Mutex::new(KeyboardState::default()));
     {
         let shared = shared.clone();
         ui.on_key(move |text, pressed| {
+            if sent.get() {
+                return;
+            }
             let codes = keyboard.lock().unwrap().event(&text, pressed);
             if let (false, Some(k)) = (codes.is_empty(), shared.lock().unwrap().keyboard.as_ref()) {
                 k.push_scancodes(&codes);

@@ -12,7 +12,8 @@ cardbox-vmm.workspace = true
 env_logger = "0.11.13"
 log = "0.4.35"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
-slint = "1.19.1"
+# The winit access (physical keys) may change in any minor version.
+slint = { version = "~1.19.1", features = ["unstable-winit-030"] }
 
 [build-dependencies]
 slint-build = "1.19.1"

@@ -28,6 +28,10 @@ pub trait UsbDevice: Send {
     /// One transaction on endpoint `ep`. IN fills `data` (up to its
     /// length, the maximum packet), SETUP/OUT read it.
     fn transfer(&mut self, pid: u8, ep: u8, data: &mut [u8]) -> UsbResult;
+    /// Wants to wake a suspended bus (and the host allowed it to).
+    fn wakes(&self) -> bool {
+        false
+    }
 
     /// Saves the device state for a saved machine.
     fn save(&self, _w: &mut crate::state::StateWriter) {}
@@ -93,7 +97,13 @@ pub struct ControlPipe {
     data_out: Vec<u8>,
     stalled: bool,
     done: bool,
+    /// The host allowed the device to wake it (not saved: see `Tablet`).
+    #[serde(skip)]
+    remote_wakeup: bool,
 }
+
+/// SET_FEATURE / CLEAR_FEATURE selector.
+const DEVICE_REMOTE_WAKEUP: u16 = 1;
 
 impl ControlPipe {
     pub fn reset(&mut self) {
@@ -113,8 +123,19 @@ impl ControlPipe {
         let standard = setup.request_type & 0x60 == 0;
         if standard {
             match setup.request {
-                GET_STATUS => return Some(vec![0, 0]),
-                CLEAR_FEATURE | SET_FEATURE | SET_INTERFACE => return Some(Vec::new()),
+                GET_STATUS => {
+                    let to_device = setup.request_type & 0x1F == 0;
+                    let wake = (to_device && self.remote_wakeup) as u8;
+                    return Some(vec![wake << 1, 0]);
+                }
+                CLEAR_FEATURE | SET_FEATURE => {
+                    let to_device = setup.request_type & 0x1F == 0;
+                    if to_device && setup.value == DEVICE_REMOTE_WAKEUP {
+                        self.remote_wakeup = setup.request == SET_FEATURE;
+                    }
+                    return Some(Vec::new());
+                }
+                SET_INTERFACE => return Some(Vec::new()),
                 SET_ADDRESS => {
                     self.pending_address = Some(setup.value as u8 & 0x7F);
                     return Some(Vec::new());

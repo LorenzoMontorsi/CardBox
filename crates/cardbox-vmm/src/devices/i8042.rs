@@ -131,6 +131,13 @@ impl I8042 {
     /// Queues set-1 scan codes from the host keyboard.
     pub fn push_scancodes(&self, codes: &[u8]) {
         let mut s = self.state.lock().unwrap();
+        log::trace!(
+            "keyboard: {} codes (scanning {}, command byte {:#04x}, {} bytes waiting)",
+            codes.len(),
+            s.scanning,
+            s.cmd_byte,
+            s.out.len()
+        );
         if !s.scanning || s.cmd_byte & CB_KBD_DISABLED != 0 {
             return;
         }

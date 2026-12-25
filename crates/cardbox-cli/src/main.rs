@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel, PortForward,
-    Protocol, SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
+    Accel, BootDevice, ClockMode, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel,
+    PortForward, Protocol, SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{
@@ -95,6 +95,9 @@ enum Command {
         /// USB tablet (absolute pointer): on or off.
         #[arg(long, value_parser = parse_on_off)]
         usb_tablet: Option<bool>,
+        /// Hardware clock: auto (local time for Windows), utc or local.
+        #[arg(long)]
+        clock: Option<String>,
         /// Boot order, e.g. "cdrom,disk" or "disk".
         #[arg(long)]
         boot: Option<String>,
@@ -332,6 +335,19 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
         None => println!("Resolution:    auto"),
     }
     println!("USB tablet:    {}", on_off(cfg.usb_tablet));
+    println!(
+        "Clock:         {}{}",
+        if cfg.local_clock() {
+            "local time"
+        } else {
+            "UTC"
+        },
+        if cfg.clock == ClockMode::Auto {
+            " (auto)"
+        } else {
+            ""
+        }
+    );
     println!(
         "Boot order:    {}",
         cfg.boot_order
@@ -575,6 +591,7 @@ fn run(cli: Cli) -> Result<i32> {
             vram,
             resolution,
             usb_tablet,
+            clock,
             boot,
             storage,
         } => {
@@ -620,6 +637,14 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = usb_tablet {
                 cfg.usb_tablet = v;
+            }
+            if let Some(v) = clock {
+                cfg.clock = match v.to_ascii_lowercase().as_str() {
+                    "auto" => ClockMode::Auto,
+                    "utc" => ClockMode::Utc,
+                    "local" => ClockMode::Local,
+                    _ => bail!("unknown clock '{v}' (auto, utc, local)"),
+                };
             }
             if let Some(v) = boot {
                 cfg.boot_order = parse_boot(&v)?;

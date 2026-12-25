@@ -42,6 +42,8 @@ export global Settings {
     in-out property <int> firmware;
     in-out property <bool> secure-boot;
     in-out property <bool> tpm;
+    // Hardware clock: automatic, UTC, local time.
+    in-out property <int> clock;
     in property <[BootItem]> boot;
     // Display
     in-out property <int> vram-index: 2;
@@ -280,6 +282,16 @@ export component SettingsPanel inherits Rectangle {
                                 enabled: !Settings.locked && Settings.firmware != 2;
                                 checked <=> Settings.tpm;
                                 toggled => { Settings.changed(); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Orologio"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Automatico (ora locale per Windows)", "UTC", "Ora locale"];
+                                    current-index <=> Settings.clock;
+                                    selected => { Settings.changed(); }
+                                }
                             }
                         }
                     }

@@ -221,6 +221,7 @@ impl KvmVcpu {
                     e.index,
                     id,
                     count,
+                    crate::cpu::host_is_amd(),
                     [e.eax, e.ebx, e.ecx, e.edx],
                 );
             }

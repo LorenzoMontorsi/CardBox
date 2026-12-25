@@ -6,8 +6,8 @@ use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel, PortForward,
-    Protocol, Resolution, SerialMode, StorageController, VmConfig, VmManager,
+    Accel, BootDevice, ClockMode, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel,
+    PortForward, Protocol, Resolution, SerialMode, StorageController, VmConfig, VmManager,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
@@ -131,6 +131,11 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
     });
     s.set_secure_boot(c.secure_boot);
     s.set_tpm(c.tpm);
+    s.set_clock(match c.clock {
+        ClockMode::Auto => 0,
+        ClockMode::Utc => 1,
+        ClockMode::Local => 2,
+    });
     let vram = VRAM_CHOICES
         .iter()
         .position(|&v| v >= c.display.vram_mb)
@@ -414,6 +419,11 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     // Shown disabled where they do not apply.
     c.secure_boot = s.get_secure_boot() && c.firmware.is_uefi();
     c.tpm = s.get_tpm() && c.firmware != Firmware::Direct;
+    c.clock = match s.get_clock() {
+        1 => ClockMode::Utc,
+        2 => ClockMode::Local,
+        _ => ClockMode::Auto,
+    };
     c.display.vram_mb =
         VRAM_CHOICES[(s.get_vram_index().max(0) as usize).min(VRAM_CHOICES.len() - 1)];
     let index = s.get_resolution_index().max(0) as usize;

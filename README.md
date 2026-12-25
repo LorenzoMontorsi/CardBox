@@ -119,6 +119,7 @@ cardbox modify Ubuntu --firmware uefi            # auto (BIOS) | bios | uefi | u
 cardbox modify Ubuntu --secure-boot on --tpm on
 cardbox modify Ubuntu --vram 32 --resolution 3840x2160  # o auto (1280x800)
 cardbox modify Ubuntu --usb-tablet off --boot disk,cdrom
+cardbox modify Ubuntu --clock local               # auto (ora locale per Windows) | utc | local
 cardbox modify Ubuntu --storage sata              # ide | sata (AHCI) | virtio
 cardbox nic Ubuntu --adapter 1 --model virtio     # e1000 | virtio
 cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22
@@ -169,7 +170,9 @@ della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e
 naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 "Arresta" della finestra). Con "Salva stato" la macchina si ferma e riprende
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
-Prossimi passi: le ultime rifiniture della fase 3.
+Anche Windows 10 a 32 bit (BIOS) e Windows 11 (UEFI, Secure Boot e TPM 2.0) si
+installano da zero e funzionano, con i soli driver già presenti in Windows.
+Prossimi passi: audio, virtio moderno e strumenti per il sistema ospite.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

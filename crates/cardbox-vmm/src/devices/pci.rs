@@ -94,7 +94,15 @@ impl PciIrq {
         }
     }
 
+    #[cfg(test)]
+    pub fn asserted(&self) -> bool {
+        self.asserted.is_some()
+    }
+
     pub fn set(&mut self, level: bool) {
+        if level != self.asserted.is_some() {
+            log::trace!("PCI line {} (GSI {}): {level}", self.line, self.gsi);
+        }
         match (level, self.asserted) {
             (true, None) => {
                 let pic = self.routing.pic_irq(self.line);
@@ -132,6 +140,8 @@ pub struct PciFunction {
     /// I/O BARs: (config offset, decoded base shared with the I/O bus).
     io_bars: Vec<(usize, Arc<AtomicU32>)>,
     mem_bars: Vec<MemBar>,
+    /// 16-bit registers the device model reads: (config offset, copy).
+    mirrors: Vec<(usize, Arc<AtomicU32>)>,
 }
 
 impl PciFunction {
@@ -141,6 +151,7 @@ impl PciFunction {
             wmask: [0; 256],
             io_bars: Vec::new(),
             mem_bars: Vec::new(),
+            mirrors: Vec::new(),
         };
         f.set16(0x00, vendor);
         f.set16(0x02, device);
@@ -200,6 +211,18 @@ impl PciFunction {
         self.update_bars();
     }
 
+    /// Keeps `copy` equal to the 16-bit register at `off`.
+    pub fn mirror16(&mut self, off: usize, copy: Arc<AtomicU32>) {
+        self.mirrors.push((off, copy));
+        self.update_mirrors();
+    }
+
+    fn update_mirrors(&self) {
+        for (off, copy) in &self.mirrors {
+            copy.store(self.read(*off, 2), Ordering::Relaxed);
+        }
+    }
+
     fn update_bars(&mut self) {
         let io_enabled = self.config[0x04] & 1 != 0;
         for (off, base) in &self.io_bars {
@@ -238,6 +261,7 @@ impl PciFunction {
             let b = (value >> (8 * i)) as u8;
             self.config[o] = (self.config[o] & !m) | (b & m);
         }
+        self.update_mirrors();
         if !self.io_bars.is_empty() || !self.mem_bars.is_empty() {
             self.update_bars();
         }
@@ -263,13 +287,46 @@ pub fn i440fx_piix3(ide_bm: Arc<AtomicU32>) -> Vec<(u8, u8, PciFunction)> {
     vec![(0, 0, host), (1, 0, isa), (1, 1, ide)]
 }
 
+/// The PCI registers of the UHCI that gate what it does, kept up to date by
+/// [`piix3_uhci`].
+#[derive(Clone)]
+pub struct UhciGate {
+    command: Arc<AtomicU32>,
+    legacy: Arc<AtomicU32>,
+}
+
+impl Default for UhciGate {
+    /// Everything enabled.
+    fn default() -> Self {
+        UhciGate {
+            command: Arc::new(AtomicU32::new(0x04)),
+            legacy: Arc::new(AtomicU32::new(0x2000)),
+        }
+    }
+}
+
+impl UhciGate {
+    /// Bus mastering is on: the controller may read its schedule.
+    pub fn bus_master(&self) -> bool {
+        self.command.load(Ordering::Relaxed) & 0x04 != 0
+    }
+
+    /// LEGSUP bit 13 (USBPIRQDEN): the interrupt reaches PIRQD. Drivers
+    /// clear it when they let go of the controller.
+    pub fn interrupt(&self) -> bool {
+        self.legacy.load(Ordering::Relaxed) & 0x2000 != 0
+    }
+}
+
 /// PIIX3 USB UHCI (function 01.2): BAR4 holds its 32 I/O registers.
-pub fn piix3_uhci(base: Arc<AtomicU32>) -> PciFunction {
+pub fn piix3_uhci(base: Arc<AtomicU32>, gate: &UhciGate) -> PciFunction {
     let mut f = PciFunction::new(0x8086, 0x7020, 0x01, 0x0C_03_00, 0x00);
     f.set8(0x3D, 4); // INTD#
     f.set8(0x60, 0x10); // USB release 1.0
     f.set16(0xC0, 0x2000); // legacy support: PIRQ enable
     f.add_io_bar(4, 32, base);
+    f.mirror16(0x04, gate.command.clone());
+    f.mirror16(0xC0, gate.legacy.clone());
     f
 }
 
@@ -366,6 +423,7 @@ impl PortDevice for PciBus {
             r.fill(&mut f.config)?;
             // Decode the BARs where the guest had put them.
             f.update_bars();
+            f.update_mirrors();
         }
         // PIIX3 PIRQ routing (ISA bridge registers 0x60-0x63).
         if let Some((_, _, isa)) = self.functions.iter().find(|(d, f, _)| (*d, *f) == (1, 0)) {
@@ -406,6 +464,10 @@ impl PortDevice for PciBus {
             (4..=7, _) => {
                 let reg = (self.address & 0xFC) as usize + (offset as usize - 4);
                 let isa_bridge = self.address & 0xFF00 == 1 << 11;
+                log::trace!(
+                    "PCI config {:#x}+{offset}/{size} <- {value:#x}",
+                    self.address
+                );
                 if let Some(f) = self.target() {
                     f.write(reg, size as usize, value);
                     if isa_bridge {

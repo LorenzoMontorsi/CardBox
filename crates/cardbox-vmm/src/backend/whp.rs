@@ -634,7 +634,18 @@ impl AlignedVec {
 
 /// CPUID leaves that exit so that each processor sees its own topology
 /// (and leaf 6, to describe the timer of the local APIC).
-const CPUID_EXIT_LEAVES: [u32; 5] = [1, 4, 6, 0xB, 0x1F];
+const CPUID_EXIT_LEAVES: [u32; 10] = [
+    1,
+    4,
+    6,
+    0xB,
+    0x1F,
+    0x8000_0001,
+    0x8000_0008,
+    0x8000_001D,
+    0x8000_001E,
+    0x8000_0026,
+];
 
 impl WhpVcpu {
     /// Creates the partition and `count` virtual processors (one without
@@ -827,7 +838,10 @@ impl WhpVcpu {
             // needs this or an HPET for its clock.
             r[0] |= 1 << 2;
         }
-        let r = crate::cpu::cpuid_topology(leaf, c.Rcx as u32, self.vp, self.count, r);
+        let amd = crate::cpu::host_is_amd();
+        let host = r;
+        let r = crate::cpu::cpuid_topology(leaf, c.Rcx as u32, self.vp, self.count, amd, r);
+        log::trace!("CPUID {leaf:#x}/{:#x}: {host:x?} -> {r:x?}", c.Rcx as u32);
         let len = (ctx.VpContext._bitfield & 0xF) as u64;
         self.set_regs(
             [

@@ -341,6 +341,7 @@ impl State {
         match r {
             ICR => {
                 let v = self.reg(ICR);
+                log::trace!("e1000: ICR {v:#x}, IMS {:#x}", self.reg(IMS));
                 self.regs[ICR / 4] = 0;
                 self.update_irq();
                 v

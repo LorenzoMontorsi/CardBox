@@ -4,16 +4,19 @@
 //! host control block, then 0x80 bytes per port. Software builds a command
 //! list in guest memory (32 headers, each pointing to a command table with
 //! the command FIS, the ATAPI packet and a scatter/gather list) and issues
-//! commands by setting bits in PxCI. Commands run synchronously when
-//! issued; the device's answer is written into the port's received-FIS
-//! area. Supports disks (LBA48, NCQ) and the ATAPI CD drive.
+//! commands by setting bits in PxCI. Each port runs its commands on a thread
+//! of its own, so a slow host disk never holds a vCPU; the device's answer
+//! is written into the port's received-FIS area. Supports disks (LBA48, NCQ)
+//! and the ATAPI CD drive.
 
 use super::MmioDevice;
 use super::ata::{Cdrom, Scsi, put_string};
 use super::pci::{BarSink, PciFunction, PciIrq};
 use crate::memory::GuestMemory;
 use cardbox_core::disk::{BlockDevice, SECTOR_SIZE};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 pub const ABAR_SIZE: u32 = 0x1000;
 /// Ports of the controller: disks and the CD drive use ports 0-3.
@@ -84,9 +87,25 @@ pub enum SataDevice {
     Cdrom(Cdrom),
 }
 
+/// What is attached to a port.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    None,
+    Disk,
+    Cdrom,
+}
+
 #[derive(Default)]
 struct Port {
-    dev: Option<SataDevice>,
+    kind: Kind,
+    /// Issued slots not started yet, in order of issue.
+    queue: VecDeque<u32>,
+    /// A command is running, without the controller's lock.
+    busy: bool,
+    /// Changes when the issued commands are forgotten (stop, reset): the
+    /// result of one still running is then dropped.
+    epoch: u64,
     clb: u64,
     fb: u64,
     is: u32,
@@ -99,6 +118,40 @@ struct Port {
     serr: u32,
     sact: u32,
     ci: u32,
+}
+
+impl Port {
+    fn forget_commands(&mut self) {
+        self.ci = 0;
+        self.sact = 0;
+        self.queue.clear();
+        self.epoch += 1;
+        self.tfd &= !(ST_BSY as u32);
+    }
+
+    /// Whether the next command of the queue can start.
+    fn runnable(&self) -> bool {
+        !self.busy
+            && !self.queue.is_empty()
+            && self.cmd & CMD_ST != 0
+            && self.tfd & ST_ERR as u32 == 0
+    }
+}
+
+/// A command taken from the list.
+struct Command {
+    slot: u32,
+    header_at: u64,
+    table: u64,
+    prdtl: usize,
+    atapi: bool,
+    fis: [u8; 20],
+}
+
+impl Command {
+    fn ncq(&self) -> bool {
+        matches!(self.fis[2], 0x60 | 0x61)
+    }
 }
 
 /// The result of one command.
@@ -198,58 +251,159 @@ impl<'a> Sg<'a> {
     }
 }
 
-pub struct Ahci {
+/// The registers of the controller.
+struct Hba {
     mem: Arc<GuestMemory>,
     irq: PciIrq,
     ghc: u32,
     is: u32,
     ports: [Port; PORTS],
+    /// A controller reset is waiting for the commands still running.
+    resetting: bool,
+    stop: bool,
+}
+
+struct Shared {
+    hba: Mutex<Hba>,
+    /// Taken only while running a command (never waiting for `hba`).
+    devices: [Mutex<Option<SataDevice>>; PORTS],
+    /// A command was issued, or the threads must stop.
+    issued: Condvar,
+    /// A command ended.
+    ended: Condvar,
+}
+
+impl Shared {
+    fn hba(&self) -> MutexGuard<'_, Hba> {
+        self.hba.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until every issued command has run.
+    fn drain(&self) -> MutexGuard<'_, Hba> {
+        self.ended
+            .wait_while(self.hba(), |h| {
+                h.ports.iter().any(|p| p.busy || p.runnable())
+            })
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The thread of port `p`: runs its commands one at a time.
+    fn run_port(&self, p: usize) {
+        let mut hba = self.hba();
+        while !hba.stop {
+            if !hba.ports[p].runnable() {
+                hba = self.issued.wait(hba).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if let Some(cmd) = hba.start(p) {
+                let epoch = hba.ports[p].epoch;
+                let mem = hba.mem.clone();
+                drop(hba);
+                let done = {
+                    let mut dev = self.devices[p].lock().unwrap_or_else(|e| e.into_inner());
+                    execute(&mem, dev.as_mut(), &cmd)
+                };
+                hba = self.hba();
+                hba.ports[p].busy = false;
+                if hba.ports[p].epoch == epoch {
+                    hba.complete(p, &cmd, done);
+                }
+                if hba.ports.iter().all(|p| !p.busy) {
+                    hba.resetting = false;
+                }
+            }
+            hba.update_irq();
+            self.ended.notify_all();
+        }
+    }
+}
+
+pub struct Ahci {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Ahci {
+    fn drop(&mut self) {
+        self.shared.hba().stop = true;
+        self.shared.issued.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Ahci {
     /// `devices[p]` is attached to port `p`.
     pub fn new(mem: Arc<GuestMemory>, irq: PciIrq, devices: [Option<SataDevice>; PORTS]) -> Self {
-        let mut a = Ahci {
+        let mut hba = Hba {
             mem,
             irq,
             ghc: GHC_AE,
             is: 0,
             ports: Default::default(),
+            resetting: false,
+            stop: false,
         };
-        for (p, d) in a.ports.iter_mut().zip(devices) {
-            p.dev = d;
+        for (p, d) in hba.ports.iter_mut().zip(&devices) {
+            p.kind = match d {
+                None => Kind::None,
+                Some(SataDevice::Disk(_)) => Kind::Disk,
+                Some(SataDevice::Cdrom(_)) => Kind::Cdrom,
+            };
         }
-        a.reset();
-        a
+        hba.reset();
+        let shared = Arc::new(Shared {
+            hba: Mutex::new(hba),
+            devices: devices.map(Mutex::new),
+            issued: Condvar::new(),
+            ended: Condvar::new(),
+        });
+        // Empty ports too: they must fail the commands they are given.
+        let threads = (0..PORTS)
+            .map(|p| {
+                let shared = shared.clone();
+                std::thread::Builder::new()
+                    .name(format!("cardbox-sata{p}"))
+                    .spawn(move || shared.run_port(p))
+                    .expect("cannot start a disk thread")
+            })
+            .collect();
+        Ahci { shared, threads }
     }
+}
 
+impl Hba {
     fn reset(&mut self) {
         self.ghc = GHC_AE;
         self.is = 0;
         for p in 0..PORTS {
-            let dev = self.ports[p].dev.take();
+            let old = &self.ports[p];
             self.ports[p] = Port {
-                dev,
+                kind: old.kind,
+                busy: old.busy,
+                epoch: old.epoch + 1,
                 cmd: CMD_SUD | CMD_POD,
                 ..Default::default()
             };
             self.link_up(p);
         }
+        self.resetting = self.ports.iter().any(|p| p.busy);
         self.update_irq();
     }
 
     /// The end of a COMRESET: the device reports its signature.
     fn link_up(&mut self, p: usize) {
         let port = &mut self.ports[p];
-        match &port.dev {
-            None => {
+        match port.kind {
+            Kind::None => {
                 port.ssts = 0;
                 port.tfd = 0x7F;
                 port.sig = 0xFFFF_FFFF;
             }
-            Some(d) => {
+            kind => {
                 port.ssts = 0x123; // device present, 3 Gb/s, active
-                port.sig = if matches!(d, SataDevice::Cdrom(_)) {
+                port.sig = if kind == Kind::Cdrom {
                     SIG_ATAPI
                 } else {
                     SIG_DISK
@@ -307,175 +461,61 @@ impl Ahci {
         self.mem.write(port.fb + 0x58, &f);
     }
 
-    /// Runs the issued commands of a started port.
-    fn process(&mut self, p: usize) {
-        if self.ports[p].cmd & CMD_ST == 0 || self.ports[p].tfd & ST_ERR as u32 != 0 {
-            return;
-        }
-        while self.ports[p].ci != 0 {
-            let slot = self.ports[p].ci.trailing_zeros();
-            if !self.run_slot(p, slot) {
-                break; // error: the HBA stops until software restarts it
-            }
-        }
-        self.update_irq();
-    }
-
-    /// Runs one command; false if it failed.
-    fn run_slot(&mut self, p: usize, slot: u32) -> bool {
-        let mem = self.mem.clone();
+    /// Takes the next command of port `p`; None if it was a control FIS,
+    /// done here.
+    fn start(&mut self, p: usize) -> Option<Command> {
+        let slot = self.ports[p].queue.pop_front()?;
         let header_at = self.ports[p].clb + slot as u64 * 32;
         let mut h = [0u8; 16];
-        mem.read(header_at, &mut h);
+        self.mem.read(header_at, &mut h);
         let dw0 = u32::from_le_bytes(h[0..4].try_into().unwrap());
-        let prdtl = (dw0 >> 16) as usize;
-        let atapi = dw0 & (1 << 5) != 0;
         let table = u64::from_le_bytes(h[8..16].try_into().unwrap()) & !0x7F;
         let mut fis = [0u8; 20];
-        mem.read(table, &mut fis);
-        let bit = 1u32 << slot;
-        if fis[0] != 0x27 {
-            self.ports[p].ci &= !bit;
-            return true;
-        }
-        // Device control (C = 0): soft reset.
-        if fis[1] & 0x80 == 0 {
-            self.ports[p].ci &= !bit;
-            if fis[15] & 0x04 == 0 {
+        self.mem.read(table, &mut fis);
+        if fis[0] != 0x27 || fis[1] & 0x80 == 0 {
+            self.ports[p].ci &= !(1 << slot);
+            // Device control (C = 0): the end of a soft reset.
+            if fis[0] == 0x27 && fis[15] & 0x04 == 0 {
                 let sig = self.ports[p].sig;
                 self.post_d2h(p, ST_DRDY | ST_DSC, 0, sig, true);
                 self.ports[p].is |= IS_DHRS;
             }
-            return true;
+            return None;
         }
-        let cmd = fis[2];
-        let mut sg = Sg::new(&mem, table, prdtl);
-        if matches!(cmd, 0x60 | 0x61) {
-            return self.ncq(p, slot, &fis, &mut sg, header_at);
+        let cmd = Command {
+            slot,
+            header_at,
+            table,
+            prdtl: (dw0 >> 16) as usize,
+            atapi: dw0 & (1 << 5) != 0,
+            fis,
+        };
+        let port = &mut self.ports[p];
+        port.busy = true;
+        if !cmd.ncq() {
+            port.tfd |= ST_BSY as u32;
         }
-        let done = self.command(p, &fis, atapi, table, &mut sg);
-        mem.write(header_at + 4, &done.bytes.to_le_bytes());
-        self.ports[p].ci &= !bit;
-        let sig = 0;
-        if done.status & ST_ERR != 0 {
-            self.post_d2h(p, done.status, done.error, sig, true);
-            self.ports[p].ci |= bit; // stays issued, as on real hardware
-            self.ports[p].is |= IS_TFES | IS_DHRS;
-            return false;
-        }
-        self.post_d2h(p, done.status, done.error, sig, true);
-        self.ports[p].is |= IS_DHRS;
-        true
+        Some(cmd)
     }
 
-    fn ncq(&mut self, p: usize, slot: u32, fis: &[u8; 20], sg: &mut Sg, header_at: u64) -> bool {
-        let tag = (fis[12] >> 3) as u32;
-        let count = match u16::from_le_bytes([fis[3], fis[11]]) {
-            0 => 65536,
-            n => n as u32,
-        };
-        let lba = lba48(fis);
-        let done = match &mut self.ports[p].dev {
-            Some(SataDevice::Disk(d)) => disk_io(d.as_mut(), fis[2] == 0x61, lba, count, sg),
-            _ => Done::err(ERR_ABRT),
-        };
-        self.mem.write(header_at + 4, &done.bytes.to_le_bytes());
-        self.ports[p].ci &= !(1 << slot);
-        if done.status & ST_ERR != 0 {
-            self.ports[p].ci |= 1 << slot;
-            self.post_sdb(p, done.status, done.error, 0);
-            self.ports[p].is |= IS_TFES | IS_SDBS;
-            return false;
+    /// Reports the end of a command. After an error it stays issued and the
+    /// port stops until software restarts it, as on real hardware.
+    fn complete(&mut self, p: usize, cmd: &Command, done: Done) {
+        self.mem.write(cmd.header_at + 4, &done.bytes.to_le_bytes());
+        let failed = done.status & ST_ERR != 0;
+        if !failed {
+            self.ports[p].ci &= !(1 << cmd.slot);
         }
-        self.ports[p].sact &= !(1 << tag);
-        self.post_sdb(p, done.status, 0, 1 << tag);
-        self.ports[p].is |= IS_SDBS;
-        true
-    }
-
-    fn command(&mut self, p: usize, fis: &[u8; 20], atapi: bool, table: u64, sg: &mut Sg) -> Done {
-        let cmd = fis[2];
-        let Some(dev) = &mut self.ports[p].dev else {
-            return Done::err(ERR_ABRT);
+        let is = if cmd.ncq() {
+            let tag = if failed { 0 } else { 1 << (cmd.fis[12] >> 3) };
+            self.ports[p].sact &= !tag;
+            self.post_sdb(p, done.status, done.error, tag);
+            IS_SDBS
+        } else {
+            self.post_d2h(p, done.status, done.error, 0, true);
+            IS_DHRS
         };
-        match dev {
-            SataDevice::Disk(d) => {
-                let ext = matches!(cmd, 0x24 | 0x25 | 0x29 | 0x34 | 0x35 | 0x39 | 0x42);
-                let (lba, count) = if ext {
-                    let n = u16::from_le_bytes([fis[12], fis[13]]);
-                    (lba48(fis), if n == 0 { 65536 } else { n as u32 })
-                } else {
-                    let lba = fis[4] as u64
-                        | (fis[5] as u64) << 8
-                        | (fis[6] as u64) << 16
-                        | ((fis[7] & 0x0F) as u64) << 24;
-                    (lba, if fis[12] == 0 { 256 } else { fis[12] as u32 })
-                };
-                match cmd {
-                    0x20 | 0x21 | 0x24 | 0x25 | 0x29 | 0xC4 | 0xC8 | 0xC9 => {
-                        disk_io(d.as_mut(), false, lba, count, sg)
-                    }
-                    0x30 | 0x31 | 0x34 | 0x35 | 0x39 | 0xC5 | 0xCA | 0xCB => {
-                        disk_io(d.as_mut(), true, lba, count, sg)
-                    }
-                    0xEC => {
-                        let id = identify_disk(d.sector_count());
-                        Done::ok(send(sg, &id))
-                    }
-                    0xE7 | 0xEA => match d.flush() {
-                        Ok(()) => Done::ok(0),
-                        Err(_) => Done::err(ERR_ABRT),
-                    },
-                    0x40 | 0x42 => {
-                        if lba + count as u64 > d.sector_count() {
-                            Done::err(ERR_IDNF)
-                        } else {
-                            Done::ok(0)
-                        }
-                    }
-                    0x90 | 0x91 | 0xEF | 0xC6 | 0xE0..=0xE3 | 0xE5 | 0x10..=0x1F | 0x70 => {
-                        Done::ok(0)
-                    }
-                    _ => {
-                        log::debug!("AHCI: unsupported disk command {cmd:#04x}");
-                        Done::err(ERR_ABRT)
-                    }
-                }
-            }
-            SataDevice::Cdrom(cd) => match cmd {
-                0xA0 if atapi => {
-                    let mut cdb = [0u8; 12];
-                    self.mem.read(table + 0x40, &mut cdb);
-                    match cd.scsi(&cdb) {
-                        Scsi::Data(d) => Done::ok(send(sg, &d)),
-                        Scsi::Read { lba, count } => {
-                            let mut lba = lba;
-                            let mut left = count as usize;
-                            let mut buf = Vec::new();
-                            while left > 0 {
-                                let n = left.min(64);
-                                buf.clear();
-                                if cd.read(lba, n, &mut buf).is_err() {
-                                    cd.sense = (0x03, 0x11); // medium error
-                                    return Done::err(0x30 | ERR_ABRT);
-                                }
-                                if !sg.write(&buf) {
-                                    break;
-                                }
-                                lba += n as u64;
-                                left -= n;
-                            }
-                            Done::ok(sg.moved)
-                        }
-                        Scsi::Check(key, _) => Done::err(key << 4 | ERR_ABRT),
-                    }
-                }
-                0xA1 => Done::ok(send(sg, &identify_cdrom())),
-                0x08 | 0x90 => Done::ok(0),
-                0xEF | 0xE5 | 0xE0..=0xE3 => Done::ok(0),
-                _ => Done::err(ERR_ABRT),
-            },
-        }
+        self.ports[p].is |= is | if failed { IS_TFES } else { 0 };
     }
 
     fn port_read(&self, p: usize, reg: u64) -> u32 {
@@ -489,8 +529,8 @@ impl Ahci {
             P_IE => port.ie,
             P_CMD => {
                 let mut v = port.cmd & !(CMD_CR | CMD_FR | 0x1F00);
-                if port.cmd & CMD_ST != 0 {
-                    v |= CMD_CR;
+                if port.cmd & CMD_ST != 0 || port.busy {
+                    v |= CMD_CR; // also while a stopped command ends
                     if port.ci != 0 {
                         v |= (port.ci.trailing_zeros() & 0x1F) << 8;
                     }
@@ -528,15 +568,13 @@ impl Ahci {
                 }
                 if was & CMD_ST != 0 && v & CMD_ST == 0 {
                     // Stopping the engine forgets the issued commands.
-                    port.ci = 0;
-                    port.sact = 0;
+                    port.forget_commands();
                 }
                 if was & CMD_ST == 0 && v & CMD_ST != 0 {
                     // A restart after an error clears the error status.
                     if port.tfd & ST_ERR as u32 != 0 {
                         port.tfd = (ST_DRDY | ST_DSC) as u32;
                     }
-                    self.process(p);
                 }
             }
             P_SCTL => {
@@ -545,8 +583,7 @@ impl Ahci {
                 port.sctl = v;
                 if det == 1 {
                     port.ssts = 0;
-                    port.ci = 0;
-                    port.sact = 0;
+                    port.forget_commands();
                 } else if was == 1 && det == 0 {
                     self.link_up(p);
                 }
@@ -559,13 +596,107 @@ impl Ahci {
             }
             P_CI => {
                 if port.cmd & CMD_ST != 0 {
+                    port.queue
+                        .extend((0..32).filter(|i| v & !port.ci & 1 << i != 0));
                     port.ci |= v;
-                    self.process(p);
                 }
             }
             _ => {}
         }
         self.update_irq();
+    }
+}
+
+/// Runs a command on the device of its port.
+fn execute(mem: &GuestMemory, dev: Option<&mut SataDevice>, c: &Command) -> Done {
+    let sg = &mut Sg::new(mem, c.table, c.prdtl);
+    let fis = &c.fis;
+    let cmd = fis[2];
+    let Some(dev) = dev else {
+        return Done::err(ERR_ABRT);
+    };
+    match dev {
+        SataDevice::Disk(d) => {
+            let ext = matches!(cmd, 0x24 | 0x25 | 0x29 | 0x34 | 0x35 | 0x39 | 0x42);
+            let (lba, count) = if ext {
+                let n = u16::from_le_bytes([fis[12], fis[13]]);
+                (lba48(fis), if n == 0 { 65536 } else { n as u32 })
+            } else {
+                let lba = fis[4] as u64
+                    | (fis[5] as u64) << 8
+                    | (fis[6] as u64) << 16
+                    | ((fis[7] & 0x0F) as u64) << 24;
+                (lba, if fis[12] == 0 { 256 } else { fis[12] as u32 })
+            };
+            match cmd {
+                0x60 | 0x61 => {
+                    let count = match u16::from_le_bytes([fis[3], fis[11]]) {
+                        0 => 65536,
+                        n => n as u32,
+                    };
+                    disk_io(d.as_mut(), cmd == 0x61, lba48(fis), count, sg)
+                }
+                0x20 | 0x21 | 0x24 | 0x25 | 0x29 | 0xC4 | 0xC8 | 0xC9 => {
+                    disk_io(d.as_mut(), false, lba, count, sg)
+                }
+                0x30 | 0x31 | 0x34 | 0x35 | 0x39 | 0xC5 | 0xCA | 0xCB => {
+                    disk_io(d.as_mut(), true, lba, count, sg)
+                }
+                0xEC => {
+                    let id = identify_disk(d.sector_count());
+                    Done::ok(send(sg, &id))
+                }
+                0xE7 | 0xEA => match d.flush() {
+                    Ok(()) => Done::ok(0),
+                    Err(_) => Done::err(ERR_ABRT),
+                },
+                0x40 | 0x42 => {
+                    if lba + count as u64 > d.sector_count() {
+                        Done::err(ERR_IDNF)
+                    } else {
+                        Done::ok(0)
+                    }
+                }
+                0x90 | 0x91 | 0xEF | 0xC6 | 0xE0..=0xE3 | 0xE5 | 0x10..=0x1F | 0x70 => Done::ok(0),
+                _ => {
+                    log::debug!("AHCI: unsupported disk command {cmd:#04x}");
+                    Done::err(ERR_ABRT)
+                }
+            }
+        }
+        SataDevice::Cdrom(cd) => match cmd {
+            0xA0 if c.atapi => {
+                let mut cdb = [0u8; 12];
+                mem.read(c.table + 0x40, &mut cdb);
+                match cd.scsi(&cdb) {
+                    Scsi::Data(d) => Done::ok(send(sg, &d)),
+                    Scsi::Read { lba, count } => {
+                        let mut lba = lba;
+                        let mut left = count as usize;
+                        let mut buf = Vec::new();
+                        while left > 0 {
+                            let n = left.min(64);
+                            buf.clear();
+                            if cd.read(lba, n, &mut buf).is_err() {
+                                cd.sense = (0x03, 0x11); // medium error
+                                return Done::err(0x30 | ERR_ABRT);
+                            }
+                            if !sg.write(&buf) {
+                                break;
+                            }
+                            lba += n as u64;
+                            left -= n;
+                        }
+                        Done::ok(sg.moved)
+                    }
+                    Scsi::Check(key, _) => Done::err(key << 4 | ERR_ABRT),
+                }
+            }
+            0xA1 => Done::ok(send(sg, &identify_cdrom())),
+            0x08 | 0x90 => Done::ok(0),
+            0xEF | 0xE5 | 0xE0..=0xE3 => Done::ok(0),
+            _ => Done::err(ERR_ABRT),
+        },
     }
 }
 
@@ -687,32 +818,37 @@ fn identify_cdrom() -> Vec<u8> {
 
 impl MmioDevice for Ahci {
     fn save(&mut self, w: &mut crate::state::StateWriter) {
-        crate::save_fields!(w, self; ghc, is);
-        for p in &self.ports {
+        let hba = self.shared.drain();
+        crate::save_fields!(w, hba; ghc, is);
+        for (p, dev) in hba.ports.iter().zip(&self.shared.devices) {
             crate::save_fields!(w, p; clb, fb, is, ie, cmd, tfd, sig, ssts, sctl, serr, sact, ci);
-            w.put(&match &p.dev {
+            w.put(&match &*dev.lock().unwrap() {
                 Some(SataDevice::Cdrom(cd)) => cd.sense,
                 _ => (0, 0),
             });
         }
-        self.irq.save(w);
+        hba.irq.save(w);
     }
 
     fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
-        crate::load_fields!(r, self; ghc, is);
-        for p in &mut self.ports {
+        let mut hba = self.shared.drain();
+        let hba = &mut *hba;
+        crate::load_fields!(r, hba; ghc, is);
+        for (p, dev) in hba.ports.iter_mut().zip(&self.shared.devices) {
             crate::load_fields!(r, p; clb, fb, is, ie, cmd, tfd, sig, ssts, sctl, serr, sact, ci);
             let sense: (u8, u8) = r.get()?;
-            if let Some(SataDevice::Cdrom(cd)) = &mut p.dev {
+            if let Some(SataDevice::Cdrom(cd)) = &mut *dev.lock().unwrap() {
                 cd.sense = sense;
             }
         }
-        self.irq.load(r)
+        hba.irq.load(r)
     }
 
+    /// Ends the issued commands, then writes the disks out.
     fn flush(&mut self) {
-        for p in &mut self.ports {
-            if let Some(SataDevice::Disk(d)) = &mut p.dev {
+        drop(self.shared.drain());
+        for dev in &self.shared.devices {
+            if let Some(SataDevice::Disk(d)) = &mut *dev.lock().unwrap() {
                 if let Err(e) = d.flush() {
                     log::warn!("SATA disk flush: {e}");
                 }
@@ -721,6 +857,20 @@ impl MmioDevice for Ahci {
     }
 
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) {
+        self.shared.hba().read(offset, data)
+    }
+
+    fn mmio_write(&mut self, offset: u64, data: &[u8]) {
+        let mut hba = self.shared.hba();
+        hba.write(offset, data);
+        if hba.ports.iter().any(Port::runnable) {
+            self.shared.issued.notify_all();
+        }
+    }
+}
+
+impl Hba {
+    fn read(&self, offset: u64, data: &mut [u8]) {
         let reg = offset & !3;
         let v = match reg {
             CAP => {
@@ -734,7 +884,7 @@ impl MmioDevice for Ahci {
                     | (31 << 8)
                     | (PORTS as u32 - 1)
             }
-            GHC => self.ghc,
+            GHC => self.ghc | if self.resetting { GHC_HR } else { 0 },
             IS => self.is,
             PI => (1 << PORTS) - 1,
             VS => 0x0001_0300,
@@ -755,7 +905,7 @@ impl MmioDevice for Ahci {
         }
     }
 
-    fn mmio_write(&mut self, offset: u64, data: &[u8]) {
+    fn write(&mut self, offset: u64, data: &[u8]) {
         let reg = offset & !3;
         let mut b = [0u8; 4];
         let shift = (offset & 3) as usize;
@@ -848,6 +998,7 @@ mod tests {
         prd[12..16].copy_from_slice(&(len - 1).to_le_bytes());
         mem.write(TABLE + 0x80, &prd);
         w32(a, 0x100 + p * 0x80 + P_CI, 1);
+        drop(a.shared.drain());
     }
 
     fn ata(cmd: u8, lba: u64, count: u16) -> [u8; 20] {
@@ -928,6 +1079,59 @@ mod tests {
         assert_eq!(r32(&mut a, 0x100 + P_TFD) & ST_ERR as u32, 0);
     }
 
+    /// A disk whose flush lasts until the test says so.
+    struct SlowDisk(Box<dyn BlockDevice>, std::sync::mpsc::Receiver<()>);
+
+    impl BlockDevice for SlowDisk {
+        fn sector_count(&self) -> u64 {
+            self.0.sector_count()
+        }
+        fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> cardbox_core::Result<()> {
+            self.0.read_sectors(lba, buf)
+        }
+        fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> cardbox_core::Result<()> {
+            self.0.write_sectors(lba, buf)
+        }
+        fn flush(&mut self) -> cardbox_core::Result<()> {
+            let _ = self.1.recv();
+            Ok(())
+        }
+        fn format(&self) -> DiskFormat {
+            self.0.format()
+        }
+        fn allocated_bytes(&self) -> u64 {
+            self.0.allocated_bytes()
+        }
+    }
+
+    #[test]
+    fn slow_flush_does_not_hold_the_controller() {
+        let (dir, _, _) = setup();
+        let disk = create_disk(&dir.path().join("s.img"), 1 << 20, DiskFormat::Raw).unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mem = Arc::new(GuestMemory::new(4).unwrap());
+        let irq = PciIrq::new(PirqRouting::default(), ChipsetHandle::new(), 7, 0);
+        let slow = SataDevice::Disk(Box::new(SlowDisk(disk, wait)));
+        let mut a = Ahci::new(mem.clone(), irq, [Some(slow), None, None, None]);
+        start_port(&mut a, 0);
+        mem.write(CLB, &5u32.to_le_bytes());
+        mem.write(CLB + 8, &TABLE.to_le_bytes());
+        mem.write(TABLE, &ata(0xEA, 0, 0));
+        w32(&mut a, 0x100 + P_CI, 1);
+        while r32(&mut a, 0x100 + P_TFD) & ST_BSY as u32 == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(r32(&mut a, 0x100 + P_CI), 1);
+        // A reset waits for the command, whose result is then dropped.
+        w32(&mut a, GHC, GHC_HR);
+        assert_ne!(r32(&mut a, GHC) & GHC_HR, 0);
+        assert_eq!(r32(&mut a, 0x100 + P_CI), 0);
+        release.send(()).unwrap();
+        drop(a.shared.drain());
+        assert_eq!(r32(&mut a, GHC) & GHC_HR, 0);
+        assert_eq!(r32(&mut a, 0x100 + P_IS), 0);
+    }
+
     #[test]
     fn atapi_without_disc_reports_not_ready() {
         let (_d, mem, mut a) = setup();
@@ -947,6 +1151,7 @@ mod tests {
         prd[12..16].copy_from_slice(&511u32.to_le_bytes());
         mem.write(TABLE + 0x80, &prd);
         w32(&mut a, 0x200 + P_CI, 1);
+        drop(a.shared.drain());
         let tfd = r32(&mut a, 0x200 + P_TFD);
         assert_ne!(tfd & ST_ERR as u32, 0);
         assert_eq!(tfd >> 12 & 0xF, 0x02); // NOT READY

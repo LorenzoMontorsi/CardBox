@@ -114,7 +114,17 @@ pub const DISK_SLOTS: [u8; 3] = [
     SLOT_SECONDARY_SLAVE,
 ];
 
-/// Human name of an IDE slot.
+/// What the hardware clock of the machine shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockMode {
+    /// Local time for Windows and DOS (going by the OS type), else UTC.
+    #[default]
+    Auto,
+    Utc,
+    Local,
+}
+
 /// The controller the disks and the CD/DVD drive are attached to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -423,6 +433,9 @@ pub struct VmConfig {
     /// USB tablet for an absolute pointer (the PS/2 mouse is always there).
     #[serde(default = "yes")]
     pub usb_tablet: bool,
+    /// Time of the hardware clock.
+    #[serde(default)]
+    pub clock: ClockMode,
     /// BIOS boot order.
     #[serde(default = "default_boot_order")]
     pub boot_order: Vec<BootDevice>,
@@ -462,9 +475,22 @@ impl VmConfig {
             network: default_network(),
             display: DisplayConfig::default(),
             usb_tablet: true,
+            clock: ClockMode::Auto,
             boot_order: default_boot_order(),
             description: String::new(),
             snapshots: Vec::new(),
+        }
+    }
+
+    /// Whether the hardware clock shows the local time rather than UTC.
+    pub fn local_clock(&self) -> bool {
+        match self.clock {
+            ClockMode::Local => true,
+            ClockMode::Utc => false,
+            ClockMode::Auto => {
+                let os = self.os_type.to_ascii_lowercase();
+                os.contains("windows") || os.contains("dos")
+            }
         }
     }
 
@@ -589,6 +615,17 @@ mod tests {
             assert!(bad.parse::<Resolution>().is_err(), "{bad}");
         }
         assert!(cfg.usb_tablet);
+        assert!(!cfg.local_clock());
+        let windows = VmConfig {
+            os_type: "Windows 11".into(),
+            ..cfg.clone()
+        };
+        assert!(windows.local_clock());
+        let utc = VmConfig {
+            clock: ClockMode::Utc,
+            ..windows
+        };
+        assert!(!utc.local_clock());
         assert_eq!(cfg.boot_order, vec![BootDevice::Cdrom, BootDevice::Disk]);
         cfg.validate().unwrap();
         let back: VmConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();

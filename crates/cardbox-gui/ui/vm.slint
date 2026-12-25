@@ -13,6 +13,8 @@ export component VmWindow inherits Window {
     // The guest follows the host pointer (USB tablet): hide the host one.
     in property <bool> hide-pointer;
     callback key(string, bool);
+    // The guest screen, not a button, has the keyboard.
+    out property <bool> screen-focused: fs.has-focus;
     // Pointer position over the screen area, and the area size.
     callback pointer-moved(length, length, length, length);
     // Button 0 left, 1 right, 2 middle.

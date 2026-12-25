@@ -313,6 +313,8 @@ impl Display {
 #[derive(Clone)]
 pub struct Pointer {
     tablet: TabletHandle,
+    /// Access of the USB controller to the machine.
+    usb: pci::UhciGate,
     mouse: I8042,
     display: Display,
     /// Last position (0..1) and the sub-pixel motion not sent yet.
@@ -326,7 +328,7 @@ impl Pointer {
     pub fn update(&self, x: f64, y: f64, buttons: u8, wheel: i32) {
         let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
         let mut last = self.last.lock().unwrap();
-        if self.tablet.active() {
+        if self.absolute() {
             *last = Some((x, y, 0.0, 0.0));
             let s = |v: f64| (v * 0x7FFF as f64).round() as u16;
             self.tablet.update(s(x), s(y), buttons, wheel);
@@ -341,9 +343,10 @@ impl Pointer {
         self.mouse.push_mouse(dx as i32, dy as i32, -wheel, buttons);
     }
 
-    /// Whether the guest follows the host pointer exactly (USB tablet).
+    /// Whether the guest follows the host pointer exactly (USB tablet, on
+    /// a controller the guest has not turned off).
     pub fn absolute(&self) -> bool {
-        self.tablet.active()
+        self.tablet.active() && self.usb.bus_master()
     }
 }
 
@@ -620,6 +623,8 @@ pub struct Machine {
     serial: Serial,
     pm: AcpiPm,
     tablet: TabletHandle,
+    /// Access of the USB controller to the machine.
+    usb: pci::UhciGate,
     /// The images behind the disks, if opened by [`Machine::from_config`].
     disks: LiveDisks,
 }
@@ -749,6 +754,7 @@ impl Machine {
         }
 
         let mut cmos = Cmos::new();
+        cmos.set_local(cfg.local_clock());
         let high = mem.ram_bytes() - mem.low_ram_bytes();
         cmos.set_memory(mem.low_ram_bytes(), high);
         cmos.set(0x14, 0x06); // equipment: FPU, PS/2 mouse, EGA/VGA
@@ -818,11 +824,13 @@ impl Machine {
             ),
         );
         let uhci_base = Arc::new(AtomicU32::new(0));
-        pci.add(1, 2, pci::piix3_uhci(uhci_base.clone()));
+        let uhci_gate = pci::UhciGate::default();
+        pci.add(1, 2, pci::piix3_uhci(uhci_base.clone(), &uhci_gate));
         let tablet = TabletHandle::default();
         let uhci = Uhci::new(
             mem.clone(),
             PciIrq::new(pci.pirq_routing(), chipset.clone(), 1, 3),
+            uhci_gate.clone(),
             [
                 cfg.usb_tablet
                     .then(|| Box::new(Tablet::new(tablet.clone())) as Box<dyn UsbDevice>),
@@ -977,16 +985,16 @@ impl Machine {
             14,
             Some(chipset.clone()),
         )
-        .with_dma(mem.clone());
+        .with_dma(mem.clone())
+        .threaded();
         let secondary = AtaChannel::new(
             cdrom.map(AtaDevice::Cdrom),
             secondary_slave.map(AtaDevice::Disk),
             15,
             Some(chipset.clone()),
         )
-        .with_dma(mem.clone());
-        let primary = Arc::new(Mutex::new(primary));
-        let secondary = Arc::new(Mutex::new(secondary));
+        .with_dma(mem.clone())
+        .threaded();
         let id = bus.add(Box::new(Shared(primary.clone())));
         bus.map(id, PRIMARY_CMD, 8);
         bus.map_at(id, PRIMARY_CTRL, 1, 8);
@@ -1037,6 +1045,7 @@ impl Machine {
             serial,
             pm,
             tablet,
+            usb: uhci_gate,
             disks: Vec::new(),
         })
     }
@@ -1127,6 +1136,7 @@ impl Machine {
     pub fn pointer(&self) -> Pointer {
         Pointer {
             tablet: self.tablet.clone(),
+            usb: self.usb.clone(),
             mouse: self.flags.keyboard.clone(),
             display: self.display(),
             last: Default::default(),
