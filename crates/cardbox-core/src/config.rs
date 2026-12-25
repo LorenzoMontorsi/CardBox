@@ -49,6 +49,8 @@ pub enum Firmware {
     Bios,
     /// Boot through UEFI (OVMF, 64-bit; needs hardware acceleration).
     Uefi,
+    /// 32-bit UEFI, for the systems and boot loaders made for it.
+    Uefi32,
     /// Load the boot sector of disk 0 directly at 0000:7C00, without
     /// firmware (works on every backend, no BIOS services).
     Direct,
@@ -61,8 +63,11 @@ impl std::str::FromStr for Firmware {
             "auto" => Ok(Firmware::Auto),
             "bios" | "seabios" => Ok(Firmware::Bios),
             "uefi" | "efi" | "ovmf" => Ok(Firmware::Uefi),
+            "uefi32" | "efi32" | "ovmf32" => Ok(Firmware::Uefi32),
             "direct" | "none" => Ok(Firmware::Direct),
-            _ => Err(format!("unknown firmware '{s}' (auto, bios, uefi, direct)")),
+            _ => Err(format!(
+                "unknown firmware '{s}' (auto, bios, uefi, uefi32, direct)"
+            )),
         }
     }
 }
@@ -73,8 +78,15 @@ impl std::fmt::Display for Firmware {
             Firmware::Auto => "auto",
             Firmware::Bios => "bios",
             Firmware::Uefi => "uefi",
+            Firmware::Uefi32 => "uefi32",
             Firmware::Direct => "direct",
         })
+    }
+}
+
+impl Firmware {
+    pub fn is_uefi(self) -> bool {
+        matches!(self, Firmware::Uefi | Firmware::Uefi32)
     }
 }
 
@@ -331,6 +343,13 @@ pub struct VmConfig {
     pub serial: SerialMode,
     #[serde(default)]
     pub firmware: Firmware,
+    /// UEFI: only boot loaders signed with the keys of Microsoft (which
+    /// also sign those of the Linux distributions) or of the user.
+    #[serde(default)]
+    pub secure_boot: bool,
+    /// A TPM 2.0 (not with direct boot).
+    #[serde(default)]
+    pub tpm: bool,
     #[serde(default)]
     pub storage: StorageController,
     #[serde(default)]
@@ -376,6 +395,8 @@ impl VmConfig {
             accel: Accel::Auto,
             serial: SerialMode::Console,
             firmware: Firmware::Auto,
+            secure_boot: false,
+            tpm: false,
             storage: StorageController::Ide,
             disks: Vec::new(),
             cdrom: None,
@@ -403,11 +424,21 @@ impl VmConfig {
                 Self::MAX_MEMORY_MB
             )));
         }
-        if self.firmware == Firmware::Uefi && self.memory_mb < Self::MIN_UEFI_MEMORY_MB {
+        if self.firmware.is_uefi() && self.memory_mb < Self::MIN_UEFI_MEMORY_MB {
             return Err(crate::Error::Invalid(format!(
                 "UEFI needs at least {} MB of memory",
                 Self::MIN_UEFI_MEMORY_MB
             )));
+        }
+        if self.secure_boot && !self.firmware.is_uefi() {
+            return Err(crate::Error::Invalid(
+                "Secure Boot needs the UEFI firmware".into(),
+            ));
+        }
+        if self.tpm && self.firmware == Firmware::Direct {
+            return Err(crate::Error::Invalid(
+                "the TPM needs a firmware (BIOS or UEFI)".into(),
+            ));
         }
         if self.cpus == 0 || self.cpus > Self::MAX_CPUS {
             return Err(crate::Error::Invalid(format!(

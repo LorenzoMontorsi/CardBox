@@ -145,6 +145,25 @@ fn protected_mode_through_bios() {
 /// OVMF finds its variable store and reaches the boot device selection.
 #[test]
 fn uefi_reaches_boot_selection() {
+    uefi(Firmware::Uefi, false);
+}
+
+#[test]
+fn uefi_32_bits() {
+    uefi(Firmware::Uefi32, false);
+}
+
+#[test]
+fn uefi_with_secure_boot_and_tpm() {
+    uefi(Firmware::Uefi, true);
+}
+
+#[test]
+fn uefi_32_bits_with_secure_boot_and_tpm() {
+    uefi(Firmware::Uefi32, true);
+}
+
+fn uefi(firmware: Firmware, secure: bool) {
     let _g = HW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (name, status) = hardware_backend_status();
     if let Err(e) = status {
@@ -155,11 +174,13 @@ fn uefi_reaches_boot_selection() {
     let nvram = dir.path().join("nvram.fd");
     let mut cfg = VmConfig::new("uefi");
     cfg.memory_mb = 128;
+    cfg.firmware = firmware;
+    cfg.secure_boot = secure;
+    cfg.tpm = secure;
     cfg.network.clear();
     let log = Capture::default();
     let mut opts = MachineOptions::new(Box::new(std::io::sink()))
         .with_accel(Accel::Hw)
-        .with_firmware(Firmware::Uefi)
         .with_nvram(nvram.clone());
     opts.firmware_log = Some(Box::new(log.clone()));
     let mut m = Machine::new(&cfg, Vec::new(), None, opts).unwrap();
@@ -185,6 +206,9 @@ fn uefi_reaches_boot_selection() {
         text.contains("QemuFlashDetected => Yes"),
         "variables in RAM"
     );
+    if secure {
+        assert!(text.contains("Tcg2Dxe"), "the firmware sees the TPM");
+    }
     assert_ne!(
         std::fs::read(nvram).unwrap(),
         cardbox_vmm::firmware::OVMF_VARS,

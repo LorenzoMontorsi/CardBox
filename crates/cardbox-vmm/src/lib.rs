@@ -25,6 +25,7 @@ pub mod machine;
 pub mod memory;
 pub mod net;
 pub mod state;
+mod varstore;
 
 pub use backend::{Kicker, hardware_backend_status};
 pub use cpu::{BootState, Registers};

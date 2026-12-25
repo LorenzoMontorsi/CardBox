@@ -72,9 +72,15 @@ enum Command {
         os: Option<String>,
         #[arg(long)]
         accel: Option<Accel>,
-        /// auto, bios, uefi, direct
+        /// auto, bios, uefi, uefi32, direct
         #[arg(long)]
         firmware: Option<Firmware>,
+        /// Secure Boot (UEFI only): on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        secure_boot: Option<bool>,
+        /// TPM 2.0: on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        tpm: Option<bool>,
         #[arg(long)]
         description: Option<String>,
         /// console, none, or file:PATH
@@ -162,7 +168,7 @@ enum Command {
         /// Print the CPU registers when the machine stops.
         #[arg(long)]
         regs: bool,
-        /// Override the firmware: auto, bios, uefi, direct.
+        /// Override the firmware: auto, bios, uefi, uefi32, direct.
         #[arg(long)]
         firmware: Option<Firmware>,
         /// Write the firmware debug log (port 0x402) to this file ("-" = stderr).
@@ -314,11 +320,11 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             StorageController::Virtio => "virtio-blk",
         }
     );
+    let on_off = |v: bool| if v { "on" } else { "off" };
+    println!("Secure Boot:   {}", on_off(cfg.secure_boot));
+    println!("TPM 2.0:       {}", on_off(cfg.tpm));
     println!("Video memory:  {} MB", cfg.display.vram_mb);
-    println!(
-        "USB tablet:    {}",
-        if cfg.usb_tablet { "on" } else { "off" }
-    );
+    println!("USB tablet:    {}", on_off(cfg.usb_tablet));
     println!(
         "Boot order:    {}",
         cfg.boot_order
@@ -555,6 +561,8 @@ fn run(cli: Cli) -> Result<i32> {
             os,
             accel,
             firmware,
+            secure_boot,
+            tpm,
             description,
             serial,
             vram,
@@ -580,6 +588,12 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = firmware {
                 cfg.firmware = v;
+            }
+            if let Some(v) = secure_boot {
+                cfg.secure_boot = v;
+            }
+            if let Some(v) = tpm {
+                cfg.tpm = v;
             }
             if let Some(v) = description {
                 cfg.description = v;

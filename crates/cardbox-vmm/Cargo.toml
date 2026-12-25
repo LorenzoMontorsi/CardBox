@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 cardbox-core.workspace = true
+cardbox-tpm.workspace = true
 log = "0.4.35"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -22,6 +22,7 @@ pub mod pci;
 pub mod pic;
 pub mod pit;
 pub mod serial;
+pub mod tpm;
 pub mod usb;
 pub mod vga;
 pub mod virtio;

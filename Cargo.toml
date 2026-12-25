@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cardbox-core", "crates/cardbox-vmm", "crates/cardbox-cli", "crates/cardbox-gui"]
+members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-cli", "crates/cardbox-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,4 +10,9 @@ repository = "https://github.com/LorenzoMontorsi/CardBox"
 
 [workspace.dependencies]
 cardbox-core = { version = "0.1.0", path = "crates/cardbox-core" }
+cardbox-tpm = { version = "0.1.0", path = "crates/cardbox-tpm" }
 cardbox-vmm = { version = "0.1.0", path = "crates/cardbox-vmm" }
+
+# The big number arithmetic of the virtual TPM is unusable without this.
+[profile.dev.package.num-bigint]
+opt-level = 3

@@ -6,12 +6,14 @@
 //!     <name>.cbox              machine definition (TOML)
 //!     *.cbd / *.img            disks created for the machine
 //!     nvram.fd                 UEFI variables (UEFI machines)
+//!     tpm.bin                  memory of the TPM (machines with a TPM)
 //!     Saved.cbstate            saved machine state (resumed on start)
 //!     Snapshots/<uuid>/
 //!       machine.cbox           definition at snapshot time; its disks
 //!                              are not written any more
 //!       slot<N>.disk           copies of the disks (old snapshots only)
 //!       nvram.fd               copy of the UEFI variables
+//!       tpm.bin                copy of the memory of the TPM
 //!       state.cbstate          machine state, for snapshots of a running
 //!                              (or saved) machine
 //! ```
@@ -32,6 +34,7 @@ use uuid::Uuid;
 pub const CONFIG_EXT: &str = "cbox";
 const SNAPSHOT_DIR: &str = "Snapshots";
 const NVRAM: &str = "nvram.fd";
+const TPM: &str = "tpm.bin";
 const SAVED_STATE: &str = "Saved.cbstate";
 const SNAPSHOT_STATE: &str = "state.cbstate";
 
@@ -299,6 +302,7 @@ impl VmManager {
                 disk.path = PathBuf::from(file);
             }
             mirror_file(&self.nvram_path(&src.name), &dir.join(NVRAM))?;
+            mirror_file(&self.tpm_path(&src.name), &dir.join(TPM))?;
             write_config(&self.config_path(new_name), &cfg)?;
             Ok(cfg)
         })();
@@ -325,6 +329,11 @@ impl VmManager {
     /// Where the UEFI variables of a machine are kept.
     pub fn nvram_path(&self, name: &str) -> PathBuf {
         self.vm_dir(name).join(NVRAM)
+    }
+
+    /// Where the TPM of a machine keeps its keys.
+    pub fn tpm_path(&self, name: &str) -> PathBuf {
+        self.vm_dir(name).join(TPM)
     }
 
     /// Where the state of a saved machine is kept until it resumes.
@@ -417,6 +426,7 @@ impl VmManager {
         let mut diffs = Vec::new();
         let result = (|| {
             mirror_file(&self.nvram_path(&cfg.name), &dir.join(NVRAM))?;
+            mirror_file(&self.tpm_path(&cfg.name), &dir.join(TPM))?;
             let mut frozen = cfg.clone();
             frozen.snapshots.clear();
             write_config(&dir.join(format!("machine.{CONFIG_EXT}")), &frozen)?;
@@ -515,6 +525,7 @@ impl VmManager {
             // The machine resumes where the snapshot was taken, or boots.
             mirror_file(&dir.join(SNAPSHOT_STATE), &self.saved_state_path(&cfg.name))?;
             mirror_file(&dir.join(NVRAM), &self.nvram_path(&cfg.name))?;
+            mirror_file(&dir.join(TPM), &self.tpm_path(&cfg.name))?;
             write_config(&self.config_path(&cfg.name), &restored)
         })();
         if let Err(e) = result {
@@ -768,6 +779,8 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
     old.memory_mb != new.memory_mb
         || old.cpus != new.cpus
         || old.firmware != new.firmware
+        || old.secure_boot != new.secure_boot
+        || old.tpm != new.tpm
         || old.storage != new.storage
         || old.disks != new.disks
         || old.cdrom.is_some() != new.cdrom.is_some()
@@ -830,8 +843,10 @@ mod tests {
         m.save(&cfg).unwrap();
 
         fs::write(m.nvram_path("test"), b"vars").unwrap();
+        fs::write(m.tpm_path("test"), b"keys").unwrap();
         m.take_snapshot("test", "clean", "").unwrap();
         fs::write(m.nvram_path("test"), b"changed").unwrap();
+        fs::write(m.tpm_path("test"), b"changed").unwrap();
         let mut c = m.get("test").unwrap();
         let now = m.resolve_disk(&c, &c.disks[0].path);
         assert_ne!(now, disk);
@@ -845,6 +860,7 @@ mod tests {
         let r = m.restore_snapshot("test", "clean").unwrap();
         assert_eq!(r.memory_mb, 128);
         assert_eq!(fs::read(m.nvram_path("test")).unwrap(), b"vars");
+        assert_eq!(fs::read(m.tpm_path("test")).unwrap(), b"keys");
         assert_eq!(r.snapshots.len(), 1);
         let mut s = [0u8; 512];
         assert!(!now.exists(), "the discarded changes");
@@ -860,6 +876,7 @@ mod tests {
         let copy = m.resolve_disk(&cl, &cl.disks[0].path);
         assert!(disk::disk_parent(&copy).unwrap().is_none(), "standalone");
         assert!(m.nvram_path("copy").is_file());
+        assert!(m.tpm_path("copy").is_file());
 
         {
             let _l = m.lock("test").unwrap();

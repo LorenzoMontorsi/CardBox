@@ -114,7 +114,10 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
         Firmware::Bios => 1,
         Firmware::Direct => 2,
         Firmware::Uefi => 3,
+        Firmware::Uefi32 => 4,
     });
+    s.set_secure_boot(c.secure_boot);
+    s.set_tpm(c.tpm);
     let vram = VRAM_CHOICES
         .iter()
         .position(|&v| v >= c.display.vram_mb)
@@ -380,8 +383,12 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
         1 => Firmware::Bios,
         2 => Firmware::Direct,
         3 => Firmware::Uefi,
+        4 => Firmware::Uefi32,
         _ => Firmware::Auto,
     };
+    // Shown disabled where they do not apply.
+    c.secure_boot = s.get_secure_boot() && c.firmware.is_uefi();
+    c.tpm = s.get_tpm() && c.firmware != Firmware::Direct;
     c.display.vram_mb =
         VRAM_CHOICES[(s.get_vram_index().max(0) as usize).min(VRAM_CHOICES.len() - 1)];
     c.usb_tablet = s.get_usb_tablet();

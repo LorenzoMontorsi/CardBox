@@ -116,9 +116,45 @@ pub fn cpuid_topology(leaf: u32, subleaf: u32, id: u32, count: u32, r: [u32; 4])
     [a, b, c, d]
 }
 
+/// Model-specific registers that AMD processors have and systems use
+/// without checking, but that some hypervisors do not provide; the values
+/// are those of KVM and writes have no effect. None: no such register.
+pub fn extra_msr(msr: u32) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    let amd = {
+        #[allow(unused_unsafe)] // safe since Rust 1.94, unsafe before
+        let vendor = unsafe { std::arch::x86_64::__cpuid(0) }.ebx;
+        vendor == u32::from_le_bytes(*b"Auth") || vendor == u32::from_le_bytes(*b"Hygo")
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let amd = false;
+    amd.then(|| amd_msr(msr)).flatten()
+}
+
+fn amd_msr(msr: u32) -> Option<u64> {
+    match msr {
+        // Performance counters: they do not count.
+        0xC001_0000..=0xC001_0007 | 0xC001_0200..=0xC001_020B => Some(0),
+        0xC001_0010 => Some(0),       // SYSCFG
+        0xC001_0015 => Some(1 << 24), // HWCR: the TSC runs at the P0 frequency
+        0xC001_001F => Some(0),       // NB_CFG
+        0xC001_0055 => Some(0),       // interrupt pending
+        0xC001_1022 => Some(0),       // DC_CFG
+        0xC001_1029 => Some(1 << 1),  // DE_CFG: LFENCE serializes
+        0xC001_102A => Some(0),       // BU_CFG2
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod topology_tests {
-    use super::cpuid_topology;
+    use super::{amd_msr, cpuid_topology};
+
+    #[test]
+    fn known_and_unknown_msrs() {
+        assert_eq!(amd_msr(0xC001_1029), Some(2));
+        assert_eq!(amd_msr(0x1234_5678), None);
+    }
 
     #[test]
     fn four_cores() {

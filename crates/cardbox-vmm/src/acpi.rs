@@ -5,13 +5,15 @@
 //! are pointers to patch with the final addresses and which checksums to
 //! fix afterwards.
 //!
-//! Tables: RSDP (ACPI 1.0 form) -> RSDT -> FADT (-> FACS, DSDT) and MADT.
+//! Tables: RSDP (ACPI 1.0 form) -> RSDT -> FADT (-> FACS, DSDT), MADT and,
+//! with a TPM, TPM2.
 //! The DSDT is generated AML that describes the PCI root bridge and the
 //! legacy ISA devices, plus the `\_S5` sleep type used for power off.
 
 use crate::devices::acpi_pm::{PM_BASE, SLP_TYP_S5};
 use crate::devices::fwcfg::FwCfg;
 use crate::devices::ioapic::IOAPIC_BASE;
+use crate::devices::tpm;
 
 const OEM_ID: &[u8; 6] = b"CRDBOX";
 const OEM_TABLE_ID: &[u8; 8] = b"CARDBOX ";
@@ -20,6 +22,8 @@ pub const SCI_IRQ: u8 = 9;
 const TABLES: &str = "etc/acpi/tables";
 const RSDP: &str = "etc/acpi/rsdp";
 const LOADER: &str = "etc/table-loader";
+const TPM_LOG: &str = "etc/tpm/log";
+const TPM_LOG_SIZE: u32 = 64 << 10;
 
 /// What the tables describe.
 pub struct AcpiConfig {
@@ -29,6 +33,8 @@ pub struct AcpiConfig {
     pub apic: bool,
     /// Processors (APIC IDs 0 to cpus-1).
     pub cpus: u8,
+    /// There is a TPM (`devices::tpm`).
+    pub tpm: bool,
 }
 
 /// Adds the ACPI tables and their loader script to `fw`.
@@ -43,6 +49,12 @@ pub fn install(fw: &mut FwCfg, cfg: &AcpiConfig) {
     let mut entries = vec![fadt_off];
     if cfg.apic {
         entries.push(b.add_table(&madt(cfg.cpus), 16));
+    }
+    if cfg.tpm {
+        let off = b.add_table(&tpm2(), 16);
+        b.loader
+            .extend(add_pointer(TABLES, TPM_LOG, off as u32 + 68, 8));
+        entries.push(off);
     }
     let mut rsdt = header(b"RSDT", 1);
     for _ in &entries {
@@ -68,6 +80,10 @@ pub fn install(fw: &mut FwCfg, cfg: &AcpiConfig) {
     let mut loader = Vec::new();
     loader.extend(allocate(RSDP, 16, ZONE_FSEG));
     loader.extend(allocate(TABLES, 64, ZONE_HIGH));
+    if cfg.tpm {
+        loader.extend(allocate(TPM_LOG, 1, ZONE_HIGH));
+        fw.add_file(TPM_LOG, vec![0; TPM_LOG_SIZE as usize]);
+    }
     loader.extend(b.loader);
     loader.extend(add_pointer(RSDP, TABLES, 16, 4));
     loader.extend(add_checksum(RSDP, 8, 0, 20));
@@ -256,6 +272,19 @@ fn madt(cpus: u8) -> Vec<u8> {
     m
 }
 
+/// The TPM: its registers and the area where a BIOS logs measurements
+/// (patched by the loader; UEFI keeps its own log).
+fn tpm2() -> Vec<u8> {
+    let mut t = header(b"TPM2", 4);
+    t.extend_from_slice(&[0; 4]); // client platform
+    t.extend_from_slice(&(tpm::BASE + tpm::CONTROL_AREA).to_le_bytes());
+    t.extend_from_slice(&7u32.to_le_bytes()); // command response buffer
+    t.extend_from_slice(&[0; 12]);
+    t.extend_from_slice(&TPM_LOG_SIZE.to_le_bytes());
+    t.extend_from_slice(&[0; 8]);
+    t
+}
+
 /// PCI interrupt routing for every slot and pin: the GSI the PIIX3 PIRQ
 /// line of that pin is wired to (`pci::pci_irq`), the same in PIC and
 /// I/O APIC mode.
@@ -329,8 +358,26 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
             )
         })
         .collect();
+    let tpm = if cfg.tpm {
+        device(
+            "TPM_",
+            &[
+                name("_HID", &string("MSFT0101")),
+                name("_CID", &string("MSFT0101")),
+                name("_UID", &int(1)),
+                name("_STA", &int(0xF)),
+                name(
+                    "_CRS",
+                    &resources(&fixed_memory(tpm::BASE as u32, tpm::SIZE as u32)),
+                ),
+            ]
+            .concat(),
+        )
+    } else {
+        Vec::new()
+    };
     let body = [
-        scope_root("_SB_", &[pci0, cpus].concat()),
+        scope_root("_SB_", &[pci0, tpm, cpus].concat()),
         // \_S5: SLP_TYPa, SLP_TYPb.
         name(
             "_S5_",
@@ -464,6 +511,14 @@ mod aml {
         d
     }
 
+    /// Memory at a fixed address, read and written.
+    pub fn fixed_memory(base: u32, len: u32) -> Vec<u8> {
+        let mut d = vec![0x86, 9, 0, 1];
+        d.extend_from_slice(&base.to_le_bytes());
+        d.extend_from_slice(&len.to_le_bytes());
+        d
+    }
+
     pub fn isa_device(n: &str, hid: &str, crs: &[Vec<u8>]) -> Vec<u8> {
         device(
             n,
@@ -505,6 +560,7 @@ mod tests {
                 low_ram_end: 64 << 20,
                 apic: true,
                 cpus: 4,
+                tpm: true,
             },
         );
         let file = |n: &str| fw.file(n).unwrap().to_vec();
@@ -523,7 +579,11 @@ mod tests {
                 1 => {}
                 2 => {
                     let (dest, src, off, size) = (name(4), name(60), u32_at(116), e[120] as usize);
-                    let base = if src == TABLES { tables_at } else { rsdp_at };
+                    let base = match src.as_str() {
+                        TABLES => tables_at,
+                        TPM_LOG => 0x20_0000,
+                        _ => rsdp_at,
+                    };
                     let d = if dest == TABLES {
                         &mut tables
                     } else {
@@ -557,7 +617,10 @@ mod tests {
             .chunks(4)
             .map(|p| &table(u32::from_le_bytes(p.try_into().unwrap()) as u64 - tables_at)[..4])
             .collect();
-        assert_eq!(sigs, [b"FACP", b"APIC"]);
+        assert_eq!(sigs, [b"FACP", b"APIC", b"TPM2"]);
+        let tpm = table(u32::from_le_bytes(r[44..48].try_into().unwrap()) as u64 - tables_at);
+        assert_eq!((tpm.len(), sum(tpm)), (76, 0));
+        assert_eq!(tpm[68..], 0x20_0000u64.to_le_bytes(), "log area");
         let madt_at = u32::from_le_bytes(r[40..44].try_into().unwrap()) as u64 - tables_at;
         let madt = table(madt_at);
         let mut at = 44;

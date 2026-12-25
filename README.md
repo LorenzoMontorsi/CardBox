@@ -20,6 +20,7 @@ ispirato a VirtualBox. Gira su **Windows**, **Linux** e **macOS**.
 crates/
   cardbox-core   registro VM, configurazione TOML, snapshot, clone, dischi virtuali
   cardbox-vmm    hypervisor: RAM guest, bus I/O, dispositivi, backend WHP/KVM/interprete
+  cardbox-tpm    TPM 2.0 software, in Rust puro
   cardbox-cli    comando `cardbox` (equivalente di VBoxManage)
   cardbox-gui    CardBox Manager (cardbox-gui) e finestra della VM (cardbox-vm), in Slint
 firmware/        SeaBIOS, SeaVGABIOS (LGPL-3.0) e OVMF (BSD), incorporati nell'eseguibile
@@ -30,9 +31,14 @@ firmware/        SeaBIOS, SeaVGABIOS (LGPL-3.0) e OVMF (BSD), incorporati nell'e
 Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 
 - CPU x86, **fino a 64 vCPU (SMP)** con WHP/KVM (1 con l'interprete): real mode, protected mode a 32 bit e long mode a 64 bit con WHP/KVM
-- Firmware a scelta per macchina: **BIOS** (SeaBIOS + SeaVGABIOS), **UEFI** a 64 bit (OVMF, con le
-  variabili in una flash CFI salvata in `nvram.fd` nella cartella della VM; richiede WHP/KVM e
-  almeno 128 MB di RAM; senza Secure Boot), oppure avvio diretto del settore di boot
+- Firmware a scelta per macchina: **BIOS** (SeaBIOS + SeaVGABIOS), **UEFI** a 64 o a 32 bit (OVMF,
+  con le variabili in una flash CFI salvata in `nvram.fd` nella cartella della VM; richiede WHP/KVM
+  e almeno 128 MB di RAM), oppure avvio diretto del settore di boot
+- **Secure Boot** a scelta (UEFI), con le chiavi Microsoft che firmano Windows e le distribuzioni
+  Linux. Verifica la catena di avvio, ma senza SMM non resiste a un guest già compromesso: il suo
+  kernel potrebbe modificare la flash delle variabili
+- **TPM 2.0** a scelta (BIOS o UEFI): interfaccia CRB, chiavi RSA ed ECC, PCR SHA-1 e SHA-256, NV,
+  policy e attestazione. Le chiavi stanno, non cifrate, in `tpm.bin` nella cartella della VM
 - Chipset i440FX/PIIX3 sul bus PCI (routing PIRQ e `_PRT` ACPI), PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92
 - Controller PS/2 i8042: tastiera e mouse (protocollo IntelliMouse con rotellina)
 - Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
@@ -105,7 +111,8 @@ cardbox create Ubuntu --memory 2048 --cpus 2 --disk-size 20480
 cardbox list --long
 cardbox info Ubuntu
 cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
-cardbox modify Ubuntu --firmware uefi            # auto (BIOS) | bios | uefi | direct
+cardbox modify Ubuntu --firmware uefi            # auto (BIOS) | bios | uefi | uefi32 | direct
+cardbox modify Ubuntu --secure-boot on --tpm on
 cardbox modify Ubuntu --vram 32 --usb-tablet off --boot disk,cdrom
 cardbox modify Ubuntu --storage sata              # ide | sata (AHCI) | virtio
 cardbox nic Ubuntu --adapter 1 --model virtio     # e1000 | virtio
@@ -150,7 +157,7 @@ compila e funziona con l'interprete: WHP e KVM esistono solo a 64 bit.
 
 Le fasi 1 e 2 della [scaletta](ROADMAP.md) sono complete, la fase 3 è a
 buon punto e la fase 4 è a buon punto (impostazioni per macchina, rete NAT e interna, SMP,
-SATA, virtio, UEFI, salvataggio dello stato e snapshot a caldo): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
+SATA, virtio, UEFI, Secure Boot, TPM, salvataggio dello stato e snapshot a caldo): CardBox emula un PC standard (i440FX/PIIX3, APIC, ACPI, VGA
 Bochs/QEMU, USB), quindi è pensato per qualsiasi sistema guest. La ISO live
 di Linux Mint 27 (usata come test) arriva al desktop Cinnamon nella finestra
 della VM, usabile con mouse e tastiera, su Windows (WHP) e su Linux (KVM), e

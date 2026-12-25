@@ -14,6 +14,10 @@ pub static SEABIOS: &[u8] = include_bytes!("../../../firmware/bios-256k.bin");
 pub static VGABIOS: &[u8] = include_bytes!("../../../firmware/vgabios-stdvga.bin");
 /// OVMF for x86-64, without the variable store.
 pub static OVMF_CODE: &[u8] = include_bytes!("../../../firmware/ovmf-x86_64-code.fd");
+/// OVMF for 32-bit x86.
+pub static OVMF_CODE_IA32: &[u8] = include_bytes!("../../../firmware/ovmf-ia32-code.fd");
+/// The variable store of a machine with Secure Boot.
+pub static OVMF_VARS_SECURE: &[u8] = include_bytes!("../../../firmware/ovmf-vars-secure.fd");
 /// An empty variable store: the start of a new machine's NVRAM file.
 pub static OVMF_VARS: &[u8] = include_bytes!("../../../firmware/ovmf-vars.fd");
 
@@ -50,16 +54,27 @@ pub struct Nvram {
 
 /// Maps OVMF as QEMU's two flash chips: the code at the top of the 4 GiB
 /// space and the variables right below it. The variables come from the
-/// `nvram` file, created empty for a new machine.
-pub fn load_uefi(mem: &mut GuestMemory, nvram: Option<&Path>) -> Result<Nvram> {
-    let code = (1u64 << 32) - OVMF_CODE.len() as u64;
-    mem.add_region(code, OVMF_CODE.len() as u64, true)?;
-    mem.load(code, OVMF_CODE);
+/// `nvram` file, created for a new machine; the keys of Secure Boot are
+/// added or removed there when the setting changes.
+pub fn load_uefi(
+    mem: &mut GuestMemory,
+    image: &[u8],
+    nvram: Option<&Path>,
+    secure_boot: bool,
+) -> Result<Nvram> {
+    let code = (1u64 << 32) - image.len() as u64;
+    mem.add_region(code, image.len() as u64, true)?;
+    mem.load(code, image);
 
     let size = OVMF_VARS.len() as u64;
     let gpa = code - size;
     let region = mem.add_flash(gpa, size)?;
-    let mut vars = OVMF_VARS.to_vec();
+    let new = if secure_boot {
+        OVMF_VARS_SECURE
+    } else {
+        OVMF_VARS
+    };
+    let mut vars = new.to_vec();
     let mut file = None;
     if let Some(path) = nvram {
         let fail = |e: std::io::Error| VmmError::Backend(format!("{}: {e}", path.display()));
@@ -71,8 +86,13 @@ pub fn load_uefi(mem: &mut GuestMemory, nvram: Option<&Path>) -> Result<Nvram> {
                     path.display()
                 )));
             }
+            if let Some(v) = crate::varstore::set_secure_boot(&vars, secure_boot) {
+                log::info!("Secure Boot keys changed in {}", path.display());
+                std::fs::write(path, &v).map_err(fail)?;
+                vars = v;
+            }
         } else {
-            std::fs::write(path, OVMF_VARS).map_err(fail)?;
+            std::fs::write(path, new).map_err(fail)?;
         }
         file = Some(File::options().write(true).open(path).map_err(fail)?);
     }
@@ -132,7 +152,7 @@ mod tests {
         let path = dir.path().join("nvram.fd");
         for byte in [OVMF_VARS[100], 0x5A] {
             let mut mem = GuestMemory::new(2).unwrap();
-            let nv = load_uefi(&mut mem, Some(&path)).unwrap();
+            let nv = load_uefi(&mut mem, OVMF_CODE, Some(&path), false).unwrap();
             assert_eq!(nv.gpa, 0xFFC0_0000, "4 MiB in all");
             assert_ne!(mem.read_u8(0xFFFF_FFF0), 0xFF, "reset vector");
             assert_eq!(mem.read_u8(nv.gpa + 100), byte);
@@ -141,7 +161,15 @@ mod tests {
             std::fs::write(&path, v).unwrap();
         }
         std::fs::write(&path, b"short").unwrap();
-        assert!(load_uefi(&mut GuestMemory::new(2).unwrap(), Some(&path)).is_err());
+        assert!(
+            load_uefi(
+                &mut GuestMemory::new(2).unwrap(),
+                OVMF_CODE_IA32,
+                Some(&path),
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

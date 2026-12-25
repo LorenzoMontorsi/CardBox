@@ -81,9 +81,14 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    snapshot e cloni), funzione PIIX4 PM, ordine di avvio via fw_cfg per IDE, SATA e virtio
 10. ✅ Dischi differenziali: snapshot senza copie (anche a macchina accesa), catene,
    fusione quando si elimina uno snapshot
-11. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+11. ✅ Secure Boot e TPM 2.0 per macchina, UEFI a 32 bit: OVMF compilato da edk2, chiavi
+   aggiunte e tolte senza perdere le voci di avvio, TPM in Rust puro (`cardbox-tpm`)
+   provato con tpm2-tools
+12. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio moderno (1.0, MSI-X), multiqueue, audio
-- Secure Boot e TPM (servono a Windows 11)
+- Prova di un'installazione di Windows 11
+- HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)
+- SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
 
 ## Fase 5: altri host ⏳
 - macOS Intel: backend Hypervisor.framework

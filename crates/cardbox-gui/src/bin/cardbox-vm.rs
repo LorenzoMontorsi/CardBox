@@ -6,7 +6,7 @@
 //! COM1 goes to stdout and stdin feeds it, so the manager's console tab
 //! keeps working when it starts machines through this program.
 //!
-//! Usage: `cardbox-vm [--home DIR] [--firmware-log FILE] <machine>`
+//! Usage: `cardbox-vm [--home DIR] [--firmware-log FILE] [--type SECONDS:TEXT]... <machine>`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -53,12 +53,15 @@ type Shared = Arc<Mutex<Current>>;
 struct Args {
     home: Option<PathBuf>,
     firmware_log: Option<PathBuf>,
+    /// Keys to type after a delay in seconds.
+    typed: Vec<(f64, Vec<Vec<u8>>)>,
     vm: String,
 }
 
 fn parse_args() -> Result<Args> {
     let mut home = std::env::var_os("CARDBOX_HOME").map(PathBuf::from);
     let mut firmware_log = None;
+    let mut typed = Vec::new();
     let mut vm = None;
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
@@ -67,8 +70,22 @@ fn parse_args() -> Result<Args> {
             Some("--firmware-log") => {
                 firmware_log = Some(it.next().context("--firmware-log needs a file")?.into())
             }
+            Some("--type") => {
+                let t = it.next().context("--type needs SECONDS:TEXT")?;
+                let (delay, text) = t
+                    .to_str()
+                    .and_then(|t| t.split_once(':'))
+                    .and_then(|(d, text)| Some((d.trim().parse::<f64>().ok()?, text)))
+                    .filter(|(d, _)| (0.0..1e6).contains(d))
+                    .with_context(|| format!("--type {t:?}: expected SECONDS:TEXT"))?;
+                let keys =
+                    cardbox_vmm::devices::keymap::type_text(text).map_err(anyhow::Error::msg)?;
+                typed.push((delay, keys));
+            }
             Some("-h" | "--help") => {
-                println!("usage: cardbox-vm [--home DIR] [--firmware-log FILE] <machine>");
+                println!(
+                    "usage: cardbox-vm [--home DIR] [--firmware-log FILE] [--type SECONDS:TEXT]... <machine>"
+                );
                 std::process::exit(0);
             }
             _ if vm.is_none() => vm = Some(a.to_string_lossy().into_owned()),
@@ -78,6 +95,7 @@ fn parse_args() -> Result<Args> {
     Ok(Args {
         home,
         firmware_log,
+        typed,
         vm: vm.context("give the name of the machine to start")?,
     })
 }
@@ -506,6 +524,19 @@ fn main() -> Result<()> {
             .name("cardbox-vcpu".into())
             .spawn(move || machine_thread(manager, name, log, shared, input))?
     };
+
+    for (delay, keys) in args.typed {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(delay));
+            for k in keys {
+                if let Some(kb) = shared.lock().unwrap().keyboard.as_ref() {
+                    kb.push_scancodes(&k);
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+    }
 
     let keyboard = Arc::new(Mutex::new(KeyboardState::default()));
     {

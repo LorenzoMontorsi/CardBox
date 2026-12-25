@@ -246,6 +246,8 @@ pub struct WhpVcpu {
     apic: bool,
     /// An interrupt-window exit said the guest can take an ExtINT now.
     pic_window: bool,
+    /// Last time `trace_state` logged.
+    traced: std::time::Instant,
 }
 
 // SAFETY: the emulator handle is only used by the thread running this
@@ -630,8 +632,9 @@ impl AlignedVec {
     }
 }
 
-/// CPUID leaves that exit so that each processor sees its own topology.
-const CPUID_EXIT_LEAVES: [u32; 4] = [1, 4, 0xB, 0x1F];
+/// CPUID leaves that exit so that each processor sees its own topology
+/// (and leaf 6, to describe the timer of the local APIC).
+const CPUID_EXIT_LEAVES: [u32; 5] = [1, 4, 6, 0xB, 0x1F];
 
 impl WhpVcpu {
     /// Creates the partition and `count` virtual processors (one without
@@ -665,14 +668,20 @@ impl WhpVcpu {
                 e
             };
             // CPUID exits give each processor its APIC ID and topology.
-            let exits = WHV_EXTENDED_VM_EXITS { AsUINT64: 1 }; // X64CpuidExit
-            cpuid_exits = (api.SetPartitionProperty)(
-                part,
-                WHvPartitionPropertyCodeExtendedVmExits,
-                &exits as *const _ as *const c_void,
-                8,
-            )
-            .is_ok()
+            // MSR exits come for the ones the hypervisor does not know.
+            let extended_exits = |bits: u64| {
+                let exits = WHV_EXTENDED_VM_EXITS { AsUINT64: bits };
+                (api.SetPartitionProperty)(
+                    part,
+                    WHvPartitionPropertyCodeExtendedVmExits,
+                    &exits as *const _ as *const c_void,
+                    8,
+                )
+                .is_ok()
+            };
+            const CPUID_EXIT: u64 = 1;
+            const MSR_EXIT: u64 = 1 << 1;
+            cpuid_exits = (extended_exits(CPUID_EXIT | MSR_EXIT) || extended_exits(CPUID_EXIT))
                 && (api.SetPartitionProperty)(
                     part,
                     WHvPartitionPropertyCodeCpuidExitList,
@@ -759,6 +768,7 @@ impl WhpVcpu {
                 stats: Stats::default(),
                 apic,
                 pic_window: false,
+                traced: std::time::Instant::now(),
                 mem: mem.clone(),
             });
             check("WHvEmulatorCreateEmulator", hr)?;
@@ -812,6 +822,11 @@ impl WhpVcpu {
                 r[3] &= !(1 << 9);
             }
         }
+        if leaf == 6 && self.apic {
+            // ARAT: the timer of the emulated APIC never stops. Windows 11
+            // needs this or an HPET for its clock.
+            r[0] |= 1 << 2;
+        }
         let r = crate::cpu::cpuid_topology(leaf, c.Rcx as u32, self.vp, self.count, r);
         let len = (ctx.VpContext._bitfield & 0xF) as u64;
         self.set_regs(
@@ -830,6 +845,97 @@ impl WhpVcpu {
                 reg64(ctx.VpContext.Rip + if len == 0 { 2 } else { len }),
             ],
         )
+    }
+
+    /// Answers an access to an MSR the hypervisor does not know: a
+    /// general protection fault unless the processor should have it.
+    fn handle_msr(&mut self, ctx: &WHV_RUN_VP_EXIT_CONTEXT) -> Result<()> {
+        let m = unsafe { ctx.Anonymous.MsrAccess };
+        let write = unsafe { m.AccessInfo.AsUINT32 } & 1 != 0;
+        let next_rip = ctx.VpContext.Rip + 2; // RDMSR and WRMSR
+        match crate::cpu::extra_msr(m.MsrNumber) {
+            Some(_) if write => self.set_regs([WHvX64RegisterRip], [reg64(next_rip)]),
+            Some(v) => self.set_regs(
+                [WHvX64RegisterRip, WHvX64RegisterRax, WHvX64RegisterRdx],
+                [reg64(next_rip), reg64(v & 0xFFFF_FFFF), reg64(v >> 32)],
+            ),
+            None => {
+                log::debug!(
+                    "unknown MSR {:#x} {} at rip {:#x}",
+                    m.MsrNumber,
+                    if write { "written" } else { "read" },
+                    ctx.VpContext.Rip
+                );
+                const DELIVER_ERROR_CODE: u64 = 1 << 4;
+                const GENERAL_PROTECTION: u64 = 13 << 16;
+                let event = 1
+                    | (WHvX64PendingException.0 as u64) << 1
+                    | DELIVER_ERROR_CODE
+                    | GENERAL_PROTECTION;
+                self.set_regs([WHvRegisterPendingInterruption], [reg64(event)])
+            }
+        }
+    }
+
+    /// Reads guest memory through the page tables, as far as it is mapped.
+    fn read_virtual(&self, gva: u64, len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for at in (0..len as u64).map(|i| gva.wrapping_add(i)) {
+            let (mut r, mut gpa) = (WHV_TRANSLATE_GVA_RESULT::default(), 0);
+            let ok = unsafe {
+                (self.api.TranslateGva)(
+                    self.part(),
+                    self.vp,
+                    at,
+                    WHvTranslateGvaFlagValidateRead,
+                    &mut r,
+                    &mut gpa,
+                )
+            }
+            .is_ok()
+                && r.ResultCode == WHvTranslateGvaResultSuccess;
+            if !ok {
+                break;
+            }
+            let mut b = [0];
+            self.mem.read(gpa, &mut b);
+            out.push(b[0]);
+        }
+        out
+    }
+
+    /// Logs where the processor is, at most every two seconds: to find
+    /// out what a guest that seems stuck is doing.
+    fn trace_state(&mut self) -> Result<()> {
+        if self.traced.elapsed() < std::time::Duration::from_secs(2) {
+            return Ok(());
+        }
+        self.traced = std::time::Instant::now();
+        let r = self.registers()?;
+        let v = self.get_regs([
+            WHvX64RegisterCr0,
+            WHvX64RegisterCr2,
+            WHvX64RegisterCr3,
+            WHvX64RegisterCr4,
+            WHvX64RegisterCr8,
+        ])?;
+        let v = v.map(|v| unsafe { v.Reg64 });
+        let code = self.read_virtual(r.rip.wrapping_sub(32), 80);
+        let stack: Vec<String> = self
+            .read_virtual(r.rsp, 0x1000)
+            .chunks_exact(8)
+            .enumerate()
+            .map(|(i, c)| (8 * i, u64::from_le_bytes(c.try_into().unwrap())))
+            .filter(|(_, v)| *v != 0)
+            .map(|(at, v)| format!("{at:x}:{v:x}"))
+            .collect();
+        log::trace!(
+            "vCPU {}: {:?}\n{r}\nCR0/2/3/4/8 {v:x?}\ncode from RIP-32 {code:02x?}\nstack {}",
+            self.vp,
+            self.stats,
+            stack.join(" ")
+        );
+        Ok(())
     }
 
     fn part(&self) -> PartitionHandle {
@@ -1273,7 +1379,13 @@ impl Vcpu for WhpVcpu {
                     self.pic_window = true;
                 }
                 WHvRunVpExitReasonX64Cpuid if self.cpuid_exits => self.handle_cpuid(ctx)?,
-                WHvRunVpExitReasonCanceled => self.stats.canceled += 1,
+                WHvRunVpExitReasonX64MsrAccess => self.handle_msr(ctx)?,
+                WHvRunVpExitReasonCanceled => {
+                    self.stats.canceled += 1;
+                    if log::log_enabled!(log::Level::Trace) {
+                        self.trace_state()?;
+                    }
+                }
                 WHvRunVpExitReasonUnrecoverableException => return Ok(CpuExit::Shutdown),
                 other => {
                     return Err(VmmError::Backend(format!(

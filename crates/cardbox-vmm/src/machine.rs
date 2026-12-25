@@ -20,6 +20,7 @@ use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
 use crate::devices::pci::{self, PciBus, PciIrq};
 use crate::devices::serial::{COM1, Serial};
+use crate::devices::tpm::{self, Tpm, TpmCrb};
 use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
@@ -56,6 +57,8 @@ pub struct MachineOptions {
     pub firmware: Option<Firmware>,
     /// File that keeps the UEFI variables (created if missing).
     pub nvram: Option<PathBuf>,
+    /// File that keeps the memory of the TPM (created if missing).
+    pub tpm: Option<PathBuf>,
     pub serial_out: Box<dyn Write + Send>,
     pub serial_in: SerialInput,
     /// Receives the firmware debug log (port 0x402).
@@ -72,6 +75,7 @@ impl MachineOptions {
             accel: None,
             firmware: None,
             nvram: None,
+            tpm: None,
             serial_out,
             serial_in: Default::default(),
             firmware_log: None,
@@ -695,8 +699,14 @@ impl Machine {
                 mem.write(BOOT_ADDR as u64, &sector);
                 BootState::real_mode(0, BOOT_ADDR, BOOT_ADDR, 0x0080)
             }
-            Firmware::Uefi => {
-                nvram = Some(firmware::load_uefi(&mut mem, opts.nvram.as_deref())?);
+            Firmware::Uefi | Firmware::Uefi32 => {
+                let code = if firmware == Firmware::Uefi {
+                    firmware::OVMF_CODE
+                } else {
+                    firmware::OVMF_CODE_IA32
+                };
+                let file = opts.nvram.as_deref();
+                nvram = Some(firmware::load_uefi(&mut mem, code, file, cfg.secure_boot)?);
                 BootState::reset()
             }
             _ => {
@@ -768,12 +778,14 @@ impl Machine {
             bus.map(id, base, len);
         }
 
-        let uefi = firmware == Firmware::Uefi;
+        let uefi = firmware.is_uefi();
+        let tpm = cfg.tpm && firmware != Firmware::Direct;
         if firmware != Firmware::Direct {
             let acpi = AcpiConfig {
                 low_ram_end: mem.low_ram_bytes(),
                 apic: apic_sink.is_some(),
                 cpus,
+                tpm,
             };
             let fw = if uefi {
                 let order = uefi_boot_order(cfg, &disk_slots, has_cd);
@@ -924,6 +936,16 @@ impl Machine {
         } else {
             (master, slave, cdrom, secondary_slave)
         };
+        if tpm {
+            let what = opts.tpm.as_deref().unwrap_or(Path::new("TPM"));
+            let tpm = Tpm::new(opts.tpm.clone())
+                .map_err(|e| VmmError::Backend(format!("{}: {e}", what.display())))?;
+            mmio.push(MmioRange {
+                base: Arc::new(AtomicU64::new(tpm::BASE)),
+                size: tpm::SIZE,
+                dev: Box::new(TpmCrb::new(tpm)),
+            });
+        }
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
         let id = bus.add(Box::new(uhci));
@@ -1019,6 +1041,9 @@ impl Machine {
         if opts.nvram.is_none() {
             opts.nvram = Some(manager.nvram_path(&cfg.name));
         }
+        if opts.tpm.is_none() {
+            opts.tpm = Some(manager.tpm_path(&cfg.name));
+        }
         let disks = open_disks(manager, cfg)?;
         let cdrom = match &cfg.cdrom {
             Some(p) => {
@@ -1105,11 +1130,21 @@ impl Machine {
         let chipset = self.chipset.clone();
         // PIC interrupts go to the bootstrap processor.
         let kicker = self.vcpus[0].kicker();
+        // The backends trace the state of the processors when kicked.
+        let trace = log::log_enabled!(log::Level::Trace).then(|| self.kick_all());
         let serial = self.serial.clone();
         let handle = std::thread::Builder::new()
             .name("cardbox-timer".into())
             .spawn(move || {
+                let mut traced = Instant::now();
                 while !s.load(Ordering::SeqCst) {
+                    match &trace {
+                        Some(kick_all) if traced.elapsed() > Duration::from_secs(3) => {
+                            traced = Instant::now();
+                            kick_all();
+                        }
+                        _ => {}
+                    }
                     serial.poll(); // host input may have arrived
                     if chipset.interrupt_pending() {
                         kicker();
