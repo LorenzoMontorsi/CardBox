@@ -478,3 +478,99 @@ fn modern_net_header() {
     assert_eq!(got[10..12], [1, 0], "one buffer");
     assert_eq!(&got[12..], b"FRAME-IN");
 }
+
+#[test]
+fn serial_port_of_the_agent() {
+    use crate::agent::tests::{message, messages, words};
+    use cardbox_core::ClipboardMode;
+
+    const CONTROL_RX: u32 = 2;
+    const CONTROL_TX: u32 = 3;
+    const RX: u32 = 4;
+    const TX: u32 = 5;
+    let mem = Arc::new(GuestMemory::new(4).unwrap());
+    let link = Arc::new(crate::agent::AgentLink::default());
+    link.set_mode(ClipboardMode::Bidirectional);
+    let new = |link: &Arc<crate::agent::AgentLink>| {
+        let irq = console_pci_function(bars(), pin(), None).1;
+        VirtioConsole::new(mem.clone(), irq, link.clone())
+    };
+    let mut dev = new(&link);
+    let rings: Vec<u64> = (0..6).map(|q| RING + 0x4000 * q).collect();
+    start_modern(&mut dev, F_VERSION_1 | 2, &rings);
+    assert_eq!(read32(&mut dev, CONFIG + 4), 4, "ports");
+    let mut drivers: Vec<Driver> = rings.iter().map(|&r| Driver::with_size(r, 64)).collect();
+    let ring = |dev: &mut VirtioConsole, q: u32| PortDevice::write(dev, IO_NOTIFY, 2, q);
+    let write = |dev: &mut VirtioConsole, drivers: &mut [Driver], q: u32, data: &[u8]| {
+        mem.write(BUF, data);
+        drivers[q as usize].post(&mem, &[(BUF, data.len() as u32, false)]);
+        ring(dev, q);
+        assert!(drivers[q as usize].used(&mem).is_some());
+    };
+    let read = |dev: &mut VirtioConsole, drivers: &mut [Driver], q: u32| {
+        let at = BUF + 0x10000;
+        drivers[q as usize].post(&mem, &[(at, 4096, true)]);
+        ring(dev, q);
+        let (_, n) = drivers[q as usize].used(&mem)?;
+        let mut data = vec![0; n as usize];
+        mem.read(at, &mut data);
+        Some(data)
+    };
+    let control = |port: u32, event: u16, value: u16| {
+        let mut m = port.to_le_bytes().to_vec();
+        m.extend(event.to_le_bytes());
+        m.extend(value.to_le_bytes());
+        m
+    };
+
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(0, 0, 1));
+    let add = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
+    assert_eq!(add, control(1, 1, 1), "port 1 exists");
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(1, 3, 1));
+    let name = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
+    assert_eq!(&name[8..], crate::agent::PORT_NAME.as_bytes());
+    let open = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
+    assert_eq!(open, control(1, 6, 1));
+
+    // The agent opens the port: the two introduce themselves.
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(1, 6, 1));
+    let hello = read(&mut dev, &mut drivers, RX).unwrap();
+    assert_eq!(messages(&hello)[0].0, 6);
+    link.offer("dall'host");
+    let hello = message(6, &words(&[0, 1 << 5]));
+    write(&mut dev, &mut drivers, TX, &hello);
+    assert!(link.connected());
+    let grab = read(&mut dev, &mut drivers, RX).unwrap();
+    assert_eq!(messages(&grab), [(7, words(&[1]))]);
+
+    // Half a message, then the state goes over to another machine.
+    let ask = message(8, &words(&[1]));
+    write(&mut dev, &mut drivers, TX, &ask[..10]);
+    let mut w = crate::state::StateWriter::new();
+    PortDevice::save(&mut dev, &mut w);
+    let link = Arc::new(crate::agent::AgentLink::default());
+    link.set_mode(ClipboardMode::ToGuest);
+    link.offer("altro");
+    let mut dev = new(&link);
+    let saved = w.into_bytes();
+    PortDevice::load(&mut dev, &mut crate::state::StateReader::new(&saved)).unwrap();
+    assert!(link.connected());
+    write(&mut dev, &mut drivers, TX, &ask[10..]);
+    let mut want = words(&[1]);
+    want.extend(b"altro");
+    let text = read(&mut dev, &mut drivers, RX).unwrap();
+    assert_eq!(messages(&text), [(4, want)]);
+
+    // The window passes on a new text by itself, unless paused.
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let handle = dev.agent(paused.clone());
+    drivers[RX as usize].post(&mem, &[(BUF, 4096, true)]);
+    handle.sync();
+    assert!(drivers[RX as usize].used(&mem).is_none());
+    paused.store(false, Ordering::SeqCst);
+    handle.sync();
+    assert!(drivers[RX as usize].used(&mem).is_some());
+    assert_ne!(read32(&mut dev, ISR) as u8, 0, "with an interrupt");
+    dev.mmio_write(0x14, &[0]);
+    assert!(!link.connected());
+}

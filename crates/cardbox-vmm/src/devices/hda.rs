@@ -907,6 +907,10 @@ impl MmioDevice for Hda {
         w.time(s.wall);
     }
 
+    fn paused_for(&mut self, time: Duration) {
+        self.0.lock().unwrap().wall += time;
+    }
+
     fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
         let mut s = self.0.lock().unwrap();
         crate::load_fields!(r, s; codec, gctl, wakeen, statests, gsts, intctl, ssync, corb,

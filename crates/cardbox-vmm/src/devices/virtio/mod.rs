@@ -1,5 +1,5 @@
-//! Paravirtual devices: virtio-net and virtio-blk on the virtio PCI
-//! transport, as "transitional" devices: the legacy (0.9.5) interface for
+//! Paravirtual devices: virtio-net, virtio-blk and virtio-serial on the
+//! virtio PCI transport, as "transitional" devices: the legacy (0.9.5) interface for
 //! SeaBIOS and old drivers, and the modern one (virtio 1.x) with MSI-X.
 //!
 //! Each device is a PCI function (vendor 1AF4). BAR0 is the legacy
@@ -31,11 +31,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 mod blk;
+mod console;
 mod msix;
 mod net;
 mod queue;
 
 pub use blk::{VirtioBlk, VirtioBlkMmio, pci_function as blk_pci_function};
+pub use console::{AgentHandle, VirtioConsole, pci_function as console_pci_function};
 use msix::Msix;
 pub use msix::NO_VECTOR;
 pub use net::{FrameSink, VirtioNet, VirtioNetHandle, pci_function as net_pci_function};
@@ -132,6 +134,10 @@ trait Device: Send {
     /// The driver notified queue `q`. Returns true if the device used
     /// buffers (an interrupt may be due).
     fn notify(&mut self, q: usize, queues: &mut [Queue], mem: &GuestMemory) -> bool;
+    /// Another queue where `notify` used buffers, until none is left.
+    fn also_used(&mut self) -> Option<usize> {
+        None
+    }
     fn reset(&mut self) {}
 }
 
@@ -263,6 +269,13 @@ impl<D: Device> Transport<D> {
     fn notify(&mut self, q: usize) {
         self.irq.msix.flush();
         if q < self.queues.len() && self.dev.notify(q, &mut self.queues, &self.mem) {
+            self.interrupt(q);
+        }
+        self.interrupt_others();
+    }
+
+    fn interrupt_others(&mut self) {
+        while let Some(q) = self.dev.also_used() {
             self.interrupt(q);
         }
     }

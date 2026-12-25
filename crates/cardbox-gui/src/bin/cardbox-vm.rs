@@ -11,11 +11,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::{bail, Context, Result};
-use cardbox_core::VmManager;
+use cardbox_core::{ClipboardMode, VmManager};
 use cardbox_vmm::devices::i8042::{I8042, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
 use cardbox_vmm::{
-    AfterSave, Display, Machine, MachineOptions, PausedHook, Pointer, SerialInput, StopHandle,
-    StopReason,
+    AfterSave, AgentHandle, AgentLink, CdDrive, Display, Machine, MachineOptions, PausedHook,
+    Pointer, SerialInput, StopHandle, StopReason,
 };
 use physical_keys::PhysicalKeys;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -25,7 +25,7 @@ use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMo
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +44,12 @@ struct Current {
     keyboard: Option<I8042>,
     pointer: Option<Pointer>,
     stop: Option<StopHandle>,
+    cd_drive: Option<Arc<CdDrive>>,
+    agent: Option<AgentHandle>,
+    /// The same for every machine: the clipboard outlives a reset.
+    link: Arc<AgentLink>,
+    /// Name of the disc in the CD drive.
+    disc: String,
     backend: &'static str,
     firmware: String,
     finished: Option<String>,
@@ -127,6 +133,12 @@ fn machine_thread(
             let mut opts = MachineOptions::new(Box::new(std::io::stdout()));
             opts.serial_in = input.clone();
             opts.audio = audio.clone();
+            opts.agent = {
+                let mut c = shared.lock().unwrap();
+                c.disc = cfg.cdrom.as_deref().map(disc_name).unwrap_or_default();
+                c.link.clone()
+            };
+            opts.agent.set_mode(cfg.clipboard);
             if let Some(p) = &args_log {
                 opts.firmware_log = Some(Box::new(
                     std::fs::OpenOptions::new()
@@ -158,6 +170,8 @@ fn machine_thread(
                 c.keyboard = Some(machine.keyboard());
                 c.pointer = Some(machine.pointer());
                 c.stop = Some(machine.stop_handle());
+                c.cd_drive = Some(machine.cd_drive());
+                c.agent = machine.agent();
                 c.backend = machine.backend_name();
                 c.firmware = machine.firmware().to_string();
             }
@@ -176,7 +190,8 @@ fn machine_thread(
             match report.reason {
                 StopReason::Reset if !host_stop => {
                     eprintln!("[cardbox] restarting '{}'", cfg.name);
-                    // A snapshot may have changed the disk images.
+                    // A snapshot may have changed the disk images, or the
+                    // user the CD.
                     cfg = manager.get(&name)?;
                     continue;
                 }
@@ -499,6 +514,103 @@ fn live_snapshot(stop: &StopHandle, home: &std::path::Path, vm: &str) -> Result<
     Ok(name)
 }
 
+/// How the disc in the drive is called in the menu.
+fn disc_name(image: &Path) -> String {
+    if cardbox_additions::is_additions(image) {
+        return "Guest Additions".into();
+    }
+    let name = image.file_name().unwrap_or(image.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+/// Changes the CD of the running machine, and in its definition.
+fn change_disc(shared: &Shared, manager: &VmManager, vm: &str, image: Option<PathBuf>) {
+    let result = (|| -> Result<String> {
+        let drive = shared.lock().unwrap().cd_drive.clone();
+        drive
+            .context("la macchina non è ancora partita")?
+            .change(image.as_deref())?;
+        let mut cfg = manager.get(vm)?;
+        cfg.cdrom = image.clone();
+        manager.save(&cfg)?;
+        let name = image.as_deref().map(disc_name).unwrap_or_default();
+        shared.lock().unwrap().disc = name.clone();
+        Ok(match name.as_str() {
+            "" => "CD espulso.".into(),
+            name => format!("CD inserito: {name}."),
+        })
+    })();
+    shared.lock().unwrap().notify(match result {
+        Ok(done) => done,
+        Err(e) => format!("Impossibile cambiare il CD: {e:#}"),
+    });
+}
+
+/// Moves copied text between the clipboard of the host and the guest.
+struct HostClipboard {
+    clipboard: Option<arboard::Clipboard>,
+    /// What the clipboard held when last seen: it is news only once.
+    last: Option<String>,
+    mode: ClipboardMode,
+    /// Look at the clipboard again.
+    look: bool,
+}
+
+impl HostClipboard {
+    fn new() -> Self {
+        HostClipboard {
+            clipboard: None,
+            last: None,
+            mode: ClipboardMode::Disabled,
+            look: true,
+        }
+    }
+
+    /// Called often. `focused`: the window has the keyboard; only then the
+    /// guest hears of what the host has copied.
+    fn update(&mut self, link: &AgentLink, agent: &AgentHandle, focused: bool) {
+        let mode = link.mode();
+        if mode != self.mode {
+            self.mode = mode;
+            self.look = true;
+            self.last = None;
+        }
+        if mode == ClipboardMode::Disabled || !link.connected() {
+            // An agent that comes back must hear again.
+            self.look = true;
+            self.last = None;
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new()
+                .inspect_err(|e| log::warn!("clipboard: {e}"))
+                .ok();
+        }
+        let Some(clipboard) = &mut self.clipboard else {
+            return;
+        };
+        if let Some(text) = link.take_received() {
+            match clipboard.set_text(text.clone()) {
+                Ok(()) => self.last = Some(text),
+                Err(e) => log::warn!("clipboard: {e}"),
+            }
+        }
+        if self.look && focused {
+            self.look = false;
+            // No text there is not an error.
+            if let (true, Ok(text)) = (mode.to_guest(), clipboard.get_text()) {
+                if self.last.as_ref() != Some(&text) && !text.is_empty() {
+                    link.offer(&text);
+                    self.last = Some(text);
+                }
+            }
+        }
+        if link.pending() {
+            agent.sync();
+        }
+    }
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = parse_args()?;
@@ -554,10 +666,18 @@ fn main() -> Result<()> {
     // Keys go to the guest as physical keys, before Slint sees them; the
     // text of the key is the fallback for those without a scan code.
     let sent = Rc::new(Cell::new(false));
+    let focused = Rc::new(Cell::new(false));
+    // Copying happens elsewhere: the clipboard may differ on return.
+    let returned = Rc::new(Cell::new(false));
     {
         let (shared, sent, weak) = (shared.clone(), sent.clone(), ui.as_weak());
+        let (window_focused, returned) = (focused.clone(), returned.clone());
         let mut keys = PhysicalKeys::default();
         ui.window().on_winit_window_event(move |_, event| {
+            if let WindowEvent::Focused(on) = event {
+                window_focused.set(*on);
+                returned.set(returned.get() || *on);
+            }
             let codes = match event {
                 WindowEvent::Focused(false) => keys.release_all(),
                 WindowEvent::KeyboardInput {
@@ -721,9 +841,81 @@ fn main() -> Result<()> {
     {
         let shared = shared.clone();
         ui.on_acpi_shutdown(move || {
-            if let Some(s) = shared.lock().unwrap().stop.as_ref() {
-                s.acpi_power_button();
+            let (stop, keyboard) = {
+                let c = shared.lock().unwrap();
+                (c.stop.clone(), c.keyboard.clone())
+            };
+            // With the screen off for inactivity, Windows takes the button
+            // as a request to turn it on again, no more: wake it first
+            // with a tap on Shift, which does nothing else.
+            std::thread::spawn(move || {
+                if let Some(k) = keyboard {
+                    k.push_scancodes(&[0x2A]);
+                    std::thread::sleep(Duration::from_millis(50));
+                    k.push_scancodes(&[0xAA]);
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+                if let Some(s) = stop {
+                    s.acpi_power_button();
+                }
+            });
+        });
+    }
+
+    {
+        let (shared, vm) = (shared.clone(), cfg.name.clone());
+        let manager = Rc::new(VmManager::new(manager_home.home())?);
+        ui.on_change_disc(move |which| match which {
+            0 => match cardbox_additions::write_image(manager.home()) {
+                Ok(image) => change_disc(&shared, &manager, &vm, Some(image)),
+                Err(e) => shared
+                    .lock()
+                    .unwrap()
+                    .notify(format!("Impossibile preparare il CD: {e}")),
+            },
+            1 => {
+                // Without blocking: the machine goes on.
+                let (shared, manager, vm) = (shared.clone(), manager.clone(), vm.clone());
+                let _ = slint::spawn_local(async move {
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title("Scegli un'immagine ISO")
+                        .add_filter("Immagini CD/DVD", &["iso"])
+                        .add_filter("Tutti i file", &["*"])
+                        .pick_file()
+                        .await;
+                    if let Some(f) = file {
+                        change_disc(&shared, &manager, &vm, Some(f.path().to_path_buf()));
+                    }
+                });
             }
+            _ => change_disc(&shared, &manager, &vm, None),
+        });
+    }
+    {
+        let (shared, vm) = (shared.clone(), cfg.name.clone());
+        let manager = VmManager::new(manager_home.home())?;
+        ui.on_toggle_clipboard(move || {
+            let link = shared.lock().unwrap().link.clone();
+            let mode = match link.mode() {
+                ClipboardMode::Disabled => ClipboardMode::Bidirectional,
+                _ => ClipboardMode::Disabled,
+            };
+            link.set_mode(mode);
+            let saved = manager.get(&vm).and_then(|mut cfg| {
+                cfg.clipboard = mode;
+                manager.save(&cfg)
+            });
+            let mut c = shared.lock().unwrap();
+            let no_port = c.agent.is_none();
+            c.notify(match (saved, mode) {
+                (Err(e), _) => format!("Impossibile salvare l'impostazione: {e}"),
+                (_, ClipboardMode::Disabled) => "Appunti condivisi disattivati.".into(),
+                _ if no_port => "Attiva la porta per le Guest Additions nelle impostazioni.".into(),
+                _ if !link.connected() => {
+                    "Appunti condivisi attivati: serve l'agente delle Guest Additions.".into()
+                }
+                _ => "Appunti condivisi attivati.".into(),
+            });
         });
     }
 
@@ -743,6 +935,7 @@ fn main() -> Result<()> {
         };
         let mut closing_at: Option<Instant> = None;
         let screen_size = screen_size.clone();
+        let mut clipboard = HostClipboard::new();
         timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             let Some(ui) = weak.upgrade() else { return };
             let (display, finished, info, notice) = {
@@ -760,6 +953,26 @@ fn main() -> Result<()> {
                 };
                 (c.display.clone(), c.finished.clone(), info, notice)
             };
+            let (link, agent, disc) = {
+                let c = shared.lock().unwrap();
+                (c.link.clone(), c.agent.clone(), c.disc.clone())
+            };
+            if let Some(agent) = &agent {
+                clipboard.look |= returned.take();
+                clipboard.update(&link, agent, focused.get());
+            }
+            ui.set_disc(disc.into());
+            ui.set_clipboard_on(link.mode() != ClipboardMode::Disabled);
+            ui.set_clipboard_hint(
+                match link.mode() {
+                    ClipboardMode::Disabled => "Disattivati",
+                    _ if !link.connected() => "Attivi, ma l'agente nel sistema ospite non risponde",
+                    ClipboardMode::ToGuest => "Attivi: dal computer alla macchina",
+                    ClipboardMode::ToHost => "Attivi: dalla macchina al computer",
+                    ClipboardMode::Bidirectional => "Attivi nei due sensi",
+                }
+                .into(),
+            );
             ui.set_info(info.into());
             ui.set_notice(notice.into());
             let absolute = shared.lock().unwrap().pointer.as_ref().is_some_and(Pointer::absolute);
@@ -932,6 +1145,11 @@ mod tests {
         ui.on_power_off(log("power off"));
         ui.on_save_state(log("save"));
         ui.on_take_snapshot(log("snapshot"));
+        ui.on_toggle_clipboard(log("clipboard"));
+        {
+            let calls = calls.clone();
+            ui.on_change_disc(move |n| calls.borrow_mut().push(format!("disc {n}")));
+        }
         {
             let calls = calls.clone();
             ui.on_send_keys(move |n| calls.borrow_mut().push(format!("keys {n}")));
@@ -947,7 +1165,7 @@ mod tests {
         let called = || std::mem::take(&mut *calls.borrow_mut());
 
         wait(100);
-        let (keys, camera, full, power) = (334.0, 379.0, 417.0, 470.0);
+        let (keys, disc, camera, full, power) = (308.0, 360.0, 405.0, 443.0, 496.0);
         assert!(!drawn(&draw("bar"), 60..450));
         // Resting on a button tells what it does.
         move_to(camera, 22.0);
@@ -972,6 +1190,24 @@ mod tests {
         for (y, name) in [(75.0, "shutdown"), (130.0, "save"), (195.0, "power off")] {
             click(power, 22.0);
             click(power, y);
+            assert_eq!(called(), [name]);
+        }
+        // The disc: ejecting needs one.
+        ui.set_clipboard_hint("Disattivati".into());
+        click(disc, 22.0);
+        click(disc, 160.0);
+        assert!(called().is_empty());
+        click(100.0, 400.0);
+        ui.set_disc("prova.iso".into());
+        for (y, name) in [
+            (75.0, "disc 0"),
+            (120.0, "disc 1"),
+            (165.0, "disc 2"),
+            (225.0, "clipboard"),
+        ] {
+            click(disc, 22.0);
+            draw("disc");
+            click(disc, y);
             assert_eq!(called(), [name]);
         }
         click(100.0, 400.0);

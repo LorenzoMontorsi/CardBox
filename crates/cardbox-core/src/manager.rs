@@ -783,7 +783,8 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
         || old.tpm != new.tpm
         || old.storage != new.storage
         || old.disks != new.disks
-        || old.cdrom.is_some() != new.cdrom.is_some()
+        || old.has_cd_drive() != new.has_cd_drive()
+        || old.guest_agent != new.guest_agent
         || nics(old) != nics(new)
         || old.display != new.display
         || old.usb_tablet != new.usb_tablet

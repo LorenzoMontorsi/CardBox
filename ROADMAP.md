@@ -96,11 +96,19 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    di presenza fisica del TPM (`_DSM`), senza cui Windows 11 segnava errori nel registro
 17. ✅ Barra della finestra VM con icone e menu, a scomparsa a schermo intero
 18. ✅ virtio 1.0 con MSI-X ed EVENT_IDX accanto all'interfaccia legacy (dispositivi "transitional")
-19. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+19. ✅ CD "Guest Additions": driver virtio-win firmati da Microsoft (BSD) e agente per Windows,
+   inseriti dal menu della finestra a macchina accesa (con avviso di cambio disco al guest)
+20. ✅ Appunti condivisi (testo), spenti di norma, per direzione: porta virtio-serial e protocollo
+   degli agenti SPICE, quindi in Linux basta il pacchetto `spice-vdagent`
+21. ✅ Gli orologi del guest si fermano mentre si salva lo stato o si fa uno snapshot, tutti nello
+   stesso istante (TSC, PIT, timer ACPI, audio, USB): niente salti né watchdog alla ripresa
+22. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio: più code per dispositivo, virtio-gpu (risoluzione che segue la finestra)
-- CD "CardBox Guest Additions": driver virtio-win già firmati da Microsoft (licenza BSD, rete
-  provata in Windows 11 con Secure Boot) e un programma in modalità utente per appunti e cartelle condivise.
-  Mai driver non firmati né la modalità test di Windows, nel guest e sull'host
+- Guest Additions: immagini negli appunti, trascinamento di file (c'è già nel protocollo SPICE),
+  cartelle condivise, Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
+  nel guest e sull'host
+- Disco virtio in un Windows già installato su IDE/SATA: far caricare viostor prima di cambiare controller
+- Salvataggio dello stato: comprimere la RAM (2 GB richiedono minuti su un disco USB)
 - Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
   e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
 - HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)

@@ -101,7 +101,22 @@ struct State {
     scanning: bool,
     reset_requested: bool,
     mouse: Mouse,
+    /// Scan codes held by the keyboard while the guest does not want them:
+    /// losing the release of a key would leave it pressed.
+    #[serde(skip)]
+    held: VecDeque<u8>,
 }
+
+impl State {
+    /// The keyboard may send: its line is enabled, and it is not waiting
+    /// for the second byte of a command.
+    fn keyboard_ready(&self) -> bool {
+        self.cmd_byte & CB_KBD_DISABLED == 0 && self.pending_kbd.is_none()
+    }
+}
+
+/// Codes a disabled keyboard can hold.
+const HELD_MAX: usize = 256;
 
 /// Shared handle: the UI pushes keys, the bus reads ports.
 #[derive(Clone)]
@@ -123,6 +138,7 @@ impl I8042 {
                 scanning: true,
                 reset_requested: false,
                 mouse: Mouse::new(),
+                held: VecDeque::new(),
             })),
             chipset,
         }
@@ -132,21 +148,26 @@ impl I8042 {
     pub fn push_scancodes(&self, codes: &[u8]) {
         let mut s = self.state.lock().unwrap();
         log::trace!(
-            "keyboard: {} codes (scanning {}, command byte {:#04x}, {} bytes waiting)",
-            codes.len(),
+            "keyboard: {codes:02x?} (scanning {}, command byte {:#04x}, {} bytes waiting)",
             s.scanning,
             s.cmd_byte,
             s.out.len()
         );
-        if !s.scanning || s.cmd_byte & CB_KBD_DISABLED != 0 {
+        if !s.scanning {
             return;
         }
-        let was_empty = s.out.is_empty();
-        s.out.extend(codes.iter().map(|&c| (c, false)));
-        let irq = was_empty && s.cmd_byte & CB_KBD_INT != 0;
-        drop(s);
-        if irq {
-            self.chipset.pulse_irq(1);
+        if s.keyboard_ready() {
+            self.reply(&mut s, codes, false);
+        } else if s.held.len() + codes.len() <= HELD_MAX {
+            s.held.extend(codes);
+        }
+    }
+
+    /// Sends the codes held, if the guest wants them again.
+    fn release_held(&self, s: &mut State) {
+        if s.keyboard_ready() && !s.held.is_empty() {
+            let codes: Vec<u8> = s.held.drain(..).collect();
+            self.reply(s, &codes, false);
         }
     }
 
@@ -233,6 +254,7 @@ impl I8042 {
             }
             0xF5 => {
                 s.scanning = false;
+                s.held.clear();
                 self.reply(s, &[0xFA], false);
             }
             0xF6 => {
@@ -391,7 +413,10 @@ impl PortDevice for I8042 {
                 0xA9 | 0xAB => self.reply(&mut s, &[0x00], false),
                 0xAA => self.reply(&mut s, &[0x55], false),
                 0xAD => s.cmd_byte |= CB_KBD_DISABLED,
-                0xAE => s.cmd_byte &= !CB_KBD_DISABLED,
+                0xAE => {
+                    s.cmd_byte &= !CB_KBD_DISABLED;
+                    self.release_held(&mut s);
+                }
                 0xC0 => self.reply(&mut s, &[0x80], false),
                 0xD0 => self.reply(&mut s, &[0x03], false), // output port: A20 on, no reset
                 0xF0..=0xFF => {
@@ -405,7 +430,10 @@ impl PortDevice for I8042 {
         }
         s.last_was_cmd = false;
         match s.pending_ctrl.take() {
-            Some(0x60) => s.cmd_byte = v,
+            Some(0x60) => {
+                s.cmd_byte = v;
+                self.release_held(&mut s);
+            }
             Some(0xD1) => {
                 if v & 1 == 0 {
                     s.reset_requested = true;
@@ -414,7 +442,10 @@ impl PortDevice for I8042 {
             Some(0xD2) => self.reply(&mut s, &[v], false),
             Some(0xD3) => self.reply(&mut s, &[v], true),
             Some(0xD4) => self.aux_command(&mut s, v),
-            _ => self.keyboard_command(&mut s, v),
+            _ => {
+                self.keyboard_command(&mut s, v);
+                self.release_held(&mut s);
+            }
         }
     }
 }
@@ -436,6 +467,28 @@ mod tests {
         assert_eq!(k.read(4, 1) & 1, 0);
         k.write(4, 1, 0xFE);
         assert!(k.take_reset_request());
+    }
+
+    #[test]
+    fn a_disabled_keyboard_holds_its_keys() {
+        let mut k = I8042::new(ChipsetHandle::new());
+        k.push_scancodes(&[0x39]);
+        assert_eq!(k.read(0, 1), 0x39);
+        k.write(4, 1, 0xAD);
+        k.push_scancodes(&[0xB9]);
+        assert_eq!(k.read(4, 1) & 1, 0, "the line is closed");
+        k.write(4, 1, 0xAE);
+        assert_eq!(k.read(0, 1), 0xB9);
+        // Between the two bytes of a command only its answers pass.
+        k.write(0, 1, 0xED);
+        k.push_scancodes(&[0x1C]);
+        assert_eq!((k.read(0, 1), k.read(4, 1) & 1), (0xFA, 0));
+        k.write(0, 1, 0);
+        assert_eq!((k.read(0, 1), k.read(0, 1)), (0xFA, 0x1C));
+        // Told to stop, a keyboard forgets.
+        k.write(0, 1, 0xF5);
+        k.push_scancodes(&[0x9C]);
+        assert_eq!((k.read(0, 1), k.read(4, 1) & 1), (0xFA, 0));
     }
 
     fn aux(k: &mut I8042, cmd: u8) -> u32 {

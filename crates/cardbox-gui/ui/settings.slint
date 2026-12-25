@@ -33,6 +33,10 @@ export global Settings {
     in-out property <string> name;
     in-out property <string> os;
     in-out property <string> description;
+    // Guest Additions
+    in-out property <bool> guest-agent: true;
+    // Shared clipboard: off, to the guest, to the host, both ways.
+    in-out property <int> clipboard;
     // System
     in-out property <int> memory: 64;
     in property <int> host-memory: 8192;
@@ -197,6 +201,33 @@ export component SettingsPanel inherits Rectangle {
                                     text <=> Settings.description;
                                     edited => { Settings.changed(); }
                                 }
+                            }
+                        }
+                    }
+
+                    if page == 0: GroupBox {
+                        title: "Integrazione con il sistema ospite";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            CheckBox {
+                                text: "Porta per le Guest Additions";
+                                checked <=> Settings.guest-agent;
+                                toggled => { Settings.changed(); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Appunti condivisi"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    enabled: Settings.guest-agent;
+                                    model: ["Disattivati", "Dal computer alla macchina", "Dalla macchina al computer", "Nei due sensi"];
+                                    current-index <=> Settings.clipboard;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
+                            Hint {
+                                text: "Il testo copiato passa attraverso un agente nel sistema ospite. In Windows si installa con il CD delle Guest Additions (menu del disco nella finestra della macchina); in Linux è il pacchetto spice-vdagent, spesso già presente.";
                             }
                         }
                     }

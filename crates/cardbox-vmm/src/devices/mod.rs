@@ -4,6 +4,7 @@ use crate::Result;
 use crate::state::{StateReader, StateWriter};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub mod acpi_pm;
 pub mod ahci;
@@ -41,6 +42,8 @@ pub trait MmioDevice: Send {
         Ok(())
     }
     fn flush(&mut self) {}
+    /// See [`PortDevice::paused_for`].
+    fn paused_for(&mut self, _time: Duration) {}
 }
 
 /// A device occupying a range of I/O ports. `offset` is relative to the
@@ -57,6 +60,9 @@ pub trait PortDevice: Send {
     }
     /// Writes cached data (disk images) to the host.
     fn flush(&mut self) {}
+    /// The machine starts again after a pause that long, which the clocks
+    /// of the guest must not see.
+    fn paused_for(&mut self, _time: Duration) {}
 
     /// Repeated reads of `size` bytes each (`rep ins`), packed little
     /// endian into `out`. Devices with a data FIFO can copy it directly.
@@ -148,6 +154,9 @@ impl<T: PortDevice> PortDevice for Shared<T> {
     }
     fn flush(&mut self) {
         self.0.lock().unwrap().flush()
+    }
+    fn paused_for(&mut self, time: Duration) {
+        self.0.lock().unwrap().paused_for(time)
     }
 }
 

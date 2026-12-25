@@ -1,0 +1,26 @@
+CardBox Guest Additions
+=======================
+
+Windows 10 e 11: apri Installa.cmd e conferma. Installa:
+  - i driver virtio (rete, disco, porta seriale, schermo), firmati da
+    Microsoft: non serve la modalita' test;
+  - l'agente per gli appunti condivisi.
+
+Linux: i driver ci sono gia'. Molte distribuzioni hanno anche l'agente
+(pacchetto spice-vdagent); se manca:  sh linux/installa.sh
+
+Gli appunti condivisi si accendono nelle impostazioni della macchina o
+dal menu del disco, nella barra della finestra.
+
+Licenze (cartella licenze):
+  - driver virtio-win 0.1.302, BSD a 3 clausole
+    https://github.com/virtio-win/kvm-guest-drivers-windows
+  - spice-vdagent per Windows 0.10.0, GPL 2 o successiva, con i sorgenti
+    https://www.spice-space.org/
+
+
+English
+-------
+Windows 10 and 11: run Installa.cmd. It installs the virtio drivers, signed
+by Microsoft, and the shared clipboard agent. Linux: the drivers are already
+there; if the agent is missing run  sh linux/installa.sh

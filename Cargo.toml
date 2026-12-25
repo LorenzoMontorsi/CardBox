@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-cli", "crates/cardbox-gui"]
+members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-additions", "crates/cardbox-cli", "crates/cardbox-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/LorenzoMontorsi/CardBox"
 
 [workspace.dependencies]
+cardbox-additions = { version = "0.1.0", path = "crates/cardbox-additions" }
 cardbox-core = { version = "0.1.0", path = "crates/cardbox-core" }
 cardbox-tpm = { version = "0.1.0", path = "crates/cardbox-tpm" }
 cardbox-vmm = { version = "0.1.0", path = "crates/cardbox-vmm" }

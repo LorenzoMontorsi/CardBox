@@ -92,7 +92,11 @@ pub struct KvmVcpu {
     /// pthread_t of the thread inside `run`, or 0. Locked while signalling
     /// so the thread cannot leave `run` (and possibly exit) mid-kick.
     thread: Arc<Mutex<u64>>,
+    /// Time stamp counter and KVM clock at the start of a pause.
+    paused_at: Option<(u64, u64)>,
 }
+
+const MSR_TSC: u32 = 0x10;
 
 /// The bytes of a plain C structure from the kernel.
 fn pod_bytes<T>(v: &T) -> Vec<u8> {
@@ -244,6 +248,7 @@ impl KvmVcpu {
                 vm: shared.clone(),
                 apic,
                 thread: Arc::new(Mutex::new(0)),
+                paused_at: None,
             });
         }
         Ok(vcpus)
@@ -455,6 +460,45 @@ impl Vcpu for KvmVcpu {
         })
     }
 
+    // KVM keeps counting: note the counters and put them back.
+    fn pause_clock(&mut self) {
+        let entry = kvm_bindings::kvm_msr_entry {
+            index: MSR_TSC,
+            ..Default::default()
+        };
+        self.paused_at = (|| {
+            let mut m = kvm_bindings::Msrs::from_entries(&[entry]).ok()?;
+            (self.vcpu.get_msrs(&mut m) == Ok(1)).then_some(())?;
+            let clock = self.vm.vm.get_clock().ok()?.clock;
+            Some((m.as_slice()[0].data, clock))
+        })();
+    }
+
+    fn resume_clock(&mut self) {
+        let Some((data, clock)) = self.paused_at.take() else {
+            return;
+        };
+        let entry = kvm_bindings::kvm_msr_entry {
+            index: MSR_TSC,
+            data,
+            ..Default::default()
+        };
+        let set = kvm_bindings::Msrs::from_entries(&[entry]).map(|m| self.vcpu.set_msrs(&m));
+        if !matches!(set, Ok(Ok(1))) {
+            log::debug!("KVM: time stamp counter not put back");
+        }
+        // One clock for the machine: the first processor sets it.
+        if let Ok(mut c) = self.vm.vm.get_clock() {
+            if c.clock.saturating_sub(clock) > 100_000_000 {
+                c.clock = clock;
+                c.flags = 0;
+                if let Err(e) = self.vm.vm.set_clock(&c) {
+                    log::debug!("KVM_SET_CLOCK: {e}");
+                }
+            }
+        }
+    }
+
     fn save_state(&mut self) -> Result<Vec<u8>> {
         // An I/O or MMIO read whose data is in kvm_run completes only on
         // the next KVM_RUN: enter with immediate exit so it does.
@@ -559,6 +603,8 @@ impl Vcpu for KvmVcpu {
             .vm
             .get_clock()
             .map_err(|e| err("KVM_GET_CLOCK", e))?;
+        let tsc = msrs.iter().find(|m| m.0 == MSR_TSC);
+        self.paused_at = tsc.map(|m| (m.1, clock));
         if c.clock < clock {
             c.clock = clock;
             c.flags = 0;

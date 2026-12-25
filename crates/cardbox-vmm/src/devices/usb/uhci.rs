@@ -11,6 +11,7 @@ use super::{UsbDevice, UsbResult};
 use crate::devices::PortDevice;
 use crate::devices::pci::{PciIrq, UhciGate};
 use crate::memory::GuestMemory;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,8 @@ struct State {
     ports: [Port; 2],
     irq: PciIrq,
     gate: UhciGate,
+    /// The machine is paused: no frames.
+    paused: Arc<AtomicBool>,
     mem: Arc<GuestMemory>,
     last_frame: Instant,
 }
@@ -276,6 +279,10 @@ impl State {
 
     /// Plays the frames due since the last call.
     fn tick(&mut self, now: Instant) {
+        if self.paused.load(Ordering::SeqCst) {
+            self.last_frame = now;
+            return;
+        }
         if self.gate.bus_master() {
             self.remote_wakeup();
         }
@@ -386,6 +393,7 @@ impl Uhci {
         mem: Arc<GuestMemory>,
         irq: PciIrq,
         gate: UhciGate,
+        paused: Arc<AtomicBool>,
         devices: [Option<Box<dyn UsbDevice>>; 2],
     ) -> Self {
         let [a, b] = devices;
@@ -409,6 +417,7 @@ impl Uhci {
             ],
             irq,
             gate,
+            paused,
             mem,
             last_frame: Instant::now(),
         };
@@ -529,6 +538,7 @@ mod tests {
             mem.clone(),
             irq,
             UhciGate::default(),
+            Arc::default(),
             [Some(Box::new(Tablet::new(input.clone()))), None],
         );
         assert_eq!(u.read(0x10, 2) & 0x83, 0x83, "connected, change, bit 7");
@@ -614,7 +624,7 @@ mod tests {
         let chipset = ChipsetHandle::new();
         let irq = PciIrq::new(PirqRouting::default(), chipset.clone(), 1, 3);
         let mem = Arc::new(GuestMemory::new(2).unwrap());
-        let u = Uhci::new(mem, irq, gate.clone(), [None, None]);
+        let u = Uhci::new(mem, irq, gate.clone(), Arc::default(), [None, None]);
         let mut s = u.0.lock().unwrap();
         s.intr = 0x0F;
         (s.status2, s.sts) = (1, STS_USBINT);
@@ -679,6 +689,7 @@ mod tests {
             mem,
             irq,
             UhciGate::default(),
+            Arc::default(),
             [Some(Box::new(tablet)), None],
         );
         let tick = |u: &Uhci| u.0.lock().unwrap().tick(Instant::now());
@@ -724,7 +735,7 @@ mod tests {
         for i in 0..1024u64 {
             mem.write(0x10_0000 + i * 4, &LINK_TERMINATE.to_le_bytes());
         }
-        let mut u = Uhci::new(mem, irq, UhciGate::default(), [None, None]);
+        let mut u = Uhci::new(mem, irq, UhciGate::default(), Arc::default(), [None, None]);
         u.write(0x08, 4, 0x10_0000);
         for _ in 0..20 {
             u.write(0x00, 2, 0x0080);

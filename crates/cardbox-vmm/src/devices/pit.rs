@@ -130,6 +130,14 @@ impl Pit {
         Ok(())
     }
 
+    /// Moves the counters forward by a pause of the machine.
+    pub fn paused_for(&mut self, time: Duration) {
+        for c in &mut self.ch {
+            c.load_time += time;
+            c.next_irq = c.next_irq.map(|t| t + time);
+        }
+    }
+
     pub fn new() -> Self {
         let now = Instant::now();
         Pit {
@@ -305,6 +313,20 @@ impl Default for Pit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_does_not_move_the_counters() {
+        let mut p = Pit::new();
+        let t0 = Instant::now();
+        p.ch[0].reload = 0x8000;
+        p.ch[0].mode = 2;
+        p.ch[0].arm(t0);
+        let ms = Duration::from_millis;
+        let (count, due) = (p.ch[0].count(t0 + ms(5)), p.next_deadline().unwrap());
+        p.paused_for(ms(60_000));
+        assert_eq!(p.ch[0].count(t0 + ms(60_005)), count);
+        assert_eq!(p.next_deadline().unwrap(), due + ms(60_000));
+    }
 
     #[test]
     fn periodic_irq0_and_counter() {

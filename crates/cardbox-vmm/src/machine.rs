@@ -1,6 +1,7 @@
 //! A virtual PC: RAM, firmware, chipset, devices and one vCPU.
 
 use crate::acpi::{self, AcpiConfig};
+use crate::agent::AgentLink;
 use crate::audio::AudioPipes;
 use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpus, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
@@ -28,7 +29,7 @@ use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
-use crate::devices::virtio::{self, VirtioBlk, VirtioNet};
+use crate::devices::virtio::{self, AgentHandle, VirtioBlk, VirtioConsole, VirtioNet};
 use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
@@ -74,6 +75,8 @@ pub struct MachineOptions {
     pub intnet_dir: Option<std::path::PathBuf>,
     /// The other end of the sound card, for whoever plays the sound.
     pub audio: Arc<AudioPipes>,
+    /// The clipboard shared with the agent in the guest.
+    pub agent: Arc<AgentLink>,
 }
 
 impl MachineOptions {
@@ -88,6 +91,7 @@ impl MachineOptions {
             firmware_log: None,
             intnet_dir: None,
             audio: Default::default(),
+            agent: Default::default(),
         }
     }
 
@@ -179,6 +183,35 @@ pub struct StopHandle {
     running: Arc<AtomicBool>,
     kicker: Kicker,
     chipset: ChipsetHandle,
+}
+
+/// The CD/DVD drive of a running machine.
+pub enum CdDrive {
+    Ide(Arc<Mutex<AtaChannel>>),
+    Sata(ahci::AhciDrive),
+}
+
+impl CdDrive {
+    /// Inserts an image, or takes the disc out. The guest finds out by
+    /// itself. Fails if the machine has no drive.
+    pub fn change(&self, image: Option<&Path>) -> std::io::Result<()> {
+        let disc = match image {
+            Some(p) => Cdrom::open(p)?,
+            None => Cdrom::empty(),
+        };
+        let done = match self {
+            CdDrive::Ide(c) => c
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .change_disc(disc),
+            CdDrive::Sata(a) => a.change_disc(disc),
+        };
+        if done {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("the machine has no CD drive"))
+        }
+    }
 }
 
 impl StopHandle {
@@ -603,6 +636,7 @@ fn uefi_boot_order(cfg: &VmConfig, disks: &[u8], cdrom: bool) -> Vec<String> {
 const AHCI_DEV: u8 = 7;
 /// PCI slot of the sound card.
 const HDA_DEV: u8 = 11;
+const AGENT_DEV: u8 = 12;
 const VIRTIO_BLK_DEV: u8 = 8;
 
 /// Disk slots 0, 1 and 3 are virtio-blk devices 0, 1 and 2.
@@ -638,6 +672,8 @@ pub struct Machine {
     usb: pci::UhciGate,
     /// The images behind the disks, if opened by [`Machine::from_config`].
     disks: LiveDisks,
+    cd_drive: Arc<CdDrive>,
+    agent: Option<AgentHandle>,
 }
 
 /// Opens the disks attached to a machine (by slot).
@@ -771,7 +807,8 @@ impl Machine {
         cmos.set(0x14, 0x06); // equipment: FPU, PS/2 mouse, EGA/VGA
         cmos.set(0x5F, cpus - 1);
         // Boot order for SeaBIOS: nibbles 1=floppy 2=hdd 3=cdrom.
-        let has_cd = cdrom.is_some();
+        let has_cd = cdrom.as_ref().is_some_and(|cd| !cd.is_empty());
+        let cdrom = cdrom.or_else(|| cfg.has_cd_drive().then(Cdrom::empty));
         let order = boot_order_nibbles(&cfg.boot_order);
         cmos.set(0x3D, (order & 0xFF) as u8);
         cmos.set(0x38, ((order >> 4) & 0xF0) as u8 | 0x01); // + skip the floppy signature check
@@ -852,6 +889,7 @@ impl Machine {
             mem.clone(),
             PciIrq::new(pci.pirq_routing(), chipset.clone(), 1, 3),
             uhci_gate.clone(),
+            flags.paused.clone(),
             [
                 cfg.usb_tablet
                     .then(|| Box::new(Tablet::new(tablet.clone())) as Box<dyn UsbDevice>),
@@ -944,6 +982,7 @@ impl Machine {
         }
         // SATA: an AHCI controller in slot 7 takes the disks and the CD
         // drive, one port per slot; the IDE channels stay empty.
+        let mut cd_drive = None;
         let (master, slave, cdrom, secondary_slave) = if cfg.storage == StorageController::Sata {
             let (base, sink) = e1000::bar_address();
             pci.add(AHCI_DEV, 0, ahci::pci_function(sink));
@@ -958,6 +997,7 @@ impl Machine {
                     secondary_slave.map(SataDevice::Disk),
                 ],
             );
+            cd_drive = Some(CdDrive::Sata(ahci.drive()));
             mmio.push(MmioRange {
                 base,
                 size: ahci::ABAR_SIZE as u64,
@@ -1007,6 +1047,29 @@ impl Machine {
                 )),
             });
         }
+        // Only added when asked for: the saved
+        // states of older machines do not know it.
+        let agent = cfg.guest_agent.then(|| {
+            let io_base = Arc::new(AtomicU32::new(0));
+            let (base, mmio) = e1000::bar_address();
+            let bars = virtio::Bars {
+                io: io_base.clone(),
+                mmio,
+            };
+            let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), AGENT_DEV, 0);
+            let (f, irq) = virtio::console_pci_function(bars, irq, apic_sink.clone());
+            pci.add(AGENT_DEV, 0, f);
+            let console = VirtioConsole::new(mem.clone(), irq, opts.agent.clone());
+            let handle = console.agent(flags.paused.clone());
+            mmio_views.push(MmioRange {
+                base,
+                size: virtio::MMIO_SIZE as u64,
+                dev: Box::new(console.clone()),
+            });
+            let id = bus.add(Box::new(console));
+            bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
+            handle
+        });
         if tpm {
             let what = opts.tpm.as_deref().unwrap_or(Path::new("TPM"));
             let tpm = Tpm::new(opts.tpm.clone())
@@ -1060,6 +1123,7 @@ impl Machine {
         let id = bus.add(Box::new(Shared(secondary.clone())));
         bus.map(id, SECONDARY_CMD, 8);
         bus.map_at(id, SECONDARY_CTRL, 1, 8);
+        let cd_drive = cd_drive.unwrap_or_else(|| CdDrive::Ide(secondary.clone()));
         let id = bus.add(Box::new(BusMaster { primary, secondary }));
         bus.map_dynamic(id, 16, ide_bm);
 
@@ -1107,6 +1171,8 @@ impl Machine {
             tablet,
             usb: uhci_gate,
             disks: Vec::new(),
+            cd_drive: Arc::new(cd_drive),
+            agent,
         })
     }
 
@@ -1167,6 +1233,16 @@ impl Machine {
 
     pub fn firmware(&self) -> Firmware {
         self.firmware
+    }
+
+    /// Changes the CD while the machine runs.
+    pub fn cd_drive(&self) -> Arc<CdDrive> {
+        self.cd_drive.clone()
+    }
+
+    /// The agent in the guest, if the machine has the port for it.
+    pub fn agent(&self) -> Option<AgentHandle> {
+        self.agent.clone()
     }
 
     pub fn stop_handle(&self) -> StopHandle {
@@ -1309,9 +1385,8 @@ impl Machine {
     /// With the vCPUs stopped: writes the disks out, the state to `path`
     /// (through a temporary file), and runs the hook.
     fn save_paused(&mut self, path: &Path, hook: Option<PausedHook>) -> Result<()> {
-        self.flags.paused.store(true, Ordering::SeqCst);
+        let started = self.pause_time();
         let r = (|| {
-            let started = Instant::now();
             {
                 let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
                 for d in m.bus.devices_mut() {
@@ -1323,7 +1398,7 @@ impl Machine {
             }
             let tmp = path.with_extension("tmp");
             let file = std::fs::File::create(&tmp)?;
-            let w = self.write_state(std::io::BufWriter::with_capacity(1 << 20, file));
+            let w = self.write_state(std::io::BufWriter::with_capacity(1 << 20, file), started);
             let w = match w {
                 Ok(w) => w,
                 Err(e) => {
@@ -1345,37 +1420,75 @@ impl Machine {
             }
             Ok(())
         })();
-        self.flags.paused.store(false, Ordering::SeqCst);
+        self.resume_time(started);
         r
     }
 
-    fn write_state<W: std::io::Write>(&mut self, w: W) -> Result<W> {
+    /// Stops all the clocks of the guest, at the returned moment. Linux
+    /// gives up on the time stamp counter if it drifts by a fraction of a
+    /// millisecond from the ACPI timer.
+    fn pause_time(&mut self) -> Instant {
+        self.flags.paused.store(true, Ordering::SeqCst);
+        for v in &mut self.vcpus {
+            v.pause_clock();
+        }
+        let now = Instant::now();
+        self.chipset.pause(now);
+        now
+    }
+
+    fn resume_time(&mut self, paused: Instant) {
+        {
+            let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            for v in &mut self.vcpus {
+                v.resume_clock();
+            }
+            let time = now - paused;
+            for d in m.bus.devices_mut() {
+                d.paused_for(time);
+            }
+            for r in &mut m.mmio {
+                r.dev.paused_for(time);
+            }
+        }
+        self.flags.paused.store(false, Ordering::SeqCst);
+    }
+
+    fn write_state<W: std::io::Write>(&mut self, w: W, now: Instant) -> Result<W> {
         let mut out = StateOut::new(w)?;
         let regions: Vec<u64> = self.mem.regions().iter().map(|r| r.size).collect();
         let mut info = StateWriter::new();
         info.put(&(self.vcpus.len() as u32));
         info.put(&regions);
         out.section("machine", &info.into_bytes())?;
+        // First the processors and the devices, with their timers, then the
+        // memory, which takes long. In the file they come after it: loading
+        // it takes long as well.
+        let mut state = Vec::new();
+        for (i, v) in self.vcpus.iter_mut().enumerate() {
+            state.push((format!("cpu.{i}"), v.save_state()?));
+        }
+        let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, d) in m.bus.devices_mut().enumerate() {
+            let mut w = StateWriter::at(now);
+            d.save(&mut w);
+            state.push((format!("dev.port.{i}"), w.into_bytes()));
+        }
+        for (i, r) in m.mmio.iter_mut().enumerate() {
+            let mut w = StateWriter::at(now);
+            r.dev.save(&mut w);
+            state.push((format!("dev.mmio.{i}"), w.into_bytes()));
+        }
+        drop(m);
         for (i, r) in self.mem.regions().iter().enumerate() {
             // SAFETY: the vCPUs are stopped; the region is r.size bytes.
             let bytes = unsafe { std::slice::from_raw_parts(r.host_ptr(), r.size as usize) };
             out.memory(&format!("mem.{i}"), bytes)?;
         }
-        for (i, v) in self.vcpus.iter_mut().enumerate() {
-            out.section(&format!("cpu.{i}"), &v.save_state()?)?;
+        for (name, data) in state {
+            out.section(&name, &data)?;
         }
-        let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
-        for (i, d) in m.bus.devices_mut().enumerate() {
-            let mut w = StateWriter::new();
-            d.save(&mut w);
-            out.section(&format!("dev.port.{i}"), &w.into_bytes())?;
-        }
-        for (i, r) in m.mmio.iter_mut().enumerate() {
-            let mut w = StateWriter::new();
-            r.dev.save(&mut w);
-            out.section(&format!("dev.mmio.{i}"), &w.into_bytes())?;
-        }
-        drop(m);
         Ok(out.finish()?)
     }
 
@@ -1390,6 +1503,8 @@ impl Machine {
             ))
         };
         let mut seen = std::collections::HashSet::new();
+        // Loaded one after the other, all go on from the same moment.
+        let paused = self.pause_time();
         while let Some(name) = input.next_section()? {
             let index = |prefix: &str| -> Option<usize> { name.strip_prefix(prefix)?.parse().ok() };
             if name == "machine" {
@@ -1427,12 +1542,12 @@ impl Machine {
                     .devices_mut()
                     .nth(i)
                     .ok_or_else(|| mismatch("the devices"))?;
-                d.load(&mut StateReader::new(&data))?;
+                d.load(&mut StateReader::at(&data, paused))?;
             } else if let Some(i) = index("dev.mmio.") {
                 let data = input.data()?;
                 let mut m = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
                 let r = m.mmio.get_mut(i).ok_or_else(|| mismatch("the devices"))?;
-                r.dev.load(&mut StateReader::new(&data))?;
+                r.dev.load(&mut StateReader::at(&data, paused))?;
             } else {
                 log::debug!("saved state: section {name} ignored");
                 continue;
@@ -1451,6 +1566,7 @@ impl Machine {
         if !complete {
             return Err(mismatch("the devices"));
         }
+        self.resume_time(paused);
         self.chipset.notify();
         log::info!("machine state restored from {}", path.display());
         Ok(())

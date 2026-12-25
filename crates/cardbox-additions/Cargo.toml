@@ -1,0 +1,10 @@
+[package]
+name = "cardbox-additions"
+version = "0.1.0"
+edition = "2024"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[[example]]
+name = "write_cd"

@@ -70,6 +70,13 @@ pub trait Vcpu: Send {
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit>;
     fn registers(&mut self) -> Result<Registers>;
     fn kicker(&self) -> Kicker;
+    /// Stops the time the guest sees (time stamp counter) until
+    /// [`resume_clock`](Self::resume_clock). Called for every vCPU, none
+    /// running, before saving or loading their state: writing the memory of
+    /// the guest can take minutes.
+    fn pause_clock(&mut self) {}
+    /// Goes on from the time of the pause, or of the state loaded since.
+    fn resume_clock(&mut self) {}
     /// The processor state for a saved machine (registers, local APIC,
     /// FPU). Only called while the vCPU is not running.
     fn save_state(&mut self) -> Result<Vec<u8>> {

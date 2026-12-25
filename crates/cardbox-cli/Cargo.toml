@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+cardbox-additions.workspace = true
 cardbox-core.workspace = true
 cardbox-vmm.workspace = true
 clap = { version = "4.6.10", features = ["derive", "env"] }

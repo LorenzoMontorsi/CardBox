@@ -24,9 +24,14 @@ pub struct StateWriter {
 
 impl StateWriter {
     pub fn new() -> Self {
+        Self::at(Instant::now())
+    }
+
+    /// For a machine whose clocks stopped at `now`.
+    pub fn at(now: Instant) -> Self {
         StateWriter {
             buf: Vec::new(),
-            now: Some(Instant::now()),
+            now: Some(now),
         }
     }
 
@@ -66,10 +71,12 @@ pub struct StateReader<'a> {
 
 impl<'a> StateReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        StateReader {
-            data,
-            now: Instant::now(),
-        }
+        Self::at(data, Instant::now())
+    }
+
+    /// The saved moments become relative to `now`.
+    pub fn at(data: &'a [u8], now: Instant) -> Self {
+        StateReader { data, now }
     }
 
     /// Everything was read: a state saved before fields were added.

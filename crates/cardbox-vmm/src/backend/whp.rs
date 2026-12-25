@@ -103,6 +103,9 @@ struct Api {
     SetLapicState: Option<SetStateFn>,
     GetXsaveState: Option<GetStateFn>,
     SetXsaveState: Option<SetStateFn>,
+    // Windows 10 1903 and later.
+    SuspendPartitionTime: Option<unsafe extern "system" fn(PartitionHandle) -> HRESULT>,
+    ResumePartitionTime: Option<unsafe extern "system" fn(PartitionHandle) -> HRESULT>,
 }
 
 type GetStateFn =
@@ -158,6 +161,10 @@ fn api() -> std::result::Result<&'static Api, String> {
             GetXsaveState: GetProcAddress(hv, s!("WHvGetVirtualProcessorXsaveState"))
                 .map(|f| std::mem::transmute(f)),
             SetXsaveState: GetProcAddress(hv, s!("WHvSetVirtualProcessorXsaveState"))
+                .map(|f| std::mem::transmute(f)),
+            SuspendPartitionTime: GetProcAddress(hv, s!("WHvSuspendPartitionTime"))
+                .map(|f| std::mem::transmute(f)),
+            ResumePartitionTime: GetProcAddress(hv, s!("WHvResumePartitionTime"))
                 .map(|f| std::mem::transmute(f)),
         })
     })
@@ -1445,6 +1452,24 @@ impl Vcpu for WhpVcpu {
                 es: v[12].Segment.Selector,
                 ss: v[13].Segment.Selector,
             })
+        }
+    }
+
+    /// The time of the whole partition, so the counters of its processors
+    /// stay aligned: once for all of them.
+    fn pause_clock(&mut self) {
+        if let (0, Some(f)) = (self.vp, self.api.SuspendPartitionTime) {
+            if let Err(e) = check("WHvSuspendPartitionTime", unsafe { f(self.part()) }) {
+                log::debug!("{e}");
+            }
+        }
+    }
+
+    fn resume_clock(&mut self) {
+        if let (0, Some(f)) = (self.vp, self.api.ResumePartitionTime) {
+            if let Err(e) = check("WHvResumePartitionTime", unsafe { f(self.part()) }) {
+                log::debug!("{e}");
+            }
         }
     }
 

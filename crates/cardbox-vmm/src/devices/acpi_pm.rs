@@ -10,7 +10,7 @@ use super::PortDevice;
 use super::chipset::ChipsetHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const PM_BASE: u16 = 0x600;
 pub const PM_LEN: u16 = 12;
@@ -108,6 +108,10 @@ impl PortDevice for AcpiPm {
         drop(g);
         self.start = r.time()?;
         Ok(())
+    }
+
+    fn paused_for(&mut self, time: Duration) {
+        self.start += time;
     }
 
     fn read(&mut self, offset: u16, size: u8) -> u32 {

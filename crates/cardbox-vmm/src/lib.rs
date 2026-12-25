@@ -14,6 +14,7 @@
 //! from the reset vector and boots from disk or CD-ROM.
 
 pub mod acpi;
+pub mod agent;
 pub mod audio;
 pub mod backend;
 pub mod cpu;
@@ -29,11 +30,13 @@ pub mod smbios;
 pub mod state;
 mod varstore;
 
+pub use agent::AgentLink;
 pub use backend::{Kicker, hardware_backend_status};
 pub use cpu::{BootState, Registers};
+pub use devices::virtio::AgentHandle;
 pub use error::{Result, VmmError};
 pub use machine::{
-    AfterSave, Display, Machine, MachineOptions, PausedHook, Pointer, RunReport, SerialInput,
-    StopHandle, StopReason,
+    AfterSave, CdDrive, Display, Machine, MachineOptions, PausedHook, Pointer, RunReport,
+    SerialInput, StopHandle, StopReason,
 };
 pub use memory::GuestMemory;

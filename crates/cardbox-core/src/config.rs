@@ -397,6 +397,27 @@ pub struct SnapshotInfo {
     pub running: bool,
 }
 
+/// Which way copied text may go between host and guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardMode {
+    #[default]
+    Disabled,
+    ToGuest,
+    ToHost,
+    Bidirectional,
+}
+
+impl ClipboardMode {
+    pub fn to_guest(self) -> bool {
+        matches!(self, ClipboardMode::ToGuest | ClipboardMode::Bidirectional)
+    }
+
+    pub fn to_host(self) -> bool {
+        matches!(self, ClipboardMode::ToHost | ClipboardMode::Bidirectional)
+    }
+}
+
 /// Persistent definition of a virtual machine (stored as `<name>.cbox`, TOML).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -439,6 +460,13 @@ pub struct VmConfig {
     /// The guest may listen to the host's microphone.
     #[serde(default)]
     pub audio_input: bool,
+    /// Serial port for the agent in the guest, and a CD drive even with no
+    /// disc, for the Guest Additions; older machines have neither.
+    #[serde(default)]
+    pub guest_agent: bool,
+    /// What the clipboard shares with the agent.
+    #[serde(default)]
+    pub clipboard: ClipboardMode,
     /// Time of the hardware clock.
     #[serde(default)]
     pub clock: ClockMode,
@@ -483,11 +511,18 @@ impl VmConfig {
             usb_tablet: true,
             audio: true,
             audio_input: false,
+            guest_agent: true,
+            clipboard: ClipboardMode::Disabled,
             clock: ClockMode::Auto,
             boot_order: default_boot_order(),
             description: String::new(),
             snapshots: Vec::new(),
         }
+    }
+
+    /// Whether the machine has a CD/DVD drive, maybe empty.
+    pub fn has_cd_drive(&self) -> bool {
+        self.cdrom.is_some() || self.guest_agent
     }
 
     /// Whether the hardware clock shows the local time rather than UTC.
@@ -624,6 +659,7 @@ mod tests {
         }
         assert!(cfg.usb_tablet);
         assert!(!cfg.audio && !cfg.audio_input);
+        assert!(!cfg.has_cd_drive() && cfg.clipboard == ClipboardMode::Disabled);
         assert!(!cfg.local_clock());
         let windows = VmConfig {
             os_type: "Windows 11".into(),

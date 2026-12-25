@@ -18,6 +18,8 @@ pub struct Chipset {
     /// PCI pins asserted on each I/O APIC input (wired-OR).
     pci_lines: [u8; 24],
     start: Instant,
+    /// Since when the machine is paused: the timers stand still.
+    paused: Option<Instant>,
 }
 
 impl Chipset {
@@ -70,13 +72,13 @@ impl Chipset {
     pub fn update_timers(&mut self, now: Instant) {
         // One tick at a time: the next one is raised once the guest has
         // taken the previous interrupt (an edge on a latched IRR is lost).
-        if !self.irq0_waiting() && self.pit.tick(now) {
+        if self.paused.is_none() && !self.irq0_waiting() && self.pit.tick(now) {
             self.pulse(0);
         }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.irq0_waiting() {
+        if self.paused.is_some() || self.irq0_waiting() {
             return None; // waiting for the guest to take IRQ0
         }
         self.pit.next_deadline()
@@ -102,6 +104,7 @@ impl ChipsetHandle {
                 port61: 0,
                 pci_lines: [0; 24],
                 start: Instant::now(),
+                paused: None,
             }),
             Condvar::new(),
         )))
@@ -133,6 +136,12 @@ impl ChipsetHandle {
     pub fn set_pci_irq(&self, pic: Option<u8>, gsi: u8, asserted: bool) {
         self.lock().set_pci_irq(pic, gsi, asserted);
         self.0.1.notify_all();
+    }
+
+    /// Stops the timers since a moment, until [`PortDevice::paused_for`].
+    pub fn pause(&self, since: Instant) {
+        self.lock().paused = Some(since);
+        self.notify();
     }
 
     /// Wakes threads blocked in [`ChipsetHandle::wait`].
@@ -214,6 +223,15 @@ impl PortDevice for ChipsetPorts {
         drop(c);
         self.0.notify();
         Ok(())
+    }
+
+    fn paused_for(&mut self, time: Duration) {
+        let mut c = self.0.lock();
+        c.pit.paused_for(time);
+        c.start += time;
+        c.paused = None;
+        drop(c);
+        self.0.notify();
     }
 
     fn read(&mut self, port: u16, _: u8) -> u32 {

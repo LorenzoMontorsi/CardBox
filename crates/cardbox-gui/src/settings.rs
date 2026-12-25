@@ -6,8 +6,9 @@ use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, ClockMode, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel,
-    PortForward, Protocol, Resolution, SerialMode, StorageController, VmConfig, VmManager,
+    Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, NetAdapter,
+    NetAttachment, NicModel, PortForward, Protocol, Resolution, SerialMode, StorageController,
+    VmConfig, VmManager,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,13 @@ const RESOLUTIONS: [(u16, u16); 10] = [
     (3840, 2160),
 ];
 /// Devices the BIOS can boot from (no floppy controller).
+/// As listed in the settings page.
+const CLIPBOARD_MODES: [ClipboardMode; 4] = [
+    ClipboardMode::Disabled,
+    ClipboardMode::ToGuest,
+    ClipboardMode::ToHost,
+    ClipboardMode::Bidirectional,
+];
 const BOOT_DEVICES: [BootDevice; 2] = [BootDevice::Cdrom, BootDevice::Disk];
 
 pub struct Draft {
@@ -156,6 +164,9 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
     s.set_usb_tablet(c.usb_tablet);
     s.set_audio(c.audio);
     s.set_audio_input(c.audio_input);
+    s.set_guest_agent(c.guest_agent);
+    let mode = CLIPBOARD_MODES.iter().position(|m| *m == c.clipboard);
+    s.set_clipboard(mode.unwrap_or(0) as i32);
     s.set_storage_controller(match c.storage {
         StorageController::Ide => 0,
         StorageController::Sata => 1,
@@ -436,6 +447,11 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     c.usb_tablet = s.get_usb_tablet();
     c.audio = s.get_audio();
     c.audio_input = s.get_audio_input();
+    c.guest_agent = s.get_guest_agent();
+    c.clipboard = CLIPBOARD_MODES
+        .get(s.get_clipboard() as usize)
+        .copied()
+        .unwrap_or_default();
     c.storage = match s.get_storage_controller() {
         1 => StorageController::Sata,
         2 => StorageController::Virtio,

@@ -23,7 +23,7 @@ host_targets=()
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         step "i686 Windows: tests"
-        cargo test -q -p cardbox-core -p cardbox-tpm -p cardbox-vmm --target i686-pc-windows-msvc --locked
+        cargo test -q -p cardbox-core -p cardbox-tpm -p cardbox-vmm -p cardbox-additions --target i686-pc-windows-msvc --locked
         host_targets=(i686-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin)
         ;;
     *)
@@ -40,7 +40,7 @@ if command -v wsl.exe >/dev/null 2>&1 && [ "${CHECK_WSL:-1}" = 1 ]; then
     step "Linux (WSL $distro): tests with KVM"
     repo="$(wsl.exe -d "$distro" -- wslpath -a "$(pwd -W)" | tr -d '\r')"
     MSYS_NO_PATHCONV=1 wsl.exe -d "$distro" -- bash -lc \
-        "cd '$repo' && CARGO_TARGET_DIR=\$HOME/cardbox-target ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-tpm -p cardbox-vmm -p cardbox --locked \
+        "cd '$repo' && CARGO_TARGET_DIR=\$HOME/cardbox-target ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-tpm -p cardbox-vmm -p cardbox -p cardbox-additions --locked \
         && if command -v pkg-config >/dev/null; then ~/.cargo/bin/cargo check -q -p cardbox-gui --locked; \
            else echo 'pkg-config missing: GUI not checked'; fi"
 fi

@@ -4,8 +4,9 @@ use anyhow::{Context, Result, bail};
 use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, ClockMode, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel,
-    PortForward, Protocol, SerialMode, StorageController, VmConfig, VmManager, valid_network_name,
+    Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, NetAdapter,
+    NetAttachment, NicModel, PortForward, Protocol, SerialMode, StorageController, VmConfig,
+    VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{
@@ -101,6 +102,12 @@ enum Command {
         /// Let the guest listen to the microphone: on or off.
         #[arg(long, value_parser = parse_on_off)]
         microphone: Option<bool>,
+        /// Port for the agent of the Guest Additions: on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        guest_agent: Option<bool>,
+        /// Shared clipboard: off, to-guest, to-host or both.
+        #[arg(long)]
+        clipboard: Option<String>,
         /// Hardware clock: auto (local time for Windows), utc or local.
         #[arg(long)]
         clock: Option<String>,
@@ -152,6 +159,9 @@ enum Command {
     Cdrom {
         vm: String,
         iso: Option<PathBuf>,
+        /// The CD with drivers and tools for the guest.
+        #[arg(long, conflicts_with_all = ["iso", "eject"])]
+        additions: bool,
         #[arg(long)]
         eject: bool,
     },
@@ -343,6 +353,16 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
     println!("USB tablet:    {}", on_off(cfg.usb_tablet));
     println!("Audio:         {}", on_off(cfg.audio));
     println!("Microphone:    {}", on_off(cfg.audio && cfg.audio_input));
+    println!("Guest agent:   {}", on_off(cfg.guest_agent));
+    println!(
+        "Clipboard:     {}",
+        match cfg.clipboard {
+            ClipboardMode::Disabled => "off",
+            ClipboardMode::ToGuest => "to-guest",
+            ClipboardMode::ToHost => "to-host",
+            ClipboardMode::Bidirectional => "both",
+        }
+    );
     println!(
         "Clock:         {}{}",
         if cfg.local_clock() {
@@ -601,6 +621,8 @@ fn run(cli: Cli) -> Result<i32> {
             usb_tablet,
             audio,
             microphone,
+            guest_agent,
+            clipboard,
             clock,
             boot,
             storage,
@@ -653,6 +675,18 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = microphone {
                 cfg.audio_input = v;
+            }
+            if let Some(v) = guest_agent {
+                cfg.guest_agent = v;
+            }
+            if let Some(v) = clipboard {
+                cfg.clipboard = match v.as_str() {
+                    "off" => ClipboardMode::Disabled,
+                    "to-guest" => ClipboardMode::ToGuest,
+                    "to-host" => ClipboardMode::ToHost,
+                    "both" => ClipboardMode::Bidirectional,
+                    _ => bail!("unknown clipboard mode '{v}' (off, to-guest, to-host, both)"),
+                };
             }
             if let Some(v) = clock {
                 cfg.clock = match v.to_ascii_lowercase().as_str() {
@@ -792,8 +826,17 @@ fn run(cli: Cli) -> Result<i32> {
                 cfg.name
             );
         }
-        Command::Cdrom { vm, iso, eject } => {
+        Command::Cdrom {
+            vm,
+            iso,
+            additions,
+            eject,
+        } => {
             let mut cfg = manager.get(&vm)?;
+            let iso = match additions {
+                true => Some(cardbox_additions::write_image(manager.home())?),
+                false => iso,
+            };
             match (iso, eject) {
                 (_, true) => {
                     cfg.cdrom = None;
@@ -810,7 +853,7 @@ fn run(cli: Cli) -> Result<i32> {
                     );
                     cfg.cdrom = Some(abs);
                 }
-                (None, false) => bail!("give an ISO path or --eject"),
+                (None, false) => bail!("give an ISO path, --additions or --eject"),
             }
             manager.save(&cfg)?;
         }

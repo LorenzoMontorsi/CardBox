@@ -23,6 +23,8 @@ crates/
   cardbox-tpm    TPM 2.0 software, in Rust puro
   cardbox-cli    comando `cardbox` (equivalente di VBoxManage)
   cardbox-gui    CardBox Manager (cardbox-gui) e finestra della VM (cardbox-vm), in Slint
+  cardbox-additions  contenuto e scrittura del CD Guest Additions
+guest-additions/ driver e agente per il sistema ospite (di terzi, vedi il suo README)
 firmware/        SeaBIOS, SeaVGABIOS (LGPL-3.0) e OVMF (BSD), incorporati nell'eseguibile
 ```
 
@@ -54,6 +56,11 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - **Risoluzione del monitor** a scelta per macchina, fino a 3840×2160 (EDID): con quella del proprio
   schermo l'immagine resta nitida anche a schermo intero. La seguono il firmware UEFI, e con lui i
   sistemi che ne usano lo schermo, e Linux; con il BIOS gli altri sistemi la scelgono dalle loro impostazioni
+- **Guest Additions**: un CD con i driver virtio firmati da Microsoft e l'agente per gli appunti,
+  da inserire dal menu del disco con la macchina accesa. In Windows 10 e 11 si avvia `Installa.cmd`;
+  in Linux basta il pacchetto `spice-vdagent` (o `linux/installa.sh`)
+- **Appunti condivisi** (testo), spenti finché non li attivi: solo verso il guest, solo verso il
+  computer o in entrambe le direzioni
 - **USB UHCI** (PIIX3) con un **tablet USB HID**: il puntatore dell'host si muove nel guest senza
   doverlo catturare; in assenza di driver USB si usa il mouse PS/2
 - Fino a 4 schede di rete **Intel PRO/1000 MT (82540EM, e1000)** con offload dei checksum e TSO,
@@ -132,6 +139,8 @@ cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22
 cardbox nic Ubuntu --adapter 2 --intnet lab       # rete interna 'lab' tra macchine
 cardbox nic Ubuntu --adapter 3 --attach off      # nat | internal | none | off; --mac random
 cardbox cdrom Ubuntu --eject
+cardbox cdrom Windows --additions                 # driver virtio e agente per gli appunti
+cardbox modify Ubuntu --clipboard both            # off | to-guest | to-host | both
 cardbox attach Ubuntu ./altro.cbd --slot 1      # 0, 1 o 3 (il 2 è il CD/DVD)
 cardbox snapshot Ubuntu take pulito               # immediato: usa dischi differenziali
 cardbox snapshot Ubuntu restore pulito
@@ -178,7 +187,7 @@ naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
 Anche Windows 10 a 32 bit (BIOS) e Windows 11 (UEFI, Secure Boot e TPM 2.0) si
 installano da zero e funzionano, con i soli driver già presenti in Windows.
-Prossimi passi: virtio-gpu e strumenti per il sistema ospite.
+Prossimi passi: virtio-gpu (risoluzione che segue la finestra) e cartelle condivise.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).
@@ -190,3 +199,6 @@ CardBox è distribuito con doppia licenza, a scelta:
 
 Il firmware nella cartella `firmware/` è di terzi: SeaBIOS e SeaVGABIOS hanno licenza
 LGPL-3.0, OVMF (edk2) BSD-2-Clause-Patent. Vedi [firmware/README.md](firmware/README.md).
+
+Anche il contenuto del CD per il sistema ospite è di terzi: driver virtio-win (BSD-3-Clause) e
+agente SPICE per Windows (GPL-2.0-or-later). Vedi [guest-additions/README.md](guest-additions/README.md).

@@ -323,6 +323,25 @@ pub struct Ahci {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// The CD drive of a controller, for whoever changes the disc.
+pub struct AhciDrive(std::sync::Weak<Shared>);
+
+impl AhciDrive {
+    /// Changes the disc of the CD drive, if there is one.
+    pub fn change_disc(&self, disc: Cdrom) -> bool {
+        let Some(shared) = self.0.upgrade() else {
+            return false;
+        };
+        for dev in &shared.devices {
+            if let Some(SataDevice::Cdrom(cd)) = &mut *dev.lock().unwrap() {
+                cd.change(disc);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 impl Drop for Ahci {
     fn drop(&mut self) {
         self.shared.hba().stop = true;
@@ -814,6 +833,12 @@ fn identify_cdrom() -> Vec<u8> {
     w[80] = 0x01F0;
     w[88] = 0x407F;
     words_to_bytes(&w)
+}
+
+impl Ahci {
+    pub fn drive(&self) -> AhciDrive {
+        AhciDrive(Arc::downgrade(&self.shared))
+    }
 }
 
 impl MmioDevice for Ahci {
