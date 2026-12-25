@@ -33,6 +33,7 @@ use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
 use crate::net::nat::{self, NatConfig};
+use crate::smbios::{self, SmbiosConfig};
 use crate::state::{StateIn, StateOut, StateReader, StateWriter};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, LiveDisk, LiveDisks, SECTOR_SIZE, open_disk};
@@ -802,12 +803,22 @@ impl Machine {
                 cpus,
                 tpm,
             };
-            let fw = if uefi {
+            let mut fw = if uefi {
                 let order = uefi_boot_order(cfg, &disk_slots, has_cd);
                 firmware::fw_cfg_uefi(mem.ram_bytes(), &order, &acpi)
             } else {
                 firmware::fw_cfg(mem.ram_bytes(), has_cd, &acpi)
             };
+            smbios::install(
+                &mut fw,
+                &SmbiosConfig {
+                    uuid: *cfg.uuid.as_bytes(),
+                    uefi,
+                    cpus,
+                    low_ram: mem.low_ram_bytes(),
+                    high_ram: high,
+                },
+            );
             let id = bus.add(Box::new(fw));
             bus.map(id, fwcfg::SELECTOR_PORT, 2);
         }

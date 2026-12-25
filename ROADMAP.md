@@ -92,9 +92,10 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 14. ✅ Tastiera: al sistema ospite arrivano i tasti fisici, con qualsiasi layout
 15. ✅ Audio: Intel HD Audio (ICH6) con i driver già presenti nei sistemi, uscita e microfono
    sui dispositivi dell'host (WASAPI, ALSA, Core Audio) aperti solo quando servono
-16. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- Tabelle SMBIOS (marca, modello, socket dei processori) anche con UEFI
-- TPM: comando 0x171 chiesto da Windows 11 (evento 15 nel registro di sistema, senza effetti visti)
+16. ✅ Tabelle SMBIOS (marca, modello, UUID, processori e memoria) con BIOS e UEFI; interfaccia
+   di presenza fisica del TPM (`_DSM`), senza cui Windows 11 segnava errori nel registro
+17. ✅ Barra della finestra VM con icone e menu, a scomparsa a schermo intero
+18. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio moderno (1.0, MSI-X), multiqueue, virtio-gpu (risoluzione che segue la finestra)
 - CD "CardBox Guest Additions": driver virtio-win già firmati (verificare licenza e firma con
   Secure Boot attivo) e un programma in modalità utente per appunti e cartelle condivise.

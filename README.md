@@ -42,11 +42,15 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
   policy e attestazione. Le chiavi stanno, non cifrate, in `tpm.bin` nella cartella della VM
 - Chipset i440FX/PIIX3 sul bus PCI (routing PIRQ e `_PRT` ACPI), PIC 8259 master/slave, PIT 8254, CMOS/RTC, porte 0x61/0x92
 - Controller PS/2 i8042: tastiera e mouse (protocollo IntelliMouse con rotellina)
-- Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
+- Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5;
+  tabelle SMBIOS (marca, modello, UUID, processori, memoria)
 - Scheda video **VGA standard Bochs/QEMU** (PCI 1234:1111): modo testo, VGA planare a 16 colori
   (12h e simili), 256 colori (13h e "mode X") e modi **VBE** fino a 32 bpp con framebuffer lineare da 16 MiB sul BAR0 (driver `bochs-drm` su Linux,
   VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`, che ridimensiona l'immagine
   senza sgranarla e va a schermo intero (Ctrl destro + F)
+- **Barra dei comandi** in alto al centro della finestra: tasti speciali (Ctrl+Alt+Canc, Alt+Tab...),
+  snapshot, schermo intero, arresto e salvataggio. A schermo intero si nasconde e ricompare
+  tenendo il puntatore sul bordo superiore
 - **Risoluzione del monitor** a scelta per macchina, fino a 3840×2160 (EDID): con quella del proprio
   schermo l'immagine resta nitida anche a schermo intero. La seguono il firmware UEFI, e con lui i
   sistemi che ne usano lo schermo, e Linux; con il BIOS gli altri sistemi la scelgono dalle loro impostazioni

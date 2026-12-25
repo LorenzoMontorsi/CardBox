@@ -1,19 +1,187 @@
-// CardBox VM window: the guest screen, keyboard and mouse.
+// CardBox VM window: the guest screen, keyboard and mouse, and a bar with
+// the commands centred at the top. In full screen the bar hides above the
+// screen and slides down when the pointer rests on the top edge.
 
-import { Button } from "std-widgets.slint";
+global Theme {
+    out property <color> header: #1d1d20;
+    out property <color> pill: #303035;
+    out property <color> popover: #36363a;
+    out property <color> text: #ffffff;
+    out property <color> dim: #ffffffa0;
+    out property <color> line: #ffffff1a;
+    out property <color> danger: #ff7b72;
+    out property <color> ok: #57e389;
+}
+
+global Icons {
+    // SVG paths in a 24x24 box, drawn as strokes.
+    out property <string> power: "M12 3v8.5 M7.2 6.3a8 8 0 1 0 9.6 0";
+    out property <string> plug: "M13 3L5.5 13.5h6L11 21l7.5-10.5h-6z";
+    out property <string> save: "M12 4v10.5 M7.8 10.5l4.2 4.2l4.2-4.2 M5 19.5h14";
+    out property <string> keyboard: "M4.5 6h15a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z M6.5 10h.01 M10.2 10h.01 M13.8 10h.01 M17.5 10h.01 M8 14h8";
+    out property <string> camera: "M4 8h3.2l1.8-2.8h6l1.8 2.8h3.2a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5h-16a1.5 1.5 0 0 1-1.5-1.5v-8.5a1.5 1.5 0 0 1 1.5-1.5z M12 10.3a3.3 3.3 0 1 0 0 6.6a3.3 3.3 0 1 0 0-6.6z";
+    out property <string> expand: "M4.5 9v-4.5h4.5 M19.5 9v-4.5h-4.5 M4.5 15v4.5h4.5 M19.5 15v4.5h-4.5";
+    out property <string> shrink: "M9 4.5v4.5h-4.5 M15 4.5v4.5h4.5 M9 19.5v-4.5h-4.5 M15 19.5v-4.5h4.5";
+}
+
+component Icon inherits Path {
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: Theme.text;
+    stroke-width: 1.6px;
+    stroke-line-cap: round;
+}
+
+component BarButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    // Its menu is open.
+    in property <bool> active;
+    in property <bool> menu;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked;
+
+    width: root.menu ? 50px : 36px;
+    height: 32px;
+    border-radius: 16px;
+    background: !root.enabled ? transparent
+        : ta.pressed ? #ffffff38
+        : root.active ? #ffffff28
+        : ta.has-hover ? #ffffff1c : transparent;
+    opacity: root.enabled ? 1 : 0.35;
+    animate background { duration: 120ms; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    Icon {
+        x: 9px;
+        y: 7px;
+        commands: root.icon;
+    }
+    if root.menu: Icon {
+        x: 31px;
+        y: 11px;
+        width: 10px;
+        height: 10px;
+        stroke-width: 1.4px;
+        stroke: Theme.dim;
+        commands: "M4 8l8 8l8-8";
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Separator inherits VerticalLayout {
+    padding-top: 7px;
+    padding-bottom: 7px;
+    Rectangle {
+        width: 1px;
+        background: Theme.line;
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <string> hint;
+    in property <color> tint: Theme.text;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: root.hint == "" ? 36px : 52px;
+    border-radius: 9px;
+    background: !root.enabled ? transparent : ta.pressed ? #ffffff28 : ta.has-hover ? #ffffff18 : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: root.icon;
+                stroke: root.tint;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.text;
+                color: root.tint;
+                font-size: 13px;
+            }
+            if root.hint != "": Text {
+                text: root.hint;
+                color: Theme.dim;
+                font-size: 11px;
+            }
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Rounded card that drops from the bar.
+component Popover inherits Rectangle {
+    in property <bool> open;
+    // Where it rests; it comes from a little above.
+    in property <length> rest-y;
+    y: root.open ? root.rest-y : root.rest-y - 8px;
+    opacity: root.open ? 1 : 0;
+    visible: self.opacity > 0;
+    animate y, opacity { duration: 130ms; easing: ease-out; }
+    height: rows.preferred-height;
+    background: Theme.popover;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-color: #00000080;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 4px;
+    // Clicks between the rows do not reach the guest.
+    TouchArea { }
+    rows := VerticalLayout {
+        padding: 6px;
+        spacing: 2px;
+        @children
+    }
+}
 
 export component VmWindow inherits Window {
     in property <string> vm-name;
     in property <image> screen;
     in property <string> message;
-    in property <string> status;
+    // Backend and firmware.
+    in property <string> info;
+    // Shown for a few seconds over the screen.
+    in property <string> notice;
     in property <bool> running: true;
     // A save or snapshot is in progress.
     in property <bool> busy;
     // The guest follows the host pointer (USB tablet): hide the host one.
     in property <bool> hide-pointer;
     callback key(string, bool);
-    // The guest screen, not a button, has the keyboard.
+    // The guest screen has the keyboard.
     out property <bool> screen-focused: fs.has-focus;
     // Pointer position over the screen area, and the area size.
     callback pointer-moved(length, length, length, length);
@@ -24,147 +192,312 @@ export component VmWindow inherits Window {
     callback power-off();
     // Presses the ACPI power button: the guest OS shuts down by itself.
     callback acpi-shutdown();
-    callback ctrl-alt-del();
+    // Key combinations the host keeps for itself: 0 Ctrl+Alt+Del,
+    // 1 Alt+Tab, 2 Alt+F4, 3 Windows, 4 Print Screen.
+    callback send-keys(int);
     // Saves the machine state and closes: the next start resumes it.
     callback save-state();
     // Snapshot of the running machine (state and disks).
     callback take-snapshot();
 
     title: root.vm-name + " - CardBox";
-    background: #1b1b1f;
+    background: #000000;
     preferred-width: 740px;
-    preferred-height: 500px;
+    preferred-height: 460px;
     min-width: 400px;
     min-height: 300px;
     forward-focus: fs;
     // The right Ctrl key is held: with F it toggles the full screen.
     property <bool> host-key;
+    property <length> header-height: root.full-screen ? 0px : 44px;
+    // 0 none, 1 power, 2 keys.
+    property <int> menu;
+    // Full screen: the bar is down, the pointer is on the top edge.
+    property <bool> revealed;
+    property <bool> at-edge;
+    property <bool> pointer-away: true;
+    property <bool> bar-hovered: bar-area.has-hover || b-keys.hovered || b-snap.hovered || b-full.hovered || b-power.hovered;
+    property <string> tip: b-keys.hovered ? "Invia tasti"
+        : b-snap.hovered ? "Crea uno snapshot"
+        : b-full.hovered ? (root.full-screen ? "Esci da schermo intero  (Ctrl destro + F)" : "Schermo intero  (Ctrl destro + F)")
+        : b-power.hovered ? "Spegni o salva" : "";
+    property <length> tip-x: b-keys.hovered ? b-keys.x + b-keys.width / 2
+        : b-snap.hovered ? b-snap.x + b-snap.width / 2
+        : b-full.hovered ? b-full.x + b-full.width / 2 : b-power.x + b-power.width / 2;
+    property <bool> tip-shown;
 
-    VerticalLayout {
-        if !root.full-screen: HorizontalLayout {
-            padding: 4px;
-            spacing: 6px;
-            vertical-stretch: 0;
-            height: 40px;
-            Button {
-                text: "Arresta";
+    function set-full(on: bool) {
+        root.menu = 0;
+        root.tip-shown = false;
+        root.at-edge = false;
+        root.pointer-away = true;
+        root.full-screen = on;
+        root.revealed = on; // shows where the bar goes
+        fs.focus();
+    }
+    function send(combination: int) {
+        root.menu = 0;
+        root.send-keys(combination);
+        fs.focus();
+    }
+
+    // The pointer must rest on the edge: crossing it is not enough.
+    Timer {
+        interval: 200ms;
+        running: root.full-screen && root.at-edge && !root.revealed;
+        triggered => { root.revealed = true; }
+    }
+    Timer {
+        interval: 900ms;
+        running: root.full-screen && root.revealed && root.pointer-away && !root.bar-hovered && root.menu == 0;
+        triggered => { root.revealed = false; }
+    }
+    Timer {
+        interval: 450ms;
+        running: root.tip != "" && !root.tip-shown && root.menu == 0;
+        triggered => { root.tip-shown = true; }
+    }
+    changed tip => { if root.tip == "" { root.tip-shown = false; } }
+
+    // ---- guest screen -------------------------------------------------
+    fs := FocusScope {
+        y: root.header-height;
+        width: parent.width;
+        height: parent.height - self.y;
+        key-pressed(event) => {
+            if event.text == Key.ControlR {
+                root.host-key = true;
+            } else if root.host-key && (event.text == "f" || event.text == "F") {
+                root.set-full(!root.full-screen);
+                return accept;
+            }
+            root.key(event.text, true);
+            accept
+        }
+        key-released(event) => {
+            if event.text == Key.ControlR {
+                root.host-key = false;
+            }
+            root.key(event.text, false);
+            accept
+        }
+        Rectangle {
+            background: black;
+            ta := TouchArea {
+                mouse-cursor: root.hide-pointer && root.running ? MouseCursor.none : MouseCursor.default;
+                // Every motion comes here; `moved` is only for drags.
+                pointer-event(event) => {
+                    root.pointer-moved(self.mouse-x, self.mouse-y, self.width, self.height);
+                    root.at-edge = self.mouse-y < 3px && abs(self.mouse-x / 1px - self.width / 2px) < 260;
+                    root.pointer-away = self.mouse-y > 70px;
+                    if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
+                        fs.focus();
+                        root.pointer-button(
+                            event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.right ? 1 : event.button == PointerEventButton.middle ? 2 : -1,
+                            event.kind == PointerEventKind.down);
+                    }
+                }
+                scroll-event(event) => {
+                    root.wheel(event.delta-y);
+                    accept
+                }
+            }
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.screen;
+                image-fit: contain;
+                image-rendering: smooth;
+            }
+            if root.message != "": Text {
+                text: root.message;
+                color: #e0e0e0;
+                font-size: 15px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                width: parent.width - 40px;
+            }
+        }
+    }
+
+    // ---- header -------------------------------------------------------
+    if !root.full-screen: Rectangle {
+        y: 0;
+        height: root.header-height;
+        background: Theme.header;
+        Rectangle {
+            x: 14px;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: root.busy ? #f8e45c : root.running ? Theme.ok : #ffffff40;
+        }
+        Text {
+            x: 30px;
+            width: max(0px, (parent.width - pill.width) / 2 - 42px);
+            text: root.info;
+            color: Theme.dim;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // A click anywhere closes the menu.
+    if root.menu != 0: TouchArea {
+        clicked => {
+            root.menu = 0;
+            fs.focus();
+        }
+    }
+
+    // ---- bar ----------------------------------------------------------
+    pill := Rectangle {
+        property <length> up: -self.height - 24px;
+        x: (parent.width - self.width) / 2;
+        y: !root.full-screen ? (root.header-height - self.height) / 2 : root.revealed || root.menu != 0 ? 10px : self.up;
+        animate y { duration: 220ms; easing: ease-out; }
+        width: bar.preferred-width;
+        height: 38px;
+        border-radius: 19px;
+        background: root.full-screen ? Theme.header.with-alpha(0.95) : Theme.pill;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-color: root.full-screen ? #000000a0 : transparent;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 3px;
+        bar-area := TouchArea { }
+        bar := HorizontalLayout {
+            padding: 3px;
+            spacing: 2px;
+            b-keys := BarButton {
+                icon: Icons.keyboard;
+                label: "Invia tasti";
+                menu: true;
+                active: root.menu == 2;
                 enabled: root.running;
-                clicked => {
-                    root.acpi-shutdown();
-                    fs.focus();
-                }
+                clicked => { root.menu = root.menu == 2 ? 0 : 2; }
             }
-            Button {
-                text: "Spegni";
-                enabled: root.running;
-                clicked => {
-                    root.power-off();
-                }
-            }
-            Button {
-                text: "Ctrl+Alt+Canc";
-                enabled: root.running;
-                clicked => {
-                    root.ctrl-alt-del();
-                    fs.focus();
-                }
-            }
-            Rectangle { }
-            Button {
-                text: "Schermo intero";
-                clicked => {
-                    root.full-screen = true;
-                    fs.focus();
-                }
-            }
-            Button {
-                text: "Snapshot";
+            b-snap := BarButton {
+                icon: Icons.camera;
+                label: "Crea uno snapshot";
                 enabled: root.running && !root.busy;
                 clicked => {
+                    root.menu = 0;
                     root.take-snapshot();
                     fs.focus();
                 }
             }
-            Button {
-                text: "Salva stato";
-                enabled: root.running && !root.busy;
-                clicked => {
-                    root.save-state();
-                }
+            b-full := BarButton {
+                icon: root.full-screen ? Icons.shrink : Icons.expand;
+                label: "Schermo intero";
+                clicked => { root.set-full(!root.full-screen); }
+            }
+            Separator { }
+            b-power := BarButton {
+                icon: Icons.power;
+                label: "Spegni o salva";
+                menu: true;
+                active: root.menu == 1;
+                enabled: root.running;
+                clicked => { root.menu = root.menu == 1 ? 0 : 1; }
             }
         }
+    }
 
-        fs := FocusScope {
-            vertical-stretch: 1;
-            key-pressed(event) => {
-                if event.text == Key.ControlR {
-                    root.host-key = true;
-                } else if root.host-key && (event.text == "f" || event.text == "F") {
-                    root.full-screen = !root.full-screen;
-                    return accept;
-                }
-                root.key(event.text, true);
-                accept
+    // ---- menus --------------------------------------------------------
+    Popover {
+        open: root.menu == 2;
+        rest-y: pill.y + pill.height + 8px;
+        width: 200px;
+        x: max(8px, min(parent.width - self.width - 8px, pill.x + b-keys.x + b-keys.width / 2 - self.width / 2));
+        MenuRow { text: "Ctrl + Alt + Canc"; clicked => { root.send(0); } }
+        MenuRow { text: "Alt + Tab"; clicked => { root.send(1); } }
+        MenuRow { text: "Alt + F4"; clicked => { root.send(2); } }
+        MenuRow { text: "Tasto Windows"; clicked => { root.send(3); } }
+        MenuRow { text: "Stamp"; clicked => { root.send(4); } }
+    }
+    Popover {
+        open: root.menu == 1;
+        rest-y: pill.y + pill.height + 8px;
+        width: 300px;
+        x: max(8px, min(parent.width - self.width - 8px, pill.x + b-power.x + b-power.width / 2 - self.width / 2));
+        MenuRow {
+            icon: Icons.power;
+            text: "Arresta";
+            hint: "Il sistema si spegne da solo, in modo pulito";
+            clicked => {
+                root.menu = 0;
+                root.acpi-shutdown();
+                fs.focus();
             }
-            key-released(event) => {
-                if event.text == Key.ControlR {
-                    root.host-key = false;
-                }
-                root.key(event.text, false);
-                accept
+        }
+        MenuRow {
+            icon: Icons.save;
+            text: "Salva stato e chiudi";
+            hint: "Al prossimo avvio riprende da qui";
+            enabled: !root.busy;
+            clicked => {
+                root.menu = 0;
+                root.save-state();
+                fs.focus();
             }
+        }
+        Rectangle {
+            height: 9px;
             Rectangle {
-                background: black;
-                ta := TouchArea {
-                    mouse-cursor: root.hide-pointer && root.running ? MouseCursor.none : MouseCursor.default;
-                    moved => {
-                        root.pointer-moved(self.mouse-x, self.mouse-y, self.width, self.height);
-                    }
-                    pointer-event(event) => {
-                        root.pointer-moved(self.mouse-x, self.mouse-y, self.width, self.height);
-                        if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
-                            fs.focus();
-                            root.pointer-button(
-                                event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.right ? 1 : event.button == PointerEventButton.middle ? 2 : -1,
-                                event.kind == PointerEventKind.down);
-                        }
-                    }
-                    scroll-event(event) => {
-                        root.wheel(event.delta-y);
-                        accept
-                    }
-                }
-                Image {
-                    width: parent.width;
-                    height: parent.height;
-                    source: root.screen;
-                    image-fit: contain;
-                    image-rendering: smooth;
-                }
-                if root.message != "": Text {
-                    text: root.message;
-                    color: #e0e0e0;
-                    font-size: 15px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                    width: parent.width - 40px;
-                }
+                height: 1px;
+                width: parent.width - 16px;
+                background: Theme.line;
             }
         }
-
-        if !root.full-screen: Rectangle {
-            height: 24px;
-            background: #2a2a30;
-            Text {
-                x: 8px;
-                width: parent.width - 16px;
-                text: root.status;
-                color: #c8c8d0;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
+        MenuRow {
+            icon: Icons.plug;
+            text: "Spegni subito";
+            hint: "Come staccare la spina: si può perdere lavoro";
+            tint: Theme.danger;
+            clicked => {
+                root.menu = 0;
+                root.power-off();
+                fs.focus();
             }
+        }
+    }
+
+    // ---- tooltip and notices ------------------------------------------
+    if root.tip != "" && root.tip-shown && root.menu == 0: Rectangle {
+        x: max(8px, min(root.width - self.width - 8px, pill.x + root.tip-x - self.width / 2));
+        y: pill.y + pill.height + 8px;
+        width: tip-text.preferred-width + 20px;
+        height: 26px;
+        border-radius: 13px;
+        background: #000000d8;
+        border-width: 1px;
+        border-color: Theme.line;
+        tip-text := Text {
+            text: root.tip;
+            color: Theme.text;
+            font-size: 12px;
+        }
+    }
+    if root.notice != "": Rectangle {
+        y: root.height - self.height - 24px;
+        width: min(root.width - 32px, notice-text.preferred-width + 36px);
+        height: 36px;
+        border-radius: 18px;
+        background: Theme.popover;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-color: #00000080;
+        drop-shadow-blur: 14px;
+        notice-text := Text {
+            width: parent.width - 36px;
+            horizontal-alignment: center;
+            text: root.notice;
+            color: Theme.text;
+            font-size: 13px;
+            overflow: elide;
         }
     }
 }

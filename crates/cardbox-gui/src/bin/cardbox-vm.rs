@@ -610,9 +610,16 @@ fn main() -> Result<()> {
     }
     {
         let shared = shared.clone();
-        ui.on_ctrl_alt_del(move || {
+        ui.on_send_keys(move |combination| {
+            let codes: &[u8] = match combination {
+                0 => &[0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D], // Ctrl+Alt+Del
+                1 => &[0x38, 0x0F, 0x8F, 0xB8],                         // Alt+Tab
+                2 => &[0x38, 0x3E, 0xBE, 0xB8],                         // Alt+F4
+                3 => &[0xE0, 0x5B, 0xE0, 0xDB],                         // Windows
+                _ => &[0xE0, 0x2A, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xAA], // Print Screen
+            };
             if let Some(k) = shared.lock().unwrap().keyboard.as_ref() {
-                k.push_scancodes(&[0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
+                k.push_scancodes(codes);
             }
         });
     }
@@ -738,23 +745,23 @@ fn main() -> Result<()> {
         let screen_size = screen_size.clone();
         timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             let Some(ui) = weak.upgrade() else { return };
-            let (display, finished, status) = {
+            let (display, finished, info, notice) = {
                 let c = shared.lock().unwrap();
                 ui.set_busy(c.busy);
                 let notice = c
                     .notice
                     .as_ref()
-                    .filter(|(_, at)| c.busy || at.elapsed() < Duration::from_secs(6));
-                let status = if let Some((text, _)) = notice {
-                    text.clone()
-                } else if c.backend.is_empty() {
+                    .filter(|(_, at)| c.busy || at.elapsed() < Duration::from_secs(6))
+                    .map_or(String::new(), |(text, _)| text.clone());
+                let info = if c.backend.is_empty() {
                     String::new()
                 } else {
-                    format!("Backend: {}   ·   Firmware: {}   ·   Clic sullo schermo per la tastiera   ·   Ctrl destro + F: schermo intero", c.backend, c.firmware)
+                    format!("{} · {}", c.backend, c.firmware).to_uppercase()
                 };
-                (c.display.clone(), c.finished.clone(), status)
+                (c.display.clone(), c.finished.clone(), info, notice)
             };
-            ui.set_status(status.into());
+            ui.set_info(info.into());
+            ui.set_notice(notice.into());
             let absolute = shared.lock().unwrap().pointer.as_ref().is_some_and(Pointer::absolute);
             ui.set_hide_pointer(absolute);
             if let Some(msg) = finished {
@@ -830,5 +837,176 @@ mod tests {
         assert_eq!(k.event(&up, true), [0xE0, 0x48]);
         assert_eq!(k.event(&up, false), [0xE0, 0xC8]);
         assert_eq!(k.event("\n", true), [0x1C]);
+    }
+
+    /// A window without a screen, whose clock the test moves.
+    struct TestPlatform {
+        window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+        clock: Rc<Cell<Duration>>,
+    }
+
+    impl slint::platform::Platform for TestPlatform {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.window.clone())
+        }
+        fn duration_since_start(&self) -> Duration {
+            self.clock.get()
+        }
+    }
+
+    /// The bar of the window: menus, tooltip, and in full screen its
+    /// coming and going. CARDBOX_TEST_SHOTS=folder keeps what it draws.
+    #[test]
+    fn command_bar() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::{LogicalPosition, Rgb8Pixel, SharedPixelBuffer};
+
+        const W: u32 = 800;
+        const H: u32 = 500;
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(TestPlatform {
+            window: window.clone(),
+            clock: clock.clone(),
+        }))
+        .unwrap();
+        let ui = VmWindow::new().unwrap();
+        ui.set_info("WHP · UEFI".into());
+        ui.show().unwrap();
+        window.set_size(slint::PhysicalSize::new(W, H));
+
+        let wait = |ms: u64| {
+            for _ in 0..ms / 10 {
+                clock.set(clock.get() + Duration::from_millis(10));
+                slint::platform::update_timers_and_animations();
+            }
+        };
+        let move_to = |x: f32, y: f32| {
+            window
+                .dispatch_event_with_result(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(x, y),
+                })
+                .unwrap();
+        };
+        let click = |x: f32, y: f32| {
+            move_to(x, y);
+            let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+            window
+                .dispatch_event_with_result(WindowEvent::PointerPressed { position, button })
+                .unwrap();
+            wait(30);
+            window
+                .dispatch_event_with_result(WindowEvent::PointerReleased { position, button })
+                .unwrap();
+            wait(300);
+        };
+        let draw = |name: &str| {
+            let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(W, H);
+            window.request_redraw();
+            window.draw_if_needed(|r| {
+                r.render(buffer.make_mut_slice(), W as usize);
+            });
+            if let Some(dir) = std::env::var_os("CARDBOX_TEST_SHOTS") {
+                let mut ppm = format!("P6 {W} {H} 255\n").into_bytes();
+                ppm.extend(buffer.as_bytes());
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), ppm)
+                    .unwrap();
+            }
+            buffer.as_bytes().to_vec()
+        };
+        // Something is drawn over the black screen between two heights.
+        let drawn = |shot: &[u8], y: std::ops::Range<usize>| {
+            let row = W as usize * 3;
+            shot[y.start * row..y.end * row].iter().any(|&b| b > 0x20)
+        };
+
+        let calls = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let log = |name: &'static str| {
+            let calls = calls.clone();
+            move || calls.borrow_mut().push(name.into())
+        };
+        ui.on_acpi_shutdown(log("shutdown"));
+        ui.on_power_off(log("power off"));
+        ui.on_save_state(log("save"));
+        ui.on_take_snapshot(log("snapshot"));
+        {
+            let calls = calls.clone();
+            ui.on_send_keys(move |n| calls.borrow_mut().push(format!("keys {n}")));
+        }
+        {
+            let calls = calls.clone();
+            ui.on_pointer_button(move |_, down| {
+                if down {
+                    calls.borrow_mut().push("guest click".into());
+                }
+            });
+        }
+        let called = || std::mem::take(&mut *calls.borrow_mut());
+
+        wait(100);
+        let (keys, camera, full, power) = (334.0, 379.0, 417.0, 470.0);
+        assert!(!drawn(&draw("bar"), 60..450));
+        // Resting on a button tells what it does.
+        move_to(camera, 22.0);
+        wait(700);
+        assert!(drawn(&draw("tooltip"), 45..80));
+        move_to(400.0, 300.0);
+        wait(100);
+        assert!(!drawn(&draw("away"), 60..450));
+        click(camera, 22.0);
+        assert_eq!(called(), ["snapshot"]);
+        // Menus: a row acts and closes; a click elsewhere only closes.
+        click(keys, 22.0);
+        assert!(drawn(&draw("keys"), 60..200));
+        click(keys, 70.0);
+        assert_eq!(called(), ["keys 0"]);
+        assert!(!drawn(&draw("keys-closed"), 90..450));
+        click(power, 22.0);
+        assert!(drawn(&draw("power"), 60..200));
+        click(100.0, 400.0);
+        assert!(called().is_empty());
+        assert!(!drawn(&draw("power-closed"), 90..450));
+        for (y, name) in [(75.0, "shutdown"), (130.0, "save"), (195.0, "power off")] {
+            click(power, 22.0);
+            click(power, y);
+            assert_eq!(called(), [name]);
+        }
+        click(100.0, 400.0);
+        assert_eq!(called(), ["guest click"]);
+
+        // Full screen: the bar shows for a moment, then leaves the screen
+        // to the guest until the pointer rests on the top edge.
+        click(full, 22.0);
+        assert!(ui.window().is_fullscreen());
+        assert!(drawn(&draw("full"), 0..60));
+        move_to(400.0, 300.0);
+        wait(1500);
+        assert!(!drawn(&draw("full-hidden"), 0..500));
+        move_to(400.0, 1.0);
+        wait(100);
+        move_to(400.0, 100.0);
+        wait(600);
+        assert!(!drawn(&draw("full-crossed"), 0..500));
+        move_to(400.0, 1.0);
+        wait(600);
+        assert!(drawn(&draw("full-revealed"), 0..60));
+        click(power, 29.0);
+        move_to(power, 90.0);
+        wait(2000);
+        assert!(
+            drawn(&draw("full-menu"), 0..200),
+            "an open menu keeps the bar"
+        );
+        click(100.0, 400.0);
+        wait(1500);
+        assert!(!drawn(&draw("full-left"), 0..500));
+        move_to(400.0, 1.0);
+        wait(600);
+        click(full, 29.0);
+        assert!(!ui.window().is_fullscreen());
+        assert!(called().is_empty());
     }
 }

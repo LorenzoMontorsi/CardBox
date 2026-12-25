@@ -370,6 +370,7 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
                     "_CRS",
                     &resources(&fixed_memory(tpm::BASE as u32, tpm::SIZE as u32)),
                 ),
+                tpm_dsm(),
             ]
             .concat(),
         )
@@ -393,6 +394,40 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
     let mut t = header(b"DSDT", 2);
     t.extend(body);
     t
+}
+
+/// `_DSM` of the TPM: the Physical Presence Interface, with which an OS
+/// asks the firmware for operations on the TPM at the next boot. Windows
+/// logs errors without it; here no operation is offered.
+fn tpm_dsm() -> Vec<u8> {
+    use aml::*;
+    const PPI: [u8; 16] = [
+        // 3dddfaa6-361b-4eb4-a424-8d10089d1653
+        0xA6, 0xFA, 0xDD, 0x3D, 0x1B, 0x36, 0xB4, 0x4E, 0xA4, 0x24, 0x8D, 0x10, 0x08, 0x9D, 0x16,
+        0x53,
+    ];
+    let zero = || int(0);
+    let answers = [
+        buffer(&[0xFF, 0x01]),              // functions 0-8 are here
+        string("1.3"),                      // version of the interface
+        int(1),                             // request: not supported
+        package(&[zero(), zero()]),         // no request pending
+        zero(),                             // no action to start one
+        package(&[zero(), zero(), zero()]), // no request done
+        int(3),                             // language: not supported
+        int(1),                             // request: not supported
+        zero(),                             // whether it may be done: not supported
+    ];
+    let functions: Vec<u8> = answers
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| when(&equal(&arg(2), &int(i as u64)), &give(a)))
+        .collect();
+    let body = [
+        when(&equal(&arg(0), &buffer(&PPI)), &functions),
+        give(&buffer(&[0])), // nothing else is known
+    ];
+    method("_DSM", 4, &body.concat())
 }
 
 /// A minimal AML encoder: just what the DSDT above needs.
@@ -453,6 +488,33 @@ mod aml {
         [&[0x5B, 0x82][..], &pkg(&[seg(n), body].concat())].concat()
     }
 
+    pub fn method(n: &str, args: u8, body: &[u8]) -> Vec<u8> {
+        [&[0x14][..], &pkg(&[seg(n), &[args], body].concat())].concat()
+    }
+
+    /// If (`condition`) { `body` }
+    pub fn when(condition: &[u8], body: &[u8]) -> Vec<u8> {
+        [&[0xA0][..], &pkg(&[condition, body].concat())].concat()
+    }
+
+    pub fn equal(a: &[u8], b: &[u8]) -> Vec<u8> {
+        [&[0x93][..], a, b].concat()
+    }
+
+    pub fn arg(n: u8) -> Vec<u8> {
+        vec![0x68 + n]
+    }
+
+    /// Return (`value`)
+    pub fn give(value: &[u8]) -> Vec<u8> {
+        [&[0xA4][..], value].concat()
+    }
+
+    pub fn buffer(data: &[u8]) -> Vec<u8> {
+        let c = [&int(data.len() as u64)[..], data].concat();
+        [&[0x11][..], &pkg(&c)].concat()
+    }
+
     pub fn package(elems: &[Vec<u8>]) -> Vec<u8> {
         let mut c = vec![elems.len() as u8];
         for e in elems {
@@ -477,10 +539,7 @@ mod aml {
 
     /// A Buffer holding a resource template (with its end tag).
     pub fn resources(descriptors: &[u8]) -> Vec<u8> {
-        let mut data = descriptors.to_vec();
-        data.extend_from_slice(&[0x79, 0x00]);
-        let c = [int(data.len() as u64), data].concat();
-        [&[0x11][..], &pkg(&c)].concat()
+        buffer(&[descriptors, &[0x79, 0x00]].concat())
     }
 
     pub fn io(base: u16, len: u8) -> Vec<u8> {

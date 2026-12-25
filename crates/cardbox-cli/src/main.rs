@@ -1204,7 +1204,21 @@ fn live_snapshot(
     Ok(r?)
 }
 
+/// Whoever reads the output may stop early (`cardbox list | head -1`):
+/// then the program ends, without the message of a panic.
+fn end_with_the_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.payload().downcast_ref::<String>();
+        if text.is_some_and(|t| t.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    end_with_the_pipe();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let cli = Cli::parse();
     match run(cli) {

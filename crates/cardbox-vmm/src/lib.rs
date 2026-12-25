@@ -25,6 +25,7 @@ pub mod host;
 pub mod machine;
 pub mod memory;
 pub mod net;
+pub mod smbios;
 pub mod state;
 mod varstore;
 
