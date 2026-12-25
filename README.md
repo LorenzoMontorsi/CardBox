@@ -57,7 +57,7 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - **USB UHCI** (PIIX3) con un **tablet USB HID**: il puntatore dell'host si muove nel guest senza
   doverlo catturare; in assenza di driver USB si usa il mouse PS/2
 - Fino a 4 schede di rete **Intel PRO/1000 MT (82540EM, e1000)** con offload dei checksum e TSO,
-  oppure paravirtualizzate **virtio-net** (trasporto virtio PCI legacy, driver inclusi in Linux),
+  oppure paravirtualizzate **virtio-net** (virtio 1.0 con MSI-X e interfaccia legacy, driver inclusi in Linux),
   collegate a una **NAT in modalità utente** come quella di VirtualBox: rete 10.0.2.0/24 con DHCP,
   DNS (risolto dall'host), TCP/UDP e **ping** verso Internet (senza privilegi di amministratore) e **inoltro delle porte**
   (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso. In alternativa una

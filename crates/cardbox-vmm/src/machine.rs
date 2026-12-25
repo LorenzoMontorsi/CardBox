@@ -403,12 +403,15 @@ struct Monitor {
     chipset: ChipsetHandle,
     vga: Vga,
     mmio: Vec<MmioRange>,
+    /// Memory BARs of devices saved with the port devices.
+    mmio_views: Vec<MmioRange>,
     mmio_warned: u32,
 }
 
 impl Monitor {
     fn mmio_device(&mut self, addr: u64) -> Option<(&mut Box<dyn MmioDevice>, u64)> {
-        self.mmio.iter_mut().find_map(|r| {
+        let ranges = self.mmio.iter_mut().chain(&mut self.mmio_views);
+        ranges.into_iter().find_map(|r| {
             let base = r.base.load(Ordering::Acquire);
             (base != u64::MAX && addr >= base && addr - base < r.size)
                 .then(|| (&mut r.dev, addr - base))
@@ -857,6 +860,7 @@ impl Machine {
         );
         // Network cards (Intel 82540EM or virtio-net) in slots 3-6.
         let mut mmio = Vec::new();
+        let mut mmio_views = Vec::new();
         if let Some(nv) = nvram {
             mmio.push(MmioRange {
                 base: Arc::new(AtomicU64::new(nv.gpa)),
@@ -894,9 +898,20 @@ impl Machine {
                     Box::new(move |f: &[u8]| paused.load(Ordering::SeqCst) || handle.deliver(f))
                 }
                 NicModel::Virtio => {
-                    pci.add(dev, 0, virtio::net_pci_function(io_base.clone()));
+                    let (base, mmio) = e1000::bar_address();
+                    let bars = virtio::Bars {
+                        io: io_base.clone(),
+                        mmio,
+                    };
+                    let (f, irq) = virtio::net_pci_function(bars, irq, apic_sink.clone());
+                    pci.add(dev, 0, f);
                     let card = VirtioNet::new(mem.clone(), irq, mac, linked, sink);
                     let handle = card.handle();
+                    mmio_views.push(MmioRange {
+                        base,
+                        size: virtio::MMIO_SIZE as u64,
+                        dev: Box::new(card.clone()),
+                    });
                     let id = bus.add(Box::new(card));
                     bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
                     let paused = flags.paused.clone();
@@ -956,9 +971,20 @@ impl Machine {
                 let Some(disk) = disk else { continue };
                 let dev = VIRTIO_BLK_DEV + n as u8;
                 let io_base = Arc::new(AtomicU32::new(0));
-                pci.add(dev, 0, virtio::blk_pci_function(io_base.clone()));
+                let (base, mmio) = e1000::bar_address();
+                let bars = virtio::Bars {
+                    io: io_base.clone(),
+                    mmio,
+                };
                 let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), dev, 0);
+                let (f, irq) = virtio::blk_pci_function(bars, irq, apic_sink.clone());
+                pci.add(dev, 0, f);
                 let blk = VirtioBlk::new(mem.clone(), irq, disk, &format!("CBVD{n}"));
+                mmio_views.push(MmioRange {
+                    base,
+                    size: virtio::MMIO_SIZE as u64,
+                    dev: Box::new(blk.mmio()),
+                });
                 let id = bus.add(Box::new(blk));
                 bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
             }
@@ -1068,6 +1094,7 @@ impl Machine {
                 chipset: chipset.clone(),
                 vga: vga.clone(),
                 mmio,
+                mmio_views,
                 mmio_warned: 0,
             })),
             flags,

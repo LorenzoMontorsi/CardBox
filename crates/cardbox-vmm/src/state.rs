@@ -72,6 +72,11 @@ impl<'a> StateReader<'a> {
         }
     }
 
+    /// Everything was read: a state saved before fields were added.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     pub fn get<T: DeserializeOwned>(&mut self) -> Result<T> {
         let (v, rest) = postcard::take_from_bytes(self.data)
             .map_err(|e| VmmError::State(format!("corrupt device state: {e}")))?;

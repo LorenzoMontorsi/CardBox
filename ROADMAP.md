@@ -95,8 +95,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 16. ✅ Tabelle SMBIOS (marca, modello, UUID, processori e memoria) con BIOS e UEFI; interfaccia
    di presenza fisica del TPM (`_DSM`), senza cui Windows 11 segnava errori nel registro
 17. ✅ Barra della finestra VM con icone e menu, a scomparsa a schermo intero
-18. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- virtio moderno (1.0, MSI-X), multiqueue, virtio-gpu (risoluzione che segue la finestra)
+18. ✅ virtio 1.0 con MSI-X ed EVENT_IDX accanto all'interfaccia legacy (dispositivi "transitional")
+19. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+- virtio: più code per dispositivo, virtio-gpu (risoluzione che segue la finestra)
 - CD "CardBox Guest Additions": driver virtio-win già firmati (verificare licenza e firma con
   Secure Boot attivo) e un programma in modalità utente per appunti e cartelle condivise.
   Mai driver non firmati né la modalità test di Windows, nel guest e sull'host

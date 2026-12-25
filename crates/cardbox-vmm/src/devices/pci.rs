@@ -143,6 +143,8 @@ pub struct PciFunction {
     mem_bars: Vec<MemBar>,
     /// 16-bit registers the device model reads: (config offset, copy).
     mirrors: Vec<(usize, Arc<AtomicU32>)>,
+    /// Where the link to the next capability goes, and the capability.
+    capabilities: (usize, usize),
 }
 
 impl PciFunction {
@@ -153,6 +155,7 @@ impl PciFunction {
             io_bars: Vec::new(),
             mem_bars: Vec::new(),
             mirrors: Vec::new(),
+            capabilities: (0x34, 0x40),
         };
         f.set16(0x00, vendor);
         f.set16(0x02, device);
@@ -210,6 +213,25 @@ impl PciFunction {
             last: None,
         });
         self.update_bars();
+    }
+
+    /// Adds a capability after those there are: its ID and what follows the
+    /// link, read-only. Returns its offset.
+    pub fn add_capability(&mut self, id: u8, data: &[u8]) -> usize {
+        let (link, at) = self.capabilities;
+        let end = (at + 2 + data.len()).next_multiple_of(4);
+        self.capabilities = (at + 1, end);
+        self.config[link] = at as u8;
+        self.config[at] = id;
+        self.config[at + 2..at + 2 + data.len()].copy_from_slice(data);
+        self.wmask[at..end].fill(0);
+        self.config[0x06] |= 0x10; // status: capability list
+        at
+    }
+
+    /// Lets the guest change the bits `mask` of the byte at `off`.
+    pub fn allow_writes(&mut self, off: usize, mask: u8) {
+        self.wmask[off] = mask;
     }
 
     /// Keeps `copy` equal to the 16-bit register at `off`.
