@@ -18,6 +18,7 @@ use crate::devices::fwcfg;
 use crate::devices::i8042::I8042;
 use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
+use crate::devices::monitor::{self, VgaRegisters};
 use crate::devices::pci::{self, PciBus, PciIrq};
 use crate::devices::serial::{COM1, Serial};
 use crate::devices::tpm::{self, Tpm, TpmCrb};
@@ -34,7 +35,8 @@ use crate::state::{StateIn, StateOut, StateReader, StateWriter};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, LiveDisk, LiveDisks, SECTOR_SIZE, open_disk};
 use cardbox_core::{
-    Accel, BootDevice, Firmware, NetAttachment, NicModel, StorageController, VmConfig, VmManager,
+    Accel, BootDevice, Firmware, NetAttachment, NicModel, Resolution, StorageController, VmConfig,
+    VmManager,
 };
 use std::collections::VecDeque;
 use std::io::Write;
@@ -803,6 +805,7 @@ impl Machine {
             pci.add(1, 3, pci::piix4_pm(PM_BASE));
         }
         let fb_mem = mem.clone();
+        let (monitor_base, monitor_bar) = e1000::bar_address();
         pci.add(
             2,
             0,
@@ -811,6 +814,7 @@ impl Machine {
                 Arc::new(move |gpa| {
                     fb_mem.relocate(vram, gpa);
                 }),
+                monitor_bar,
             ),
         );
         let uhci_base = Arc::new(AtomicU32::new(0));
@@ -946,6 +950,14 @@ impl Machine {
                 dev: Box::new(TpmCrb::new(tpm)),
             });
         }
+        mmio.push(MmioRange {
+            base: monitor_base,
+            size: monitor::SIZE as u64,
+            dev: Box::new(VgaRegisters::new(
+                vga.clone(),
+                cfg.display.resolution.unwrap_or(Resolution::DEFAULT),
+            )),
+        });
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
         let id = bus.add(Box::new(uhci));

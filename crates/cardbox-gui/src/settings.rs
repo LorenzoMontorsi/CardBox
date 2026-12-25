@@ -7,13 +7,26 @@ use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, DiskAttachment, Firmware, NetAdapter, NetAttachment, NicModel, PortForward,
-    Protocol, SerialMode, StorageController, VmConfig, VmManager,
+    Protocol, Resolution, SerialMode, StorageController, VmConfig, VmManager,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, StandardListViewItem, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
 
 /// Video memory choices of the page, in MB.
 const VRAM_CHOICES: [u32; 7] = [4, 8, 16, 32, 64, 128, 256];
+/// Resolutions offered (the first entry of the list is "automatic").
+const RESOLUTIONS: [(u16, u16); 10] = [
+    (1024, 768),
+    (1280, 720),
+    (1280, 800),
+    (1440, 900),
+    (1600, 900),
+    (1680, 1050),
+    (1920, 1080),
+    (1920, 1200),
+    (2560, 1440),
+    (3840, 2160),
+];
 /// Devices the BIOS can boot from (no floppy controller).
 const BOOT_DEVICES: [BootDevice; 2] = [BootDevice::Cdrom, BootDevice::Disk];
 
@@ -123,6 +136,18 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
         .position(|&v| v >= c.display.vram_mb)
         .unwrap_or(VRAM_CHOICES.len() - 1);
     s.set_vram_index(vram as i32);
+    let mut resolutions = vec![format!("Automatica ({})", Resolution::DEFAULT)];
+    resolutions.extend(RESOLUTIONS.iter().map(|(w, h)| format!("{w}x{h}")));
+    let chosen = c.display.resolution.map(|r| r.to_string());
+    let index = chosen.map_or(0, |r| {
+        resolutions.iter().position(|x| *x == r).unwrap_or_else(|| {
+            resolutions.push(r); // set from the command line
+            resolutions.len() - 1
+        })
+    });
+    let list: Vec<slint::SharedString> = resolutions.iter().map(Into::into).collect();
+    s.set_resolutions(slint::ModelRc::new(slint::VecModel::from(list)));
+    s.set_resolution_index(index as i32);
     s.set_usb_tablet(c.usb_tablet);
     s.set_storage_controller(match c.storage {
         StorageController::Ide => 0,
@@ -391,6 +416,11 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     c.tpm = s.get_tpm() && c.firmware != Firmware::Direct;
     c.display.vram_mb =
         VRAM_CHOICES[(s.get_vram_index().max(0) as usize).min(VRAM_CHOICES.len() - 1)];
+    let index = s.get_resolution_index().max(0) as usize;
+    c.display.resolution = s
+        .get_resolutions()
+        .row_data(index)
+        .and_then(|r| r.parse().ok());
     c.usb_tablet = s.get_usb_tablet();
     c.storage = match s.get_storage_controller() {
         1 => StorageController::Sata,

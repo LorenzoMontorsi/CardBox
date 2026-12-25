@@ -45,6 +45,8 @@ export global Settings {
     in property <[BootItem]> boot;
     // Display
     in-out property <int> vram-index: 2;
+    in property <[string]> resolutions;
+    in-out property <int> resolution-index;
     // Storage
     in-out property <int> storage-controller;
     in property <[DiskSlot]> slots;
@@ -324,8 +326,18 @@ export component SettingsPanel inherits Rectangle {
                                     selected => { Settings.changed(); }
                                 }
                             }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Risoluzione"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: Settings.resolutions;
+                                    current-index <=> Settings.resolution-index;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
                             Hint {
-                                text: "16 MB bastano fino a 1920×1080 a 32 bit; serve di più solo per risoluzioni maggiori.";
+                                text: "Con la risoluzione del tuo schermo l'immagine resta nitida anche a finestra massimizzata. 16 MB bastano fino a 2560×1440, per 3840×2160 ne servono 32.";
                             }
                         }
                     }

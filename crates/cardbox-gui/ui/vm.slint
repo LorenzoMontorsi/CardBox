@@ -35,11 +35,15 @@ export component VmWindow inherits Window {
     min-width: 400px;
     min-height: 300px;
     forward-focus: fs;
+    // The right Ctrl key is held: with F it toggles the full screen.
+    property <bool> host-key;
 
     VerticalLayout {
-        HorizontalLayout {
+        if !root.full-screen: HorizontalLayout {
             padding: 4px;
             spacing: 6px;
+            vertical-stretch: 0;
+            height: 40px;
             Button {
                 text: "Arresta";
                 enabled: root.running;
@@ -65,6 +69,13 @@ export component VmWindow inherits Window {
             }
             Rectangle { }
             Button {
+                text: "Schermo intero";
+                clicked => {
+                    root.full-screen = true;
+                    fs.focus();
+                }
+            }
+            Button {
                 text: "Snapshot";
                 enabled: root.running && !root.busy;
                 clicked => {
@@ -82,11 +93,21 @@ export component VmWindow inherits Window {
         }
 
         fs := FocusScope {
+            vertical-stretch: 1;
             key-pressed(event) => {
+                if event.text == Key.ControlR {
+                    root.host-key = true;
+                } else if root.host-key && (event.text == "f" || event.text == "F") {
+                    root.full-screen = !root.full-screen;
+                    return accept;
+                }
                 root.key(event.text, true);
                 accept
             }
             key-released(event) => {
+                if event.text == Key.ControlR {
+                    root.host-key = false;
+                }
                 root.key(event.text, false);
                 accept
             }
@@ -116,7 +137,7 @@ export component VmWindow inherits Window {
                     height: parent.height;
                     source: root.screen;
                     image-fit: contain;
-                    image-rendering: pixelated;
+                    image-rendering: smooth;
                 }
                 if root.message != "": Text {
                     text: root.message;
@@ -130,7 +151,7 @@ export component VmWindow inherits Window {
             }
         }
 
-        Rectangle {
+        if !root.full-screen: Rectangle {
             height: 24px;
             background: #2a2a30;
             Text {

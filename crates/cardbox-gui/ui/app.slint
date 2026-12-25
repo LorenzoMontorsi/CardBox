@@ -21,6 +21,7 @@ export struct VmItem {
     disks: string,
     network: string,
     vram: int,
+    resolution: string,
     usb: string,
     description: string,
     folder: string,
@@ -343,6 +344,7 @@ export component AppWindow inherits Window {
                                 GroupBox {
                                     title: "Schermo";
                                     InfoRow { label: "Memoria video"; value: root.current.vram + " MB (VGA Bochs/QEMU, VBE)"; }
+                                    InfoRow { label: "Risoluzione"; value: root.current.resolution; }
                                 }
                                 GroupBox {
                                     title: "Archiviazione (controller IDE)";

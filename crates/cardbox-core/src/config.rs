@@ -288,16 +288,75 @@ fn default_network() -> Vec<NetAdapter> {
     vec![NetAdapter::new_nat()]
 }
 
+/// Pixels of a screen, written `1920x1080`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Resolution {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Resolution {
+    /// The native resolution of the monitor unless configured.
+    pub const DEFAULT: Resolution = Resolution {
+        width: 1280,
+        height: 800,
+    };
+}
+
+impl std::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+impl std::str::FromStr for Resolution {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("`{s}` is not a resolution such as 1920x1080");
+        let (w, h) = s.split_once(['x', 'X']).ok_or_else(bad)?;
+        let (width, height) = (w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?);
+        if !(640..=3840).contains(&width) || !(480..=2160).contains(&height) || width % 8 != 0 {
+            return Err(format!(
+                "{s}: the resolution goes from 640x480 to 3840x2160, with a width multiple of 8"
+            ));
+        }
+        Ok(Resolution { width, height })
+    }
+}
+
+impl TryFrom<String> for Resolution {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<Resolution> for String {
+    fn from(r: Resolution) -> String {
+        r.to_string()
+    }
+}
+
 /// Video card settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayConfig {
     /// Video memory in MB (VBE modes need width x height x 4 bytes).
     pub vram_mb: u32,
+    /// Native resolution of the monitor, which UEFI and most systems pick
+    /// by themselves; None: [`Resolution::DEFAULT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Resolution>,
 }
 
 impl Default for DisplayConfig {
     fn default() -> Self {
-        DisplayConfig { vram_mb: 16 }
+        DisplayConfig {
+            vram_mb: 16,
+            resolution: None,
+        }
     }
 }
 
@@ -463,6 +522,15 @@ impl VmConfig {
                 Self::MAX_VRAM_MB
             )));
         }
+        if let Some(r) = self.display.resolution {
+            let needed = r.width as u32 * r.height as u32 * 4;
+            if needed > self.display.vram_mb << 20 {
+                return Err(crate::Error::Invalid(format!(
+                    "a resolution of {r} needs {} MB of video memory",
+                    needed.div_ceil(1 << 20).next_power_of_two()
+                )));
+            }
+        }
         if self.network.len() > NetAdapter::MAX {
             return Err(crate::Error::Invalid(format!(
                 "at most {} network adapters",
@@ -512,6 +580,14 @@ mod tests {
         assert_eq!(cfg.network.len(), 1);
         assert!(cfg.network[0].mac_bytes().is_some());
         assert_eq!(cfg.display.vram_mb, 16);
+        assert_eq!(cfg.display.resolution, None);
+        assert_eq!(
+            "1920x1080".parse::<Resolution>().unwrap().to_string(),
+            "1920x1080"
+        );
+        for bad in ["1920", "1366x768", "100x100", "8000x4000"] {
+            assert!(bad.parse::<Resolution>().is_err(), "{bad}");
+        }
         assert!(cfg.usb_tablet);
         assert_eq!(cfg.boot_order, vec![BootDevice::Cdrom, BootDevice::Disk]);
         cfg.validate().unwrap();

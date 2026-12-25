@@ -44,7 +44,11 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - Local APIC (emulato da WHP/KVM) e IOAPIC; ACPI con tabelle generate, PM timer, pulsante di accensione e spegnimento S5
 - Scheda video **VGA standard Bochs/QEMU** (PCI 1234:1111): modo testo, VGA planare a 16 colori
   (12h e simili), 256 colori (13h e "mode X") e modi **VBE** fino a 32 bpp con framebuffer lineare da 16 MiB sul BAR0 (driver `bochs-drm` su Linux,
-  VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`
+  VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`, che ridimensiona l'immagine
+  senza sgranarla e va a schermo intero (Ctrl destro + F)
+- **Risoluzione del monitor** a scelta per macchina, fino a 3840×2160 (EDID): con quella del proprio
+  schermo l'immagine resta nitida anche a schermo intero. La seguono il firmware UEFI, e con lui i
+  sistemi che ne usano lo schermo, e Linux; con il BIOS gli altri sistemi la scelgono dalle loro impostazioni
 - **USB UHCI** (PIIX3) con un **tablet USB HID**: il puntatore dell'host si muove nel guest senza
   doverlo catturare; in assenza di driver USB si usa il mouse PS/2
 - Fino a 4 schede di rete **Intel PRO/1000 MT (82540EM, e1000)** con offload dei checksum e TSO,
@@ -113,7 +117,8 @@ cardbox info Ubuntu
 cardbox modify Ubuntu --memory 4096 --accel interp --serial file:com1.log
 cardbox modify Ubuntu --firmware uefi            # auto (BIOS) | bios | uefi | uefi32 | direct
 cardbox modify Ubuntu --secure-boot on --tpm on
-cardbox modify Ubuntu --vram 32 --usb-tablet off --boot disk,cdrom
+cardbox modify Ubuntu --vram 32 --resolution 3840x2160  # o auto (1280x800)
+cardbox modify Ubuntu --usb-tablet off --boot disk,cdrom
 cardbox modify Ubuntu --storage sata              # ide | sata (AHCI) | virtio
 cardbox nic Ubuntu --adapter 1 --model virtio     # e1000 | virtio
 cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22

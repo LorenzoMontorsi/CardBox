@@ -8,8 +8,8 @@ pub mod manager;
 
 pub use config::{
     Accel, BootDevice, DiskAttachment, DisplayConfig, Firmware, NetAdapter, NetAttachment,
-    NicModel, PortForward, Protocol, SerialMode, SnapshotInfo, StorageController, VmConfig,
-    valid_network_name,
+    NicModel, PortForward, Protocol, Resolution, SerialMode, SnapshotInfo, StorageController,
+    VmConfig, valid_network_name,
 };
 pub use error::{Error, Result};
 pub use manager::{VmLock, VmManager};

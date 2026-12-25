@@ -89,6 +89,9 @@ enum Command {
         /// Video memory in MB (1-256).
         #[arg(long)]
         vram: Option<u32>,
+        /// Resolution of the monitor, such as 1920x1080, or auto.
+        #[arg(long)]
+        resolution: Option<String>,
         /// USB tablet (absolute pointer): on or off.
         #[arg(long, value_parser = parse_on_off)]
         usb_tablet: Option<bool>,
@@ -324,6 +327,10 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
     println!("Secure Boot:   {}", on_off(cfg.secure_boot));
     println!("TPM 2.0:       {}", on_off(cfg.tpm));
     println!("Video memory:  {} MB", cfg.display.vram_mb);
+    match cfg.display.resolution {
+        Some(r) => println!("Resolution:    {r}"),
+        None => println!("Resolution:    auto"),
+    }
     println!("USB tablet:    {}", on_off(cfg.usb_tablet));
     println!(
         "Boot order:    {}",
@@ -566,6 +573,7 @@ fn run(cli: Cli) -> Result<i32> {
             description,
             serial,
             vram,
+            resolution,
             usb_tablet,
             boot,
             storage,
@@ -603,6 +611,12 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = vram {
                 cfg.display.vram_mb = v;
+            }
+            if let Some(v) = resolution {
+                cfg.display.resolution = match v.as_str() {
+                    "auto" => None,
+                    v => Some(v.parse().map_err(anyhow::Error::msg)?),
+                };
             }
             if let Some(v) = usb_tablet {
                 cfg.usb_tablet = v;

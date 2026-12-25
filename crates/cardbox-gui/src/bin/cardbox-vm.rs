@@ -690,7 +690,7 @@ fn main() -> Result<()> {
                 } else if c.backend.is_empty() {
                     String::new()
                 } else {
-                    format!("Backend: {}   ·   Firmware: {}   ·   Clic sullo schermo per la tastiera", c.backend, c.firmware)
+                    format!("Backend: {}   ·   Firmware: {}   ·   Clic sullo schermo per la tastiera   ·   Ctrl destro + F: schermo intero", c.backend, c.firmware)
                 };
                 (c.display.clone(), c.finished.clone(), status)
             };

@@ -18,6 +18,7 @@ pub mod i8042;
 pub mod ioapic;
 pub mod keymap;
 pub mod misc;
+pub mod monitor;
 pub mod pci;
 pub mod pic;
 pub mod pit;

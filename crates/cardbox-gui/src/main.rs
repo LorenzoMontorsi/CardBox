@@ -203,6 +203,11 @@ impl State {
             disks: disks.into(),
             network: network.into(),
             vram: cfg.display.vram_mb as i32,
+            resolution: match cfg.display.resolution {
+                Some(r) => r.to_string(),
+                None => format!("Automatica ({})", cardbox_core::Resolution::DEFAULT),
+            }
+            .into(),
             usb: if cfg.usb_tablet {
                 "tablet USB"
             } else {

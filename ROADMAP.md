@@ -84,9 +84,13 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 11. ✅ Secure Boot e TPM 2.0 per macchina, UEFI a 32 bit: OVMF compilato da edk2, chiavi
    aggiunte e tolte senza perdere le voci di avvio, TPM in Rust puro (`cardbox-tpm`)
    provato con tpm2-tools
-12. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+12. ✅ Risoluzione del monitor per macchina (EDID nel BAR2 della scheda video), immagine
+   ridimensionata senza sgranare, schermo intero
+13. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio moderno (1.0, MSI-X), multiqueue, audio
 - Prova di un'installazione di Windows 11
+- Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
+  e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
 - HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)
 - SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
 
