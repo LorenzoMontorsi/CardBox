@@ -178,7 +178,7 @@ naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
 Anche Windows 10 a 32 bit (BIOS) e Windows 11 (UEFI, Secure Boot e TPM 2.0) si
 installano da zero e funzionano, con i soli driver già presenti in Windows.
-Prossimi passi: virtio moderno e strumenti per il sistema ospite.
+Prossimi passi: virtio-gpu e strumenti per il sistema ospite.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

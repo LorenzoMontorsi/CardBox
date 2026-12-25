@@ -98,8 +98,8 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 18. ✅ virtio 1.0 con MSI-X ed EVENT_IDX accanto all'interfaccia legacy (dispositivi "transitional")
 19. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio: più code per dispositivo, virtio-gpu (risoluzione che segue la finestra)
-- CD "CardBox Guest Additions": driver virtio-win già firmati (verificare licenza e firma con
-  Secure Boot attivo) e un programma in modalità utente per appunti e cartelle condivise.
+- CD "CardBox Guest Additions": driver virtio-win già firmati da Microsoft (licenza BSD, rete
+  provata in Windows 11 con Secure Boot) e un programma in modalità utente per appunti e cartelle condivise.
   Mai driver non firmati né la modalità test di Windows, nel guest e sull'host
 - Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
   e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
