@@ -787,6 +787,7 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
         || nics(old) != nics(new)
         || old.display != new.display
         || old.usb_tablet != new.usb_tablet
+        || old.audio != new.audio
 }
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../host_audio.rs"]
+mod host_audio;
 #[path = "../physical_keys.rs"]
 mod physical_keys;
 
@@ -120,9 +122,11 @@ fn machine_thread(
     let result = (|| -> Result<String> {
         let mut cfg = manager.get(&name)?;
         let _lock = manager.lock(&cfg.name)?;
+        let audio = host_audio::start();
         loop {
             let mut opts = MachineOptions::new(Box::new(std::io::stdout()));
             opts.serial_in = input.clone();
+            opts.audio = audio.clone();
             if let Some(p) = &args_log {
                 opts.firmware_log = Some(Box::new(
                     std::fs::OpenOptions::new()

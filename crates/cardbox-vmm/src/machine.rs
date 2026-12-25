@@ -1,6 +1,7 @@
 //! A virtual PC: RAM, firmware, chipset, devices and one vCPU.
 
 use crate::acpi::{self, AcpiConfig};
+use crate::audio::AudioPipes;
 use crate::backend::{CpuExit, IoHandler, Kicker, Vcpu, create_vcpus, hardware_backend_status};
 use crate::cpu::{BootState, Registers};
 use crate::devices::acpi_pm::{AcpiPm, PM_BASE, PM_LEN};
@@ -15,6 +16,7 @@ use crate::devices::debug_exit::{self, DebugExit};
 use crate::devices::e1000::{self, E1000};
 use crate::devices::flash::Flash;
 use crate::devices::fwcfg;
+use crate::devices::hda::{self, Hda};
 use crate::devices::i8042::I8042;
 use crate::devices::ioapic::{IOAPIC_BASE, IOAPIC_SIZE};
 use crate::devices::misc::{DebugCon, Ignore, SystemControlA};
@@ -69,6 +71,8 @@ pub struct MachineOptions {
     /// folder can meet. Default: `<home>/.intnet` for registered
     /// machines, else a folder in the temporary directory.
     pub intnet_dir: Option<std::path::PathBuf>,
+    /// The other end of the sound card, for whoever plays the sound.
+    pub audio: Arc<AudioPipes>,
 }
 
 impl MachineOptions {
@@ -82,6 +86,7 @@ impl MachineOptions {
             serial_in: Default::default(),
             firmware_log: None,
             intnet_dir: None,
+            audio: Default::default(),
         }
     }
 
@@ -592,6 +597,8 @@ fn uefi_boot_order(cfg: &VmConfig, disks: &[u8], cdrom: bool) -> Vec<String> {
 
 /// PCI slot of the AHCI controller and of the first virtio-blk disk.
 const AHCI_DEV: u8 = 7;
+/// PCI slot of the sound card.
+const HDA_DEV: u8 = 11;
 const VIRTIO_BLK_DEV: u8 = 8;
 
 /// Disk slots 0, 1 and 3 are virtio-blk devices 0, 1 and 2.
@@ -948,6 +955,21 @@ impl Machine {
         } else {
             (master, slave, cdrom, secondary_slave)
         };
+        if cfg.audio {
+            let (base, sink) = e1000::bar_address();
+            pci.add(HDA_DEV, 0, hda::pci_function(sink));
+            mmio.push(MmioRange {
+                base,
+                size: hda::MMIO_SIZE,
+                dev: Box::new(Hda::new(
+                    mem.clone(),
+                    PciIrq::new(pci.pirq_routing(), chipset.clone(), HDA_DEV, 0),
+                    opts.audio.clone(),
+                    cfg.audio_input,
+                    flags.paused.clone(),
+                )),
+            });
+        }
         if tpm {
             let what = opts.tpm.as_deref().unwrap_or(Path::new("TPM"));
             let tpm = Tpm::new(opts.tpm.clone())

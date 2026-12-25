@@ -90,10 +90,11 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    comandi dei dischi in parallelo ai processori, linee di interrupt PCI, sospensione e
    risveglio del controller USB, topologia dei processori AMD, orologio in ora locale
 14. ✅ Tastiera: al sistema ospite arrivano i tasti fisici, con qualsiasi layout
-15. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+15. ✅ Audio: Intel HD Audio (ICH6) con i driver già presenti nei sistemi, uscita e microfono
+   sui dispositivi dell'host (WASAPI, ALSA, Core Audio) aperti solo quando servono
+16. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - Tabelle SMBIOS (marca, modello, socket dei processori) anche con UEFI
 - TPM: comando 0x171 chiesto da Windows 11 (evento 15 nel registro di sistema, senza effetti visti)
-- Audio: Intel HD Audio, con i driver già presenti nei sistemi
 - virtio moderno (1.0, MSI-X), multiqueue, virtio-gpu (risoluzione che segue la finestra)
 - CD "CardBox Guest Additions": driver virtio-win già firmati (verificare licenza e firma con
   Secure Boot attivo) e un programma in modalità utente per appunti e cartelle condivise.

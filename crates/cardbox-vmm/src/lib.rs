@@ -14,6 +14,7 @@
 //! from the reset vector and boots from disk or CD-ROM.
 
 pub mod acpi;
+pub mod audio;
 pub mod backend;
 pub mod cpu;
 pub mod demo;

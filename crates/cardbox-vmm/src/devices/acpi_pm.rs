@@ -62,6 +62,11 @@ impl AcpiPm {
         let mut r = self.regs.lock().unwrap();
         r.status |= PWRBTN;
         let enabled = r.enable & PWRBTN != 0;
+        log::debug!(
+            "power button: status {:#x}, enable {:#x}",
+            r.status,
+            r.enable
+        );
         self.update_sci(&r);
         enabled
     }

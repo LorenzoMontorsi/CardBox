@@ -13,6 +13,7 @@
 //! |        | or virtio-net                  | 1AF4:1000 |
 //! | 07.0   | ICH9 AHCI (SATA machines only) | 8086:2922 |
 //! | 08-0A  | virtio-blk disks (virtio only) | 1AF4:1001 |
+//! | 0B.0   | ICH6 HD Audio (if enabled)     | 8086:2668 |
 //!
 //! The IDE function runs in compatibility mode: the channels stay at
 //! 0x1F0/0x170 with IRQ 14/15 (emulated by `ata`); BAR4 holds the

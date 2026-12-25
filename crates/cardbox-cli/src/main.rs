@@ -95,6 +95,12 @@ enum Command {
         /// USB tablet (absolute pointer): on or off.
         #[arg(long, value_parser = parse_on_off)]
         usb_tablet: Option<bool>,
+        /// Sound card (Intel HD Audio): on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        audio: Option<bool>,
+        /// Let the guest listen to the microphone: on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        microphone: Option<bool>,
         /// Hardware clock: auto (local time for Windows), utc or local.
         #[arg(long)]
         clock: Option<String>,
@@ -335,6 +341,8 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
         None => println!("Resolution:    auto"),
     }
     println!("USB tablet:    {}", on_off(cfg.usb_tablet));
+    println!("Audio:         {}", on_off(cfg.audio));
+    println!("Microphone:    {}", on_off(cfg.audio && cfg.audio_input));
     println!(
         "Clock:         {}{}",
         if cfg.local_clock() {
@@ -591,6 +599,8 @@ fn run(cli: Cli) -> Result<i32> {
             vram,
             resolution,
             usb_tablet,
+            audio,
+            microphone,
             clock,
             boot,
             storage,
@@ -637,6 +647,12 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(v) = usb_tablet {
                 cfg.usb_tablet = v;
+            }
+            if let Some(v) = audio {
+                cfg.audio = v;
+            }
+            if let Some(v) = microphone {
+                cfg.audio_input = v;
             }
             if let Some(v) = clock {
                 cfg.clock = match v.to_ascii_lowercase().as_str() {

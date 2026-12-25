@@ -433,6 +433,12 @@ pub struct VmConfig {
     /// USB tablet for an absolute pointer (the PS/2 mouse is always there).
     #[serde(default = "yes")]
     pub usb_tablet: bool,
+    /// Sound card (Intel HD Audio); machines made before it have none.
+    #[serde(default)]
+    pub audio: bool,
+    /// The guest may listen to the host's microphone.
+    #[serde(default)]
+    pub audio_input: bool,
     /// Time of the hardware clock.
     #[serde(default)]
     pub clock: ClockMode,
@@ -475,6 +481,8 @@ impl VmConfig {
             network: default_network(),
             display: DisplayConfig::default(),
             usb_tablet: true,
+            audio: true,
+            audio_input: false,
             clock: ClockMode::Auto,
             boot_order: default_boot_order(),
             description: String::new(),
@@ -615,6 +623,7 @@ mod tests {
             assert!(bad.parse::<Resolution>().is_err(), "{bad}");
         }
         assert!(cfg.usb_tablet);
+        assert!(!cfg.audio && !cfg.audio_input);
         assert!(!cfg.local_clock());
         let windows = VmConfig {
             os_type: "Windows 11".into(),

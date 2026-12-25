@@ -34,6 +34,7 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
 - Firmware a scelta per macchina: **BIOS** (SeaBIOS + SeaVGABIOS), **UEFI** a 64 o a 32 bit (OVMF,
   con le variabili in una flash CFI salvata in `nvram.fd` nella cartella della VM; richiede WHP/KVM
   e almeno 128 MB di RAM), oppure avvio diretto del settore di boot
+- **Audio** Intel HD Audio, con uscita e (se consentito) microfono dell'host
 - **Secure Boot** a scelta (UEFI), con le chiavi Microsoft che firmano Windows e le distribuzioni
   Linux. Verifica la catena di avvio, ma senza SMM non resiste a un guest già compromesso: il suo
   kernel potrebbe modificare la flash delle variabili
@@ -79,7 +80,7 @@ cargo build --release            # compila tutto
 cargo test --workspace           # test (quelli hardware vengono saltati se WHP/KVM manca)
 ```
 
-Linux: per la GUI servono `libfontconfig1-dev libxkbcommon-dev libwayland-dev`.
+Linux: per la GUI servono `libfontconfig1-dev libxkbcommon-dev libwayland-dev libasound2-dev`.
 Per KVM l'utente deve poter accedere a `/dev/kvm` (gruppo `kvm`).
 
 Windows: per l'accelerazione attiva la funzionalità facoltativa
@@ -119,6 +120,7 @@ cardbox modify Ubuntu --firmware uefi            # auto (BIOS) | bios | uefi | u
 cardbox modify Ubuntu --secure-boot on --tpm on
 cardbox modify Ubuntu --vram 32 --resolution 3840x2160  # o auto (1280x800)
 cardbox modify Ubuntu --usb-tablet off --boot disk,cdrom
+cardbox modify Ubuntu --audio on --microphone off  # scheda audio Intel HD Audio
 cardbox modify Ubuntu --clock local               # auto (ora locale per Windows) | utc | local
 cardbox modify Ubuntu --storage sata              # ide | sata (AHCI) | virtio
 cardbox nic Ubuntu --adapter 1 --model virtio     # e1000 | virtio
@@ -172,7 +174,7 @@ naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
 Anche Windows 10 a 32 bit (BIOS) e Windows 11 (UEFI, Secure Boot e TPM 2.0) si
 installano da zero e funzionano, con i soli driver già presenti in Windows.
-Prossimi passi: audio, virtio moderno e strumenti per il sistema ospite.
+Prossimi passi: virtio moderno e strumenti per il sistema ospite.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

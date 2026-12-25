@@ -14,6 +14,7 @@ pub mod debug_exit;
 pub mod e1000;
 pub mod flash;
 pub mod fwcfg;
+pub mod hda;
 pub mod i8042;
 pub mod ioapic;
 pub mod keymap;
