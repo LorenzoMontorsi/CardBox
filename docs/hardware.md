@@ -51,9 +51,11 @@ Un PC standard (i440FX/PIIX3, APIC, ACPI, VGA, USB), pensato per qualsiasi siste
   **rete interna** con nome (macchine fra loro, come la "Rete interna" di VirtualBox); **rete NAT**
   con nome (macchine fra loro *e* Internet, un indirizzo distinto a testa via DHCP, ognuna con la sua
   NAT); **solo host** (macchine fra loro e con l'host, isolate da Internet); **con ponte** (la macchina
-  sulla LAN fisica, indirizzo dal router). Interna e NAT-network girano in modalità utente senza
-  driver; solo-host e con-ponte usano sull'host una scheda di rete virtuale TAP — su Windows il driver
-  firmato `tap-windows6` di OpenVPN, installato all'occorrenza (serve l'amministratore una volta)
+  sulla LAN fisica, indirizzo dal router — solo Linux/macOS). Interna e NAT-network girano in modalità
+  utente senza driver; solo-host (tutte le piattaforme) e con-ponte (Linux/macOS) usano sull'host una
+  scheda di rete virtuale TAP — su Windows il driver firmato `tap-windows6` di OpenVPN, installato
+  all'occorrenza (serve l'amministratore una volta), dà il solo-host. Il con-ponte su Windows non è
+  disponibile (servirebbe un driver di filtro pacchetti non ridistribuibile): lì si usa NAT o solo-host
 - Controller dei dischi a scelta per macchina: **IDE PIIX3** con DMA bus-master (dischi sul canale
   primario, **CD-ROM ATAPI** sul secondario, boot El Torito) oppure **SATA AHCI** (Intel ICH9: LBA48,
   NCQ a 32 comandi, CD ATAPI, boot dal BIOS) oppure dischi paravirtualizzati **virtio-blk**

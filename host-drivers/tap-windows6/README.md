@@ -2,12 +2,15 @@
 
 Driver della scheda di rete Ethernet virtuale **TAP-Windows** del progetto
 OpenVPN, versione **9.27.0**. CardBox lo usa (solo su Windows) come presa di
-rete sull'host per le modalità **host-only** e **con ponte (bridged)**: la
-macchina scrive i suoi frame Ethernet sulla scheda TAP, che li porta all'host
-(host-only) o, messa in bridge con la scheda fisica, alla LAN (bridged).
+rete sull'host per la modalità **host-only**: la macchina scrive i suoi frame
+Ethernet sulla scheda TAP, che li porta all'host sullo stesso segmento isolato.
+
+Il **con ponte (bridged)** su Windows non è offerto: servirebbe un driver di
+filtro pacchetti non ridistribuibile o da firmare noi. È una funzione di
+Linux/macOS; su Windows si usa NAT o solo-host.
 
 Non è una VPN e non c'entra il programma OpenVPN: è solo il driver della
-scheda virtuale, installato all'occorrenza al primo uso di queste reti.
+scheda virtuale, installato all'occorrenza al primo uso del solo-host.
 
 | File | Ruolo |
 |------|-------|

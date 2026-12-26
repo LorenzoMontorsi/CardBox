@@ -10,15 +10,18 @@
 //!   [NAT network](super::natnet) does, but there is no NAT to the outside:
 //!   the guest reaches only the host and its peers.
 //!
-//! * **bridged** joins the host's TAP adapter to a Windows bridge with the
-//!   physical card, so the guest sits on the real local network and gets its
-//!   address from the network's own DHCP.
+//! * **bridged** joins the host's TAP device to a bridge with the physical
+//!   card, so the guest sits on the real local network and gets its address
+//!   from the network's own DHCP. This is a Linux and macOS feature: on
+//!   Windows a true bridge needs a packet-filter driver we cannot ship, so
+//!   bridged is refused there (NAT and host-only cover the Windows cases).
 //!
-//! The host end is a TAP adapter (see [`tap_windows`](super::tap_windows) on
-//! Windows). One machine per network becomes the *uplink*: it opens the
-//! adapter and bridges it to the bus, so every machine on the bus reaches the
-//! host through it. The others are bus-only. Bringing the adapter up needs
-//! administrator rights once, so only the first machine on the network asks.
+//! The host end is a TAP device (see [`tap_windows`](super::tap_windows) on
+//! Windows; `/dev/net/tun` on Linux and `feth` on macOS). One machine per
+//! network becomes the *uplink*: it opens the device and bridges it to the
+//! bus, so every machine on the bus reaches the host through it. The others
+//! are bus-only. Bringing the device up needs administrator rights once, so
+//! only the first machine on the network asks.
 
 use super::nat::Deliver;
 use super::{BROADCAST_MAC, ETH_IPV4, PROTO_UDP, dhcp, ethernet, parse_ipv4};
@@ -209,11 +212,6 @@ impl Uplink {
 impl Drop for Uplink {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.lock);
-        #[cfg(windows)]
-        if self.kind == Kind::Bridged {
-            // Put the host's network back the way it was.
-            super::tap_windows::destroy_bridge();
-        }
         let _ = self.kind;
     }
 }
@@ -274,16 +272,16 @@ fn bring_up(
     kind: Kind,
     host_ip: Ipv4Addr,
 ) -> io::Result<std::sync::Arc<super::tap_windows::Tap>> {
-    use super::tap_windows::{self, Mode, Tap};
+    use super::tap_windows::{self, Tap};
     use std::sync::Arc;
-    let mode = match kind {
-        Kind::HostOnly => Mode::HostOnly {
-            ip: host_ip,
-            prefix: 24,
-        },
-        Kind::Bridged => Mode::Bridged,
-    };
-    let adapter = tap_windows::ensure(&mode)?;
+    if kind == Kind::Bridged {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bridged networking is available on Linux and macOS, not on Windows; \
+             use NAT or host-only here",
+        ));
+    }
+    let adapter = tap_windows::ensure(host_ip, 24)?;
     let tap = Arc::new(Tap::open(&adapter.guid)?);
 
     // The adapter is just another participant on the bus: frames it reads from

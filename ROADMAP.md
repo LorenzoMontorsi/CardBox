@@ -107,8 +107,11 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 23. ✅ Cartelle condivise (virtio-fs, con un server FUSE proprio) e Setup grafico delle Guest
    Additions per Windows e Linux, un solo file senza runtime da installare
 24. ✅ Rete NAT con nome: le macchine si vedono tra loro *e* vanno su Internet, un indirizzo a testa
-25. 🔧 Solo-host e con-ponte: scheda di rete virtuale TAP sull'host (su Windows il driver firmato
-   `tap-windows6` di OpenVPN, impacchettato e installato all'occorrenza; Linux/macOS ancora da fare)
+25. 🔧 Solo-host (tutte le piattaforme) e con-ponte (solo Linux/macOS): scheda di rete virtuale TAP
+   sull'host. Su Windows il driver firmato `tap-windows6` di OpenVPN, impacchettato e installato
+   all'occorrenza, dà il solo-host; il con-ponte su Windows non c'è (servirebbe un driver di filtro
+   pacchetti non ridistribuibile o da firmare noi), quindi lì si usa NAT o solo-host. Il con-ponte
+   su Linux (`/dev/net/tun`) e macOS (`feth`) è ancora da fare.
 - virtio: più code per dispositivo
 - Guest Additions: Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
   nel guest e sull'host

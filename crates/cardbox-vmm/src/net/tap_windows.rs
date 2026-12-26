@@ -1,14 +1,16 @@
-//! The host's TAP network adapter on Windows, for host-only and bridged
-//! networking.
+//! The host's TAP network adapter on Windows, for host-only networking.
 //!
 //! CardBox bundles OpenVPN's `tap-windows6` driver (a virtual Ethernet
-//! adapter, signed by Microsoft; not a VPN). The first time a host-only or
-//! bridged network is used, the driver is installed and one adapter named
-//! `CardBox` is created, which needs administrator rights once (a UAC prompt).
-//! After that CardBox reads and writes raw Ethernet frames on the adapter
-//! through its device handle, so the guest sits on the same segment as the
-//! host (host-only) or, with the adapter joined to a Windows bridge with the
-//! physical card, the local network (bridged).
+//! adapter, signed by Microsoft; not a VPN). The first time a host-only
+//! network is used, the driver is installed and one adapter named `CardBox` is
+//! created, which needs administrator rights once (a UAC prompt). After that
+//! CardBox reads and writes raw Ethernet frames on the adapter through its
+//! device handle, so the guest sits on the same isolated segment as the host.
+//!
+//! Bridged networking (the guest on the real local network) is *not* offered
+//! on Windows: a true layer-2 bridge there needs a packet-filter driver that
+//! is either not free to redistribute or would have to be signed and shipped
+//! by us. It is a Linux and macOS feature instead (see [`hostnet`](super::hostnet)).
 //!
 //! Nothing here is a driver of ours: the bytes under `host-drivers/` are the
 //! signed files from the official OpenVPN release, installed with Microsoft's
@@ -73,16 +75,6 @@ mod driver {
     pub const CAT: &[u8] = file!("tap0901.cat");
     pub const INF: &[u8] = file!("OemVista.inf");
     pub const DEVCON: &[u8] = file!("devcon.exe");
-}
-
-/// How the TAP adapter is attached to the host.
-pub enum Mode {
-    /// An isolated host IP on the adapter; the guest reaches only the host and
-    /// its peers.
-    HostOnly { ip: Ipv4Addr, prefix: u8 },
-    /// The adapter joined to a Windows bridge with the physical card, so the
-    /// guest sits on the local network.
-    Bridged,
 }
 
 /// A configured TAP adapter.
@@ -192,24 +184,22 @@ fn find_adapter() -> Option<Found> {
 }
 
 /// Ensures the `CardBox` TAP adapter exists, installing the driver the first
-/// time, and configures it for `mode`. Returns the adapter.
+/// time, and gives it the host-only address `ip/prefix`. Returns the adapter.
 ///
-/// When the adapter is already set up for `mode` (host-only with the right
-/// address), this needs no administrator rights: it only reads the adapter.
-/// The one-time install and the configuration do need them (a UAC prompt).
-pub fn ensure(mode: &Mode) -> io::Result<Adapter> {
+/// When the adapter already carries that address this needs no administrator
+/// rights: it only reads the adapter. The one-time install and the
+/// configuration do need them (a UAC prompt).
+pub fn ensure(ip: Ipv4Addr, prefix: u8) -> io::Result<Adapter> {
     // Fast path: host-only is ready as soon as the adapter carries its address,
     // which a plain user can check and use without elevation.
-    if let Mode::HostOnly { ip, .. } = mode {
-        if let Some(f) = find_adapter() {
-            if f.ipv4.contains(ip) {
-                log::info!("TAP adapter '{}' already set for host-only ({ip})", f.name);
-                return Ok(Adapter {
-                    guid: f.guid,
-                    name: f.name,
-                    if_index: f.if_index,
-                });
-            }
+    if let Some(f) = find_adapter() {
+        if f.ipv4.contains(&ip) {
+            log::info!("TAP adapter '{}' already set for host-only ({ip})", f.name);
+            return Ok(Adapter {
+                guid: f.guid,
+                name: f.name,
+                if_index: f.if_index,
+            });
         }
     }
     let dir = extract_driver()?;
@@ -234,25 +224,12 @@ if (-not $ad) {{
 Enable-NetAdapter -Name $name -Confirm:$false -ErrorAction SilentlyContinue
 "#
     );
-    let configure = match mode {
-        Mode::HostOnly { ip, prefix } => format!(
-            r#"cmd /c 'netsh bridge destroy >nul 2>nul'
-Set-NetIPInterface -InterfaceAlias $name -Dhcp Disabled -ErrorAction SilentlyContinue
+    let configure = format!(
+        r#"Set-NetIPInterface -InterfaceAlias $name -Dhcp Disabled -ErrorAction SilentlyContinue
 Get-NetIPAddress -InterfaceAlias $name -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
 New-NetIPAddress -InterfaceAlias $name -IPAddress '{ip}' -PrefixLength {prefix} -ErrorAction SilentlyContinue | Out-Null
 "#
-        ),
-        Mode::Bridged => String::from(
-            r#"$phys = Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } |
-    Sort-Object -Property @{Expression={ if (Get-NetRoute -InterfaceIndex $_.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue) {0} else {1} }}, ifIndex |
-    Select-Object -First 1
-if (-not $phys) { throw 'no active physical network card to bridge with' }
-$tap = Get-NetAdapter -IncludeHidden -Name $name
-cmd /c 'netsh bridge destroy >nul 2>nul'
-netsh bridge create $($phys.ifIndex) $($tap.ifIndex) | Out-Null
-"#,
-        ),
-    };
+    );
     let tail = format!(
         r#"$ad = Get-NetAdapter -IncludeHidden -Name '{ADAPTER}'
 "$($ad.InterfaceGuid)`t$($ad.Name)`t$($ad.ifIndex)" | Out-File -Encoding ASCII -NoNewline $Result
@@ -276,15 +253,6 @@ netsh bridge create $($phys.ifIndex) $($tap.ifIndex) | Out-Null
         name,
         if_index,
     })
-}
-
-/// Removes the Windows bridge CardBox may have created (bridged mode). Best
-/// effort: used when the last bridged machine stops, to restore the host's
-/// network to how it was.
-pub fn destroy_bridge() {
-    let _ = std::process::Command::new("netsh")
-        .args(["bridge", "destroy"])
-        .status();
 }
 
 fn wide(s: &str) -> Vec<u16> {

@@ -666,7 +666,7 @@ export component SettingsPanel inherits Rectangle {
                                 text: "Le macchine sulla stessa rete solo-host si vedono tra loro e con l'host (che ha un indirizzo sul segmento), ma non con Internet. Gli indirizzi arrivano via DHCP. Su Windows la prima macchina installa una scheda di rete virtuale (una volta sola, con un avviso di Windows).";
                             }
                             if Settings.adapters[net-index].attachment == 5: Hint {
-                                text: "La macchina è collegata direttamente alla rete fisica dell'host, come un computer in più sulla LAN, e prende l'indirizzo dal router. Su Windows la prima macchina crea un ponte con la scheda fisica (serve l'amministratore una volta; la rete dell'host cade per qualche secondo).";
+                                text: "La macchina è collegata direttamente alla rete fisica dell'host, come un computer in più sulla LAN, e prende l'indirizzo dal router. Disponibile su Linux e macOS (la prima macchina crea il ponte con la scheda fisica, serve l'amministratore una volta). Su Windows non è disponibile: usa NAT o solo-host.";
                             }
                             if Settings.adapters[net-index].attachment == 0 || Settings.adapters[net-index].attachment == 3: VerticalLayout {
                                 spacing: 10px;
