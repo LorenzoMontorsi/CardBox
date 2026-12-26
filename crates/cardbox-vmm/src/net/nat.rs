@@ -52,6 +52,13 @@ pub struct NatConfig {
     pub index: u8,
     pub guest_mac: [u8; 6],
     pub forwards: Vec<PortForward>,
+    /// The address DHCP hands the guest; `None` uses the network's default
+    /// (`.15`). A NAT network sets it so each machine gets a distinct one.
+    pub guest_ip: Option<Ipv4Addr>,
+    /// The two middle octets of the `10.a.b.0/24` subnet; `None` derives them
+    /// from the adapter index. A NAT network sets them from the network name,
+    /// so every machine on it shares one subnet.
+    pub subnet: Option<(u8, u8)>,
 }
 
 /// Addresses of a NAT network.
@@ -65,12 +72,16 @@ pub struct Network {
 
 impl Network {
     pub fn new(index: u8) -> Self {
-        let n = 2 + index.min(3);
+        Network::subnet(0, 2 + index.min(3))
+    }
+
+    /// A network on the `10.a.b.0/24` subnet.
+    pub fn subnet(a: u8, b: u8) -> Self {
         Network {
-            gateway: Ipv4Addr::new(10, 0, n, 2),
-            dns: Ipv4Addr::new(10, 0, n, 3),
-            guest: Ipv4Addr::new(10, 0, n, 15),
-            gateway_mac: [0x52, 0x55, 0x0A, 0x00, n, 0x02],
+            gateway: Ipv4Addr::new(10, a, b, 2),
+            dns: Ipv4Addr::new(10, a, b, 3),
+            guest: Ipv4Addr::new(10, a, b, 15),
+            gateway_mac: [0x52, 0x55, 0x0A, a, b, 0x02],
         }
     }
 
@@ -216,7 +227,13 @@ struct Nat {
 
 impl Nat {
     fn new(cfg: NatConfig, deliver: Deliver) -> Self {
-        let net = Network::new(cfg.index);
+        let mut net = match cfg.subnet {
+            Some((a, b)) => Network::subnet(a, b),
+            None => Network::new(cfg.index),
+        };
+        if let Some(ip) = cfg.guest_ip {
+            net.guest = ip;
+        }
         let mut link = IpLink::default();
         let start = Instant::now();
         let mut iface = Interface::new(
@@ -904,6 +921,8 @@ mod tests {
                     index: 0,
                     guest_mac: GUEST_MAC,
                     forwards,
+                    guest_ip: None,
+                    subnet: None,
                 },
                 rx,
                 Box::new(move |f: &[u8]| {

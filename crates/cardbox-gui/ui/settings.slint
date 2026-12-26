@@ -614,13 +614,13 @@ export component SettingsPanel inherits Rectangle {
                                 Label { text: "Connessa a"; }
                                 ComboBox {
                                     horizontal-stretch: 1;
-                                    model: ["NAT", "Non connessa", "Rete interna"];
+                                    model: ["NAT", "Non connessa", "Rete interna", "Rete NAT"];
                                     enabled: Settings.adapters[net-index].enabled;
                                     current-index: Settings.adapters[net-index].attachment;
                                     selected => { Settings.net-attachment(net-index, self.current-index); }
                                 }
                             }
-                            if Settings.adapters[net-index].attachment == 2: HorizontalLayout {
+                            if Settings.adapters[net-index].attachment == 2 || Settings.adapters[net-index].attachment == 3: HorizontalLayout {
                                 spacing: 10px;
                                 Label { text: "Nome della rete"; }
                                 LineEdit {
@@ -659,7 +659,10 @@ export component SettingsPanel inherits Rectangle {
                             if Settings.adapters[net-index].attachment == 2: Hint {
                                 text: "Le macchine collegate alla stessa rete interna si vedono tra loro e con nient'altro, nemmeno con l'host. Non c'è un server DHCP: assegna gli indirizzi a mano (es. 192.168.50.1, .2, …).";
                             }
-                            if Settings.adapters[net-index].attachment == 0: VerticalLayout {
+                            if Settings.adapters[net-index].attachment == 3: Hint {
+                                text: "Come la NAT, ma le macchine sulla stessa rete NAT si vedono anche tra loro. Ognuna raggiunge Internet attraverso l'host e ottiene un indirizzo diverso via DHCP. Nessun driver né privilegio: tutto in modalità utente.";
+                            }
+                            if Settings.adapters[net-index].attachment == 0 || Settings.adapters[net-index].attachment == 3: VerticalLayout {
                                 spacing: 10px;
                                 Text { text: "Inoltro delle porte (NAT)"; font-weight: 600; }
                                 fwd-list := StandardListView {

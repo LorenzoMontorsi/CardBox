@@ -136,7 +136,7 @@ enum Command {
         vm: String,
         #[arg(long, default_value_t = 1)]
         adapter: usize,
-        /// nat, internal, none (cable unplugged) or off (adapter disabled).
+        /// nat, natnetwork, internal, none (cable unplugged) or off (adapter disabled).
         #[arg(long)]
         attach: Option<String>,
         /// Card model: e1000 or virtio.
@@ -145,6 +145,9 @@ enum Command {
         /// Name of the internal network (implies --attach internal).
         #[arg(long)]
         intnet: Option<String>,
+        /// Name of the NAT network (implies --attach natnetwork).
+        #[arg(long)]
+        natnet: Option<String>,
         /// A MAC address, or "random".
         #[arg(long)]
         mac: Option<String>,
@@ -437,6 +440,9 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             (true, NetAttachment::Nat) => "NAT".to_string(),
             (true, NetAttachment::None) => "not connected".to_string(),
             (true, NetAttachment::Internal) => format!("internal network '{}'", n.internal_network),
+            (true, NetAttachment::NatNetwork) => {
+                format!("NAT network '{}'", n.internal_network)
+            }
         };
         println!(
             "NIC {}:         {}, {att}, MAC {}",
@@ -786,6 +792,7 @@ fn run(cli: Cli) -> Result<i32> {
             attach,
             model,
             intnet,
+            natnet,
             mac,
             forward,
             unforward,
@@ -817,8 +824,14 @@ fn run(cli: Cli) -> Result<i32> {
                     n.enabled = true;
                     n.attachment = NetAttachment::Internal;
                 }
+                Some("natnetwork") | Some("natnet") => {
+                    n.enabled = true;
+                    n.attachment = NetAttachment::NatNetwork;
+                }
                 Some("off") => n.enabled = false,
-                Some(other) => bail!("unknown attachment '{other}' (nat, internal, none, off)"),
+                Some(other) => {
+                    bail!("unknown attachment '{other}' (nat, natnetwork, internal, none, off)")
+                }
             }
             if let Some(m) = model {
                 n.model = match m.to_ascii_lowercase().as_str() {
@@ -833,6 +846,14 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 n.enabled = true;
                 n.attachment = NetAttachment::Internal;
+                n.internal_network = name;
+            }
+            if let Some(name) = natnet {
+                if !valid_network_name(&name) {
+                    bail!("invalid network name '{name}' (letters, digits, '-', '_', '.')");
+                }
+                n.enabled = true;
+                n.attachment = NetAttachment::NatNetwork;
                 n.internal_network = name;
             }
             match mac.as_deref() {

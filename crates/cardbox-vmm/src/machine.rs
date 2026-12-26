@@ -989,23 +989,34 @@ impl Machine {
                     Box::new(move |f: &[u8]| paused.load(Ordering::SeqCst) || handle.deliver(f))
                 }
             };
+            let net_dir = || {
+                opts.intnet_dir
+                    .clone()
+                    .unwrap_or_else(|| std::env::temp_dir().join("cardbox-intnet"))
+            };
             let r = match n.attachment {
                 NetAttachment::Nat => nat::spawn(
                     NatConfig {
                         index: i as u8,
                         guest_mac: mac,
                         forwards: n.port_forwards.clone(),
+                        guest_ip: None,
+                        subnet: None,
                     },
                     from_guest,
                     deliver,
                 ),
                 NetAttachment::Internal => {
-                    let dir = opts
-                        .intnet_dir
-                        .clone()
-                        .unwrap_or_else(|| std::env::temp_dir().join("cardbox-intnet"));
-                    crate::net::intnet::spawn(&dir, &n.internal_network, from_guest, deliver)
+                    crate::net::intnet::spawn(&net_dir(), &n.internal_network, from_guest, deliver)
                 }
+                NetAttachment::NatNetwork => crate::net::natnet::spawn(
+                    &net_dir(),
+                    &n.internal_network,
+                    mac,
+                    n.port_forwards.clone(),
+                    from_guest,
+                    deliver,
+                ),
                 NetAttachment::None => Ok(()),
             };
             if let Err(e) = r {

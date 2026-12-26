@@ -163,6 +163,7 @@ impl State {
                     NetAttachment::Nat => "NAT".to_string(),
                     NetAttachment::None => "non connessa".to_string(),
                     NetAttachment::Internal => format!("rete interna '{}'", n.internal_network),
+                    NetAttachment::NatNetwork => format!("rete NAT '{}'", n.internal_network),
                 };
                 let model = match n.model {
                     NicModel::E1000 => "Intel PRO/1000 MT",
@@ -710,6 +711,7 @@ fn main() -> Result<()> {
                 n.attachment = match a {
                     1 => NetAttachment::None,
                     2 => NetAttachment::Internal,
+                    3 => NetAttachment::NatNetwork,
                     _ => NetAttachment::Nat,
                 };
             }

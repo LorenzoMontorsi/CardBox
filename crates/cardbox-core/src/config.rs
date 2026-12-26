@@ -191,6 +191,11 @@ pub enum NetAttachment {
     /// VirtualBox's "internal network": the machines on the same named
     /// network see each other and nothing else (no DHCP server).
     Internal,
+    /// VirtualBox's "NAT network": like [`Nat`](Self::Nat), but the machines
+    /// on the same named network also see each other. Each machine keeps its
+    /// own user-mode NAT to the outside and gets a distinct address, shared
+    /// over the same bus as [`Internal`](Self::Internal).
+    NatNetwork,
     /// Cable unplugged.
     None,
 }
@@ -667,9 +672,13 @@ impl VmConfig {
             )));
         }
         for (i, n) in self.network.iter().enumerate() {
-            if n.attachment == NetAttachment::Internal && !valid_network_name(&n.internal_network) {
+            if matches!(
+                n.attachment,
+                NetAttachment::Internal | NetAttachment::NatNetwork
+            ) && !valid_network_name(&n.internal_network)
+            {
                 return Err(crate::Error::Invalid(format!(
-                    "adapter {}: invalid internal network name '{}' (letters, digits, '-', '_', '.')",
+                    "adapter {}: invalid network name '{}' (letters, digits, '-', '_', '.')",
                     i + 1,
                     n.internal_network
                 )));
