@@ -6,9 +6,9 @@ use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, NetAdapter,
-    NetAttachment, NicModel, PortForward, Protocol, Resolution, SerialMode, StorageController,
-    VmConfig, VmManager,
+    Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, GraphicsCard,
+    NetAdapter, NetAttachment, NicModel, PortForward, Protocol, Resolution, SerialMode,
+    StorageController, VmConfig, VmManager,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
@@ -161,6 +161,8 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
     let list: Vec<slint::SharedString> = resolutions.iter().map(Into::into).collect();
     s.set_resolutions(slint::ModelRc::new(slint::VecModel::from(list)));
     s.set_resolution_index(index as i32);
+    s.set_graphics((c.display.card == GraphicsCard::Virtio) as i32);
+    s.set_auto_resize(c.display.auto_resize);
     s.set_usb_tablet(c.usb_tablet);
     s.set_audio(c.audio);
     s.set_audio_input(c.audio_input);
@@ -444,6 +446,12 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
         .get_resolutions()
         .row_data(index)
         .and_then(|r| r.parse().ok());
+    c.display.card = if s.get_graphics() == 1 {
+        GraphicsCard::Virtio
+    } else {
+        GraphicsCard::Vga
+    };
+    c.display.auto_resize = s.get_auto_resize();
     c.usb_tablet = s.get_usb_tablet();
     c.audio = s.get_audio();
     c.audio_input = s.get_audio_input();

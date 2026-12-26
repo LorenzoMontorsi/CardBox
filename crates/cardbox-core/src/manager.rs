@@ -776,6 +776,11 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
             .map(|n| (n.enabled, n.model, n.mac.clone()))
             .collect()
     };
+    // Following the window is only of the host.
+    let display = |c: &VmConfig| crate::DisplayConfig {
+        auto_resize: true,
+        ..c.display.clone()
+    };
     old.memory_mb != new.memory_mb
         || old.cpus != new.cpus
         || old.firmware != new.firmware
@@ -786,7 +791,7 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
         || old.has_cd_drive() != new.has_cd_drive()
         || old.guest_agent != new.guest_agent
         || nics(old) != nics(new)
-        || old.display != new.display
+        || display(old) != display(new)
         || old.usb_tablet != new.usb_tablet
         || old.audio != new.audio
 }

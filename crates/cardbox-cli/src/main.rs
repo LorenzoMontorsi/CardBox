@@ -4,9 +4,9 @@ use anyhow::{Context, Result, bail};
 use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
-    Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, NetAdapter,
-    NetAttachment, NicModel, PortForward, Protocol, SerialMode, StorageController, VmConfig,
-    VmManager, valid_network_name,
+    Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, GraphicsCard,
+    NetAdapter, NetAttachment, NicModel, PortForward, Protocol, SerialMode, StorageController,
+    VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{
@@ -93,6 +93,12 @@ enum Command {
         /// Resolution of the monitor, such as 1920x1080, or auto.
         #[arg(long)]
         resolution: Option<String>,
+        /// Video card: vga or virtio (virtio-gpu, still a VGA for old systems).
+        #[arg(long, value_parser = ["vga", "virtio"])]
+        graphics: Option<String>,
+        /// With virtio-gpu, the resolution follows the window: on or off.
+        #[arg(long, value_parser = parse_on_off)]
+        auto_resize: Option<bool>,
         /// USB tablet (absolute pointer): on or off.
         #[arg(long, value_parser = parse_on_off)]
         usb_tablet: Option<bool>,
@@ -349,6 +355,13 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
     match cfg.display.resolution {
         Some(r) => println!("Resolution:    {r}"),
         None => println!("Resolution:    auto"),
+    }
+    match cfg.display.card {
+        GraphicsCard::Vga => println!("Graphics:      VGA"),
+        GraphicsCard::Virtio => println!(
+            "Graphics:      virtio-gpu (follows the window: {})",
+            on_off(cfg.display.auto_resize)
+        ),
     }
     println!("USB tablet:    {}", on_off(cfg.usb_tablet));
     println!("Audio:         {}", on_off(cfg.audio));
@@ -618,6 +631,8 @@ fn run(cli: Cli) -> Result<i32> {
             serial,
             vram,
             resolution,
+            graphics,
+            auto_resize,
             usb_tablet,
             audio,
             microphone,
@@ -666,6 +681,15 @@ fn run(cli: Cli) -> Result<i32> {
                     "auto" => None,
                     v => Some(v.parse().map_err(anyhow::Error::msg)?),
                 };
+            }
+            if let Some(v) = graphics {
+                cfg.display.card = match v.as_str() {
+                    "virtio" => GraphicsCard::Virtio,
+                    _ => GraphicsCard::Vga,
+                };
+            }
+            if let Some(v) = auto_resize {
+                cfg.display.auto_resize = v;
             }
             if let Some(v) = usb_tablet {
                 cfg.usb_tablet = v;

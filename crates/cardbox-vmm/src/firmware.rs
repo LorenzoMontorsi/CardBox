@@ -121,7 +121,9 @@ pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool, acpi: &AcpiConfig) -> FwCfg {
     let mut f = FwCfg::new(ram_bytes, acpi.cpus.max(1) as u16);
     crate::acpi::install(&mut f, acpi);
     // The option ROM of the PCI VGA, found by SeaBIOS by vendor/device.
+    // The same card, plain and with virtio-gpu.
     f.add_file("pci1234,1111.rom", VGABIOS.to_vec());
+    f.add_file("pci1af4,1050.rom", VGABIOS.to_vec());
     // Shorter boot menu prompt (milliseconds).
     f.add_file("etc/boot-menu-wait", 1500u16.to_le_bytes().to_vec());
     let _ = boot_cd_first;

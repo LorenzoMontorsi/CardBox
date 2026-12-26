@@ -11,11 +11,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::{bail, Context, Result};
-use cardbox_core::{ClipboardMode, VmManager};
+use cardbox_core::{ClipboardMode, GraphicsCard, Resolution, VmManager};
 use cardbox_vmm::devices::i8042::{I8042, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
 use cardbox_vmm::{
-    AfterSave, AgentHandle, AgentLink, CdDrive, Display, Machine, MachineOptions, PausedHook,
-    Pointer, SerialInput, StopHandle, StopReason,
+    AfterSave, AgentHandle, AgentLink, CdDrive, Display, GpuHandle, Machine, MachineOptions,
+    PausedHook, Pointer, SerialInput, StopHandle, StopReason,
 };
 use physical_keys::PhysicalKeys;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -219,6 +219,8 @@ struct Renderer {
     last: Option<(Vec<u16>, Option<(usize, usize)>, bool, [u32; 16])>,
     /// The last graphics frame shown: (width, height, RGB).
     last_frame: Option<(usize, usize, Vec<u8>)>,
+    /// Its number, if virtio-gpu drew it.
+    drawn: Option<u64>,
     frame: Vec<u8>,
     start: Instant,
 }
@@ -275,6 +277,12 @@ impl Renderer {
     }
 
     fn render_graphics(&mut self, display: &Display) -> Option<Option<Image>> {
+        // The driver of virtio-gpu says when something changed.
+        let drawn = display.gpu().and_then(|g| g.frame());
+        if drawn.is_some() && drawn == self.drawn && self.last_frame.is_some() {
+            return None;
+        }
+        self.drawn = drawn;
         let Some(mode) = display.render_graphics(&mut self.frame) else {
             self.last_frame = None;
             return Some(None);
@@ -319,16 +327,96 @@ impl MouseState {
     }
 }
 
+/// Makes the resolution of the guest follow the window.
+struct Follow {
+    /// Size of the screen area last seen, and since when.
+    area: (u32, u32),
+    since: Instant,
+}
+
+/// The resolution for a screen area of `area` physical pixels. Some drivers
+/// want a width multiple of 8.
+fn resolution_for(area: (u32, u32)) -> Resolution {
+    Resolution {
+        width: area.0.clamp(640, 3840) as u16 & !7,
+        height: area.1.clamp(480, 2160) as u16,
+    }
+}
+
+/// Whether a picture of `size` fills `area` but for a few pixels.
+fn fills(size: (u32, u32), area: (u32, u32)) -> bool {
+    let near = |a: u32, s: u32| a >= s && a - s < 8;
+    near(area.0, size.0) && near(area.1, size.1)
+}
+
+/// Gives the window the size that shows `r` pixel by pixel, or what fits
+/// in the monitor. False: the window is not on a monitor yet.
+fn fit_window(ui: &VmWindow, r: Resolution) -> bool {
+    let monitor = ui
+        .window()
+        .with_winit_window(|w| w.current_monitor().map(|m| m.size()))
+        .flatten();
+    let Some(monitor) = monitor.filter(|m| m.width > 0) else {
+        return false;
+    };
+    let k = ui.window().scale_factor();
+    let now = ui.window().size();
+    let header = now.height as f32 - ui.get_screen_height() * k;
+    let room = (
+        monitor.width as f32 * 0.9,
+        monitor.height as f32 * 0.85 - header,
+    );
+    let (w, h) = (r.width as f32, r.height as f32);
+    let scale = (room.0 / w).min(room.1 / h).min(1.0);
+    ui.window().set_size(slint::PhysicalSize::new(
+        (w * scale) as u32,
+        (h * scale + header).round() as u32,
+    ));
+    true
+}
+
+impl Follow {
+    fn new() -> Self {
+        Follow {
+            area: (0, 0),
+            since: Instant::now(),
+        }
+    }
+
+    /// Called often. Waits for the window to keep its size for a moment:
+    /// every change makes the guest redraw everything.
+    fn update(&mut self, area: (u32, u32), gpu: &GpuHandle) {
+        if area != self.area {
+            self.area = area;
+            self.since = Instant::now();
+        }
+        if self.since.elapsed() >= Duration::from_millis(300) && area.0 > 0 {
+            // Nothing happens if it is the size already asked for.
+            gpu.set_screen(resolution_for(area));
+        }
+    }
+}
+
 /// Where (`x`, `y`) falls on an image of `size` drawn with `image-fit:
-/// contain` in a `w` x `h` area, as fractions of the image (None outside).
-fn image_position(x: f32, y: f32, w: f32, h: f32, size: (usize, usize)) -> Option<(f64, f64)> {
+/// contain`, or pixel by pixel if `exact`, in an area, all in physical
+/// pixels: as fractions of the image (None outside).
+fn image_position(
+    (x, y): (f32, f32),
+    area: (f32, f32),
+    size: (usize, usize),
+    exact: bool,
+) -> Option<(f64, f64)> {
     let (iw, ih) = (size.0.max(1) as f32, size.1.max(1) as f32);
-    let scale = (w / iw).min(h / ih);
+    let scale = if exact {
+        1.0
+    } else {
+        (area.0 / iw).min(area.1 / ih)
+    };
     if scale <= 0.0 {
         return None;
     }
     let (dw, dh) = (iw * scale, ih * scale);
-    let (ox, oy) = ((w - dw) / 2.0, (h - dh) / 2.0);
+    let (ox, oy) = ((area.0 - dw) / 2.0, (area.1 - dh) / 2.0);
     let (fx, fy) = ((x - ox) / dw, (y - oy) / dh);
     ((-0.02..=1.02).contains(&fx) && (-0.02..=1.02).contains(&fy))
         .then(|| (fx.clamp(0.0, 1.0) as f64, fy.clamp(0.0, 1.0) as f64))
@@ -749,9 +837,17 @@ fn main() -> Result<()> {
     let screen_size = Arc::new(Mutex::new((640usize, 480usize)));
     {
         let (shared, mouse, size) = (shared.clone(), mouse.clone(), screen_size.clone());
+        let weak = ui.as_weak();
         ui.on_pointer_moved(move |x, y, w, h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let k = ui.window().scale_factor();
             let mut m = mouse.lock().unwrap();
-            m.pos = image_position(x, y, w, h, *size.lock().unwrap());
+            m.pos = image_position(
+                (x * k, y * k),
+                (w * k, h * k),
+                *size.lock().unwrap(),
+                ui.get_exact(),
+            );
             m.send(&shared, 0);
         });
     }
@@ -930,12 +1026,17 @@ fn main() -> Result<()> {
             font,
             last: None,
             last_frame: None,
+            drawn: None,
             frame: Vec::new(),
             start: Instant::now(),
         };
         let mut closing_at: Option<Instant> = None;
         let screen_size = screen_size.clone();
         let mut clipboard = HostClipboard::new();
+        let mut follow = Follow::new();
+        let follows = cfg.display.card == GraphicsCard::Virtio && cfg.display.auto_resize;
+        let first = cfg.display.resolution.unwrap_or(Resolution::DEFAULT);
+        let mut placed = false;
         timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             let Some(ui) = weak.upgrade() else { return };
             let (display, finished, info, notice) = {
@@ -987,7 +1088,18 @@ fn main() -> Result<()> {
                 }
                 return;
             }
+            if !placed {
+                placed = fit_window(&ui, first);
+            }
+            let k = ui.window().scale_factor();
+            let area = (
+                (ui.get_screen_width() * k).round() as u32,
+                (ui.get_screen_height() * k).round() as u32,
+            );
             if let Some(d) = display {
+                if let (true, true, Some(gpu)) = (follows, placed, d.gpu()) {
+                    follow.update(area, gpu);
+                }
                 match renderer.render(&d) {
                     Some(Some(img)) => {
                         let s = img.size();
@@ -1002,6 +1114,8 @@ fn main() -> Result<()> {
                     }
                     None => {}
                 }
+                let (w, h) = *screen_size.lock().unwrap();
+                ui.set_exact(fills((w as u32, h as u32), area));
             }
         });
     }
@@ -1019,17 +1133,35 @@ mod tests {
     use slint::platform::Key;
 
     #[test]
+    fn the_guest_gets_a_resolution_that_fills_the_window() {
+        for area in [(1283, 801), (3839, 2159), (640, 480)] {
+            let r = resolution_for(area);
+            assert_eq!(r.to_string().parse::<Resolution>().unwrap(), r);
+            assert!(fills((r.width as u32, r.height as u32), area));
+        }
+        assert_eq!(resolution_for((100, 5000)).to_string(), "640x2160");
+        assert!(!fills((1280, 800), (1288, 800)));
+        assert!(!fills((1288, 800), (1287, 800)));
+        // Pixel by pixel: the picture starts 3.5 pixels from the edge.
+        let at = image_position((103.5, 100.0), (1287.0, 800.0), (1280, 800), true);
+        assert_eq!(at, Some((100.0 / 1280.0, 0.125)));
+    }
+
+    #[test]
     fn pointer_mapping_letterboxed() {
         // 640x480 image in a 1000x480 area: 180 px bars on each side.
         assert_eq!(
-            image_position(180.0, 0.0, 1000.0, 480.0, (640, 480)),
+            image_position((180.0, 0.0), (1000.0, 480.0), (640, 480), false),
             Some((0.0, 0.0))
         );
         assert_eq!(
-            image_position(500.0, 240.0, 1000.0, 480.0, (640, 480)),
+            image_position((500.0, 240.0), (1000.0, 480.0), (640, 480), false),
             Some((0.5, 0.5))
         );
-        assert_eq!(image_position(50.0, 240.0, 1000.0, 480.0, (640, 480)), None);
+        assert_eq!(
+            image_position((50.0, 240.0), (1000.0, 480.0), (640, 480), false),
+            None
+        );
     }
 
     #[test]

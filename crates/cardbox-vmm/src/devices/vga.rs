@@ -80,6 +80,22 @@ enum Source {
     Planar16,
     /// Unchained 256 colours: pixel x in plane x % 4.
     Planar256,
+    /// Drawn by virtio-gpu, in memory of the host.
+    Host,
+}
+
+impl GraphicsMode {
+    /// A picture that is not in the memory of the VGA.
+    pub(super) fn on_host(width: usize, height: usize) -> Self {
+        GraphicsMode {
+            width,
+            height,
+            bpp: 32,
+            pitch: width * 4,
+            start: 0,
+            source: Source::Host,
+        }
+    }
 }
 
 /// The four planes and the latches.

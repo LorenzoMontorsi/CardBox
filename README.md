@@ -50,6 +50,9 @@ Un PC ISA classico, sufficiente per SeaBIOS e per avviare una ISO:
   (12h e simili), 256 colori (13h e "mode X") e modi **VBE** fino a 32 bpp con framebuffer lineare da 16 MiB sul BAR0 (driver `bochs-drm` su Linux,
   VESA per gli altri sistemi), mostrata nella finestra `cardbox-vm`, che ridimensiona l'immagine
   senza sgranarla e va a schermo intero (Ctrl destro + F)
+- **virtio-gpu** nella stessa scheda (predefinita nelle macchine nuove): la risoluzione del sistema
+  ospite segue la finestra, un pixel per un pixel. In Linux il driver c'è già, in Windows 10 e 11
+  arriva dalle Guest Additions; senza driver resta una VGA standard
 - **Barra dei comandi** in alto al centro della finestra: tasti speciali (Ctrl+Alt+Canc, Alt+Tab...),
   snapshot, schermo intero, arresto e salvataggio. A schermo intero si nasconde e ricompare
   tenendo il puntatore sul bordo superiore
@@ -187,7 +190,7 @@ naviga in Internet attraverso la NAT e si spegne in modo pulito (pulsante
 dopo, al punto esatto in cui era; "Snapshot" fotografa la macchina accesa.
 Anche Windows 10 a 32 bit (BIOS) e Windows 11 (UEFI, Secure Boot e TPM 2.0) si
 installano da zero e funzionano, con i soli driver già presenti in Windows.
-Prossimi passi: virtio-gpu (risoluzione che segue la finestra) e cartelle condivise.
+Prossimo passo: cartelle condivise.
 
 I controlli della CI si eseguono in locale con `scripts/check.sh` (la CI su
 GitHub parte solo a mano).

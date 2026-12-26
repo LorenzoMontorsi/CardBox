@@ -29,7 +29,9 @@ use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
-use crate::devices::virtio::{self, AgentHandle, VirtioBlk, VirtioConsole, VirtioNet};
+use crate::devices::virtio::{
+    self, AgentHandle, GpuHandle, VirtioBlk, VirtioConsole, VirtioGpu, VirtioNet,
+};
 use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
 use crate::memory::{GuestMemory, HIGH_RAM_BASE, VGA_WINDOW, VGA_WINDOW_SIZE};
@@ -39,8 +41,8 @@ use crate::state::{StateIn, StateOut, StateReader, StateWriter};
 use crate::{Result, VmmError};
 use cardbox_core::disk::{BlockDevice, LiveDisk, LiveDisks, SECTOR_SIZE, open_disk};
 use cardbox_core::{
-    Accel, BootDevice, Firmware, NetAttachment, NicModel, Resolution, StorageController, VmConfig,
-    VmManager,
+    Accel, BootDevice, Firmware, GraphicsCard, NetAttachment, NicModel, Resolution,
+    StorageController, VmConfig, VmManager,
 };
 use std::collections::VecDeque;
 use std::io::Write;
@@ -316,16 +318,26 @@ impl Drop for TimerResolution {
 pub struct Display {
     mem: Arc<GuestMemory>,
     vga: Vga,
+    gpu: Option<GpuHandle>,
 }
 
 impl Display {
+    /// The paravirtual side of the video card, if the machine has it.
+    pub fn gpu(&self) -> Option<&GpuHandle> {
+        self.gpu.as_ref()
+    }
+
     pub fn text_screen(&self) -> Option<TextScreen> {
+        if self.gpu.as_ref().is_some_and(|g| g.frame().is_some()) {
+            return None;
+        }
         self.vga.text_screen(&self.mem)
     }
 
     /// In a graphics mode: draws it as RGB into `rgb` and returns the mode.
     pub fn render_graphics(&self, rgb: &mut Vec<u8>) -> Option<GraphicsMode> {
-        self.vga.render(&self.mem, rgb)
+        let gpu = self.gpu.as_ref().and_then(|g| g.render(rgb));
+        gpu.or_else(|| self.vga.render(&self.mem, rgb))
     }
 
     /// The 16 text-mode colours as 0xRRGGBB, and whether bit 7 blinks.
@@ -336,6 +348,9 @@ impl Display {
 
     /// The guest screen size in pixels.
     pub fn size(&self) -> (usize, usize) {
+        if let Some(size) = self.gpu.as_ref().and_then(GpuHandle::size) {
+            return size;
+        }
         let r = self.vga.regs();
         match r.graphics_mode() {
             Some(m) => (m.width, m.height),
@@ -674,6 +689,7 @@ pub struct Machine {
     disks: LiveDisks,
     cd_drive: Arc<CdDrive>,
     agent: Option<AgentHandle>,
+    gpu: Option<GpuHandle>,
 }
 
 /// Opens the disks attached to a machine (by slot).
@@ -870,17 +886,22 @@ impl Machine {
         }
         let fb_mem = mem.clone();
         let (monitor_base, monitor_bar) = e1000::bar_address();
-        pci.add(
-            2,
-            0,
-            pci::std_vga(
-                vram_size,
-                Arc::new(move |gpa| {
-                    fb_mem.relocate(vram, gpa);
-                }),
-                monitor_bar,
-            ),
+        let mut video = pci::std_vga(
+            vram_size,
+            Arc::new(move |gpa| {
+                fb_mem.relocate(vram, gpa);
+            }),
+            monitor_bar,
         );
+        let resolution = cfg.display.resolution.unwrap_or(Resolution::DEFAULT);
+        let gpu = (cfg.display.card == GraphicsCard::Virtio).then(|| {
+            let (base, bar) = e1000::bar_address();
+            let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), 2, 0);
+            let irq = virtio::upgrade_vga(&mut video, bar, irq, apic_sink.clone());
+            (base, VirtioGpu::new(mem.clone(), irq, resolution))
+        });
+        let gpu_handle = gpu.as_ref().map(|(_, g)| g.handle(flags.paused.clone()));
+        pci.add(2, 0, video);
         let uhci_base = Arc::new(AtomicU32::new(0));
         let uhci_gate = pci::UhciGate::default();
         pci.add(1, 2, pci::piix3_uhci(uhci_base.clone(), &uhci_gate));
@@ -1083,11 +1104,15 @@ impl Machine {
         mmio.push(MmioRange {
             base: monitor_base,
             size: monitor::SIZE as u64,
-            dev: Box::new(VgaRegisters::new(
-                vga.clone(),
-                cfg.display.resolution.unwrap_or(Resolution::DEFAULT),
-            )),
+            dev: Box::new(VgaRegisters::new(vga.clone(), resolution)),
         });
+        if let Some((base, gpu)) = gpu {
+            mmio.push(MmioRange {
+                base,
+                size: virtio::MMIO_SIZE as u64,
+                dev: Box::new(gpu),
+            });
+        }
         let id = bus.add(Box::new(pci));
         bus.map(id, pci::CONFIG_ADDRESS, 8);
         let id = bus.add(Box::new(uhci));
@@ -1173,6 +1198,7 @@ impl Machine {
             disks: Vec::new(),
             cd_drive: Arc::new(cd_drive),
             agent,
+            gpu: gpu_handle,
         })
     }
 
@@ -1261,6 +1287,7 @@ impl Machine {
         Display {
             mem: self.mem.clone(),
             vga: self.vga.clone(),
+            gpu: self.gpu.clone(),
         }
     }
 

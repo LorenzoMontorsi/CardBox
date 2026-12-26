@@ -102,8 +102,10 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    degli agenti SPICE, quindi in Linux basta il pacchetto `spice-vdagent`
 21. ✅ Gli orologi del guest si fermano mentre si salva lo stato o si fa uno snapshot, tutti nello
    stesso istante (TSC, PIT, timer ACPI, audio, USB): niente salti né watchdog alla ripresa
-22. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
-- virtio: più code per dispositivo, virtio-gpu (risoluzione che segue la finestra)
+22. ✅ virtio-gpu sopra la VGA standard: la risoluzione segue la finestra (Mint, Windows 10 a 32 bit
+   con BIOS, Windows 11 con UEFI e Secure Boot), anche dopo la ripresa di uno stato salvato
+23. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+- virtio: più code per dispositivo
 - Guest Additions: immagini negli appunti, trascinamento di file (c'è già nel protocollo SPICE),
   cartelle condivise, Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
   nel guest e sull'host
@@ -117,6 +119,6 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
   runtime da installare a parte
 
 ## Fase 5: altri host ⏳
-- macOS Intel: backend Hypervisor.framework
+- macOS Intel: backend Hypervisor.framework, GUI e installer, dopo tutto il resto (prove su un MacBook Pro del 2012)
 - Interprete: i386 completo (protected mode, paginazione), poi x86-64, per
   Apple Silicon e host a 32 bit senza virtualizzazione hardware

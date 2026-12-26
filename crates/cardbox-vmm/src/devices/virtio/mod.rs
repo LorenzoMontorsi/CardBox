@@ -1,4 +1,4 @@
-//! Paravirtual devices: virtio-net, virtio-blk and virtio-serial on the
+//! Paravirtual devices: virtio-net, virtio-blk, virtio-serial and virtio-gpu on the
 //! virtio PCI transport, as "transitional" devices: the legacy (0.9.5) interface for
 //! SeaBIOS and old drivers, and the modern one (virtio 1.x) with MSI-X.
 //!
@@ -32,12 +32,14 @@ use std::sync::atomic::AtomicU32;
 
 mod blk;
 mod console;
+mod gpu;
 mod msix;
 mod net;
 mod queue;
 
 pub use blk::{VirtioBlk, VirtioBlkMmio, pci_function as blk_pci_function};
 pub use console::{AgentHandle, VirtioConsole, pci_function as console_pci_function};
+pub use gpu::{GpuHandle, VirtioGpu, upgrade_vga};
 use msix::Msix;
 pub use msix::NO_VECTOR;
 pub use net::{FrameSink, VirtioNet, VirtioNetHandle, pci_function as net_pci_function};
@@ -91,8 +93,25 @@ fn pci_function(
     f.set16(0x2C, 0x1AF4);
     f.set16(0x2E, kind);
     f.set8(0x3D, 1); // INTA#
-    f.add_io_bar(0, IO_SIZE, bars.io);
-    f.add_mem_bar(4, MMIO_SIZE, false, bars.mmio);
+    let irq = add_interface(&mut f, queues, Some(bars.io), bars.mmio, pin, sink);
+    (f, irq)
+}
+
+/// Adds the registers of virtio to a PCI function: the modern interface in
+/// BAR4 and, with `io`, the legacy one in BAR0.
+fn add_interface(
+    f: &mut PciFunction,
+    queues: u16,
+    io: Option<Arc<AtomicU32>>,
+    mmio: BarSink,
+    pin: PciIrq,
+    sink: Option<super::ioapic::ApicSink>,
+) -> Interrupts {
+    let legacy = io.is_some();
+    if let Some(io) = io {
+        f.add_io_bar(0, IO_SIZE, io);
+    }
+    f.add_mem_bar(4, MMIO_SIZE, false, mmio);
     let vectors = queues + 1;
     let control = Arc::new(AtomicU32::new(0));
     if sink.is_some() {
@@ -116,12 +135,14 @@ fn pci_function(
         f.add_capability(0x09, &cap);
     };
     structure(1, 4, COMMON, 0x38);
-    structure(2, 0, IO_NOTIFY as u64, 4);
+    if legacy {
+        structure(2, 0, IO_NOTIFY as u64, 4);
+    }
     structure(2, 4, NOTIFY, 4);
     structure(3, 4, ISR, 1);
     structure(4, 4, CONFIG, 0x1000);
     let msix = Msix::new(sink, control, vectors);
-    (f, Interrupts { pin, msix })
+    Interrupts { pin, msix }
 }
 
 /// What a virtio device does on top of the common transport.
@@ -129,6 +150,7 @@ trait Device: Send {
     fn features(&self) -> u64;
     fn queues(&self) -> usize;
     fn config(&self) -> Vec<u8>;
+    fn write_config(&mut self, _at: usize, _value: u32) {}
     /// The features in use changed (0 after a reset).
     fn set_features(&mut self, _features: u64) {}
     /// The driver notified queue `q`. Returns true if the device used
@@ -277,6 +299,16 @@ impl<D: Device> Transport<D> {
     fn interrupt_others(&mut self) {
         while let Some(q) = self.dev.also_used() {
             self.interrupt(q);
+        }
+    }
+
+    /// Tells the driver to read the device configuration again.
+    fn config_changed(&mut self) {
+        if self.irq.msix.enabled() {
+            self.irq.msix.raise(self.config_vector);
+        } else {
+            self.isr |= 2;
+            self.irq.pin.set(true);
         }
     }
 
@@ -464,6 +496,7 @@ impl<D: Device> Transport<D> {
             let v = u32::from_le_bytes(b);
             match at & !0xFFF {
                 COMMON => self.common_write(at, chunk.len(), v),
+                CONFIG => self.dev.write_config((at - CONFIG) as usize, v),
                 NOTIFY => self.notify(v as u16 as usize),
                 MSIX_TABLE => self.irq.msix.write_table(at - MSIX_TABLE, v),
                 _ => {}

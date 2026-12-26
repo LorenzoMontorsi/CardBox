@@ -93,7 +93,7 @@ impl MmioDevice for VgaRegisters {
 
 /// The EDID 1.4 block of a digital monitor whose native resolution is `r`
 /// at 60 Hz (CVT reduced blanking), with the usual smaller ones.
-fn edid(r: Resolution) -> [u8; 128] {
+pub(super) fn edid(r: Resolution) -> [u8; 128] {
     let (w, h) = (r.width as u32, r.height as u32);
     let mut e = [0u8; 128];
     e[1..7].fill(0xFF);

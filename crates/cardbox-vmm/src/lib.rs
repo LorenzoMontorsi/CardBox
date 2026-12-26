@@ -33,7 +33,7 @@ mod varstore;
 pub use agent::AgentLink;
 pub use backend::{Kicker, hardware_backend_status};
 pub use cpu::{BootState, Registers};
-pub use devices::virtio::AgentHandle;
+pub use devices::virtio::{AgentHandle, GpuHandle};
 pub use error::{Result, VmmError};
 pub use machine::{
     AfterSave, CdDrive, Display, Machine, MachineOptions, PausedHook, Pointer, RunReport,

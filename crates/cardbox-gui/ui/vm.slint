@@ -188,6 +188,10 @@ export component VmWindow inherits Window {
     callback key(string, bool);
     // The guest screen has the keyboard.
     out property <bool> screen-focused: fs.has-focus;
+    out property <length> screen-width: fs.width;
+    out property <length> screen-height: fs.height;
+    // The picture has the size of the screen area: no scaling.
+    in property <bool> exact;
     // Pointer position over the screen area, and the area size.
     callback pointer-moved(length, length, length, length);
     // Button 0 left, 1 right, 2 middle.
@@ -323,11 +327,14 @@ export component VmWindow inherits Window {
                 }
             }
             Image {
-                width: parent.width;
-                height: parent.height;
+                width: root.exact ? root.screen.width * 1phx : parent.width;
+                height: root.exact ? root.screen.height * 1phx : parent.height;
+                // On whole pixels.
+                x: floor((parent.width - self.width) / 2phx) * 1phx;
+                y: floor((parent.height - self.height) / 2phx) * 1phx;
                 source: root.screen;
                 image-fit: contain;
-                image-rendering: smooth;
+                image-rendering: root.exact ? pixelated : smooth;
             }
             if root.message != "": Text {
                 text: root.message;

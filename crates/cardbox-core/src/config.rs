@@ -350,6 +350,18 @@ impl From<Resolution> for String {
     }
 }
 
+/// The video card. Both are a VGA for the firmware and for systems without
+/// a driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsCard {
+    /// Bochs/QEMU standard VGA.
+    #[default]
+    Vga,
+    /// The same with virtio-gpu: the resolution can change while running.
+    Virtio,
+}
+
 /// Video card settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayConfig {
@@ -359,6 +371,12 @@ pub struct DisplayConfig {
     /// by themselves; None: [`Resolution::DEFAULT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<Resolution>,
+    /// Older machines keep the plain VGA.
+    #[serde(default)]
+    pub card: GraphicsCard,
+    /// With virtio-gpu: the resolution follows the size of the window.
+    #[serde(default = "yes")]
+    pub auto_resize: bool,
 }
 
 impl Default for DisplayConfig {
@@ -366,6 +384,8 @@ impl Default for DisplayConfig {
         DisplayConfig {
             vram_mb: 16,
             resolution: None,
+            card: GraphicsCard::Virtio,
+            auto_resize: true,
         }
     }
 }

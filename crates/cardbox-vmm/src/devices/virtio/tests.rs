@@ -574,3 +574,132 @@ fn serial_port_of_the_agent() {
     dev.mmio_write(0x14, &[0]);
     assert!(!link.connected());
 }
+
+#[test]
+fn gpu_draws_and_follows_the_window() {
+    use super::gpu::*;
+    use cardbox_core::Resolution;
+
+    let mem = Arc::new(GuestMemory::new(4).unwrap());
+    let size = |width, height| Resolution { width, height };
+    let new = || {
+        let mut f = crate::devices::pci::std_vga(1 << 20, Arc::new(|_| {}), Arc::new(|_| {}));
+        let irq = upgrade_vga(&mut f, Arc::new(|_| {}), pin(), None);
+        VirtioGpu::new(mem.clone(), irq, size(1280, 800))
+    };
+    let mut dev = new();
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let screen = dev.handle(paused.clone());
+    let rings = [RING, RING + 0x4000];
+    start_modern(&mut dev, F_VERSION_1 | 2, &rings);
+    let mut drivers = rings.map(|r| Driver::with_size(r, 64));
+    let mut run = |dev: &mut VirtioGpu, q: usize, kind: u32, body: &[u32]| -> Vec<u32> {
+        let mut c = vec![kind, 1, 7, 0, 0, 0]; // fence 7
+        c.extend(body);
+        let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+        mem.write(BUF, &bytes);
+        let answer = BUF + 0x1000;
+        drivers[q].post(
+            &mem,
+            &[(BUF, bytes.len() as u32, false), (answer, 2048, true)],
+        );
+        dev.mmio_write(NOTIFY, &(q as u32).to_le_bytes());
+        let n = loop {
+            match drivers[q].used(&mem) {
+                Some((_, n)) => break n,
+                None => std::thread::yield_now(),
+            }
+        };
+        let mut a = vec![0; n as usize];
+        mem.read(answer, &mut a);
+        let a: Vec<u32> = a
+            .chunks(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(a[1..3], [1, 7], "fence");
+        a
+    };
+
+    assert_eq!(
+        run(&mut dev, 0, GET_DISPLAY_INFO, &[])[6..11],
+        [0, 0, 1280, 800, 1]
+    );
+    assert_eq!(run(&mut dev, 0, GET_EDID, &[0, 0])[6], 128);
+    assert_eq!(run(&mut dev, 0, 0x999, &[])[0], 0x1200);
+
+    // A 4x2 image whose memory is in two pieces: 20 and 12 bytes.
+    let pixels: Vec<u8> = (0..32).collect();
+    mem.write(0x80000, &pixels[..20]);
+    mem.write(0x90000, &pixels[20..]);
+    assert_eq!(run(&mut dev, 0, CREATE_2D, &[5, 2, 4, 2])[0], OK);
+    assert_eq!(run(&mut dev, 0, CREATE_2D, &[6, 2, 9000, 2])[0], 0x1205);
+    let backing = [5, 2, 0x80000, 0, 20, 0, 0x90000, 0, 12, 0];
+    assert_eq!(run(&mut dev, 0, ATTACH_BACKING, &backing)[0], OK);
+    assert_eq!(run(&mut dev, 0, TRANSFER, &[0, 0, 4, 2, 0, 0, 5, 0])[0], OK);
+    assert_eq!(
+        run(&mut dev, 0, TRANSFER, &[1, 0, 4, 2, 0, 0, 5, 0])[0],
+        0x1205
+    );
+    assert_eq!(screen.frame(), None, "still the VGA");
+    assert_eq!(
+        run(&mut dev, 0, SET_SCANOUT, &[1, 0, 3, 2, 0, 9])[0],
+        ERR_RESOURCE
+    );
+    assert_eq!(run(&mut dev, 0, SET_SCANOUT, &[1, 0, 3, 2, 0, 5])[0], OK);
+    let before = screen.frame().unwrap();
+    assert_eq!(run(&mut dev, 0, FLUSH, &[0, 0, 4, 2, 5, 0])[0], OK);
+    assert_ne!(screen.frame().unwrap(), before);
+    let mut rgb = Vec::new();
+    let mode = screen.render(&mut rgb).unwrap();
+    assert_eq!((mode.width, mode.height), (3, 2));
+    let want = |x: u8| [x + 2, x + 1, x];
+    let want: Vec<u8> = [4, 8, 12, 20, 24, 28].into_iter().flat_map(want).collect();
+    assert_eq!(rgb, want);
+
+    // A pointer of one pixel, half transparent, over the second one.
+    mem.write(0xA0000, &[100, 0, 0, 128]);
+    run(&mut dev, 0, CREATE_2D, &[8, 2, 1, 1]);
+    run(&mut dev, 0, ATTACH_BACKING, &[8, 1, 0xA0000, 0, 4, 0]);
+    run(&mut dev, 0, TRANSFER, &[0, 0, 1, 1, 0, 0, 8, 0]);
+    assert_eq!(
+        run(&mut dev, 1, UPDATE_CURSOR, &[0, 1, 0, 0, 8, 0, 0, 0])[0],
+        OK
+    );
+    screen.render(&mut rgb).unwrap();
+    assert_eq!(rgb[3..6], [4, 4, 103]);
+
+    // The window changes size: the driver hears of it once.
+    let events = |dev: &mut VirtioGpu| {
+        let mut b = [0; 4];
+        dev.mmio_read(CONFIG, &mut b);
+        u32::from_le_bytes(b)
+    };
+    paused.store(true, Ordering::SeqCst);
+    assert!(!screen.set_screen(size(1600, 900)));
+    paused.store(false, Ordering::SeqCst);
+    assert_eq!(events(&mut dev), 0);
+    assert!(screen.set_screen(size(1600, 900)));
+    assert_eq!(events(&mut dev), 1);
+    let mut isr = [0];
+    dev.mmio_read(ISR, &mut isr);
+    assert_eq!(isr[0] & 2, 2);
+    dev.mmio_write(CONFIG + 4, &1u32.to_le_bytes());
+    assert_eq!(events(&mut dev), 0);
+    assert_eq!(run(&mut dev, 0, GET_DISPLAY_INFO, &[])[8..10], [1600, 900]);
+
+    // The state on another machine: the pixels come from guest memory.
+    let mut w = crate::state::StateWriter::new();
+    dev.save(&mut w);
+    let mut dev = new();
+    let screen = dev.handle(paused);
+    dev.load(&mut crate::state::StateReader::new(&w.into_bytes()))
+        .unwrap();
+    let mut again = Vec::new();
+    screen.render(&mut again).unwrap();
+    assert_eq!(again, rgb);
+    assert_eq!(run(&mut dev, 0, GET_DISPLAY_INFO, &[])[8..10], [1600, 900]);
+
+    // A reset gives the screen back to the VGA.
+    dev.mmio_write(COMMON + 0x14, &[0]);
+    assert_eq!(screen.frame(), None);
+}

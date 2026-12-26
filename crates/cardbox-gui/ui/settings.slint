@@ -53,6 +53,9 @@ export global Settings {
     in-out property <int> vram-index: 2;
     in property <[string]> resolutions;
     in-out property <int> resolution-index;
+    // 0 standard VGA, 1 virtio-gpu.
+    in-out property <int> graphics;
+    in-out property <bool> auto-resize;
     // Storage
     in-out property <int> storage-controller;
     in property <[DiskSlot]> slots;
@@ -359,10 +362,29 @@ export component SettingsPanel inherits Rectangle {
 
                     // Display
                     if page == 2: GroupBox {
-                        title: "Scheda video (VGA standard Bochs/QEMU, VBE)";
+                        title: "Scheda video";
                         enabled: !Settings.locked;
                         VerticalLayout {
                             spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Modello"; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["VGA standard", "VirtIO GPU (consigliata)"];
+                                    current-index <=> Settings.graphics;
+                                    selected => { Settings.changed(); }
+                                }
+                            }
+                            CheckBox {
+                                text: "Adatta la risoluzione alla finestra";
+                                enabled: Settings.graphics == 1;
+                                checked <=> Settings.auto-resize;
+                                toggled => { Settings.changed(); }
+                            }
+                            Hint {
+                                text: "La VirtIO GPU ha già il driver in Linux; in Windows si installa con il CD delle Guest Additions. Senza driver funziona come una VGA standard.";
+                            }
                             HorizontalLayout {
                                 spacing: 10px;
                                 Label { text: "Memoria video"; }
@@ -375,7 +397,7 @@ export component SettingsPanel inherits Rectangle {
                             }
                             HorizontalLayout {
                                 spacing: 10px;
-                                Label { text: "Risoluzione"; }
+                                Label { text: "Risoluzione iniziale"; }
                                 ComboBox {
                                     horizontal-stretch: 1;
                                     model: Settings.resolutions;
@@ -384,7 +406,7 @@ export component SettingsPanel inherits Rectangle {
                                 }
                             }
                             Hint {
-                                text: "Con la risoluzione del tuo schermo l'immagine resta nitida anche a finestra massimizzata. 16 MB bastano fino a 2560×1440, per 3840×2160 ne servono 32.";
+                                text: "Con la VGA standard scegli la risoluzione del tuo schermo per un'immagine nitida anche a finestra massimizzata. 16 MB bastano fino a 2560×1440, per 3840×2160 ne servono 32.";
                             }
                         }
                     }
