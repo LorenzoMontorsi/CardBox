@@ -12,6 +12,8 @@ pub mod intnet;
 pub mod nat;
 pub mod natnet;
 pub mod ping;
+#[cfg(target_os = "linux")]
+pub mod tap_linux;
 #[cfg(windows)]
 pub mod tap_windows;
 

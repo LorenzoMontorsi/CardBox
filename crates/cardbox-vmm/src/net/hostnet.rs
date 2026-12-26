@@ -201,6 +201,8 @@ struct Uplink {
     kind: Kind,
     #[cfg(windows)]
     _tap: std::sync::Arc<super::tap_windows::Tap>,
+    #[cfg(target_os = "linux")]
+    _tap: std::sync::Arc<super::tap_linux::Tap>,
 }
 
 impl Uplink {
@@ -240,7 +242,7 @@ fn become_uplink(
     }
     match bring_up(dir, network, kind, host_ip) {
         Ok(up) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 Some(Uplink {
                     lock,
@@ -248,7 +250,7 @@ fn become_uplink(
                     _tap: up,
                 })
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 let _ = up;
                 Some(Uplink { lock, kind })
@@ -283,9 +285,46 @@ fn bring_up(
     }
     let adapter = tap_windows::ensure(host_ip, 24)?;
     let tap = Arc::new(Tap::open(&adapter.guid)?);
+    wire_uplink(dir, network, tap.clone())?;
+    Ok(tap)
+}
 
-    // The adapter is just another participant on the bus: frames it reads from
-    // the host go onto the bus, frames from the bus are written to it.
+#[cfg(target_os = "linux")]
+fn bring_up(
+    dir: &Path,
+    network: &str,
+    kind: Kind,
+    host_ip: Ipv4Addr,
+) -> io::Result<std::sync::Arc<super::tap_linux::Tap>> {
+    use super::tap_linux::{self, Tap};
+    use std::sync::Arc;
+    let name = match kind {
+        Kind::HostOnly => {
+            let name = tap_linux::host_only_name(subnet_of(network));
+            tap_linux::ensure(&name, host_ip, 24)?;
+            name
+        }
+        Kind::Bridged => {
+            // The Linux bridge with the physical card is not wired up yet.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bridged networking on Linux is not implemented yet",
+            ));
+        }
+    };
+    let tap = Arc::new(Tap::open(&name)?);
+    wire_uplink(dir, network, tap.clone())?;
+    Ok(tap)
+}
+
+/// Makes the TAP another participant on the bus: frames it reads from the host
+/// go onto the bus, frames from the bus are written to it. Shared by the
+/// Windows and Linux uplinks.
+#[cfg(any(windows, target_os = "linux"))]
+fn wire_uplink<T>(dir: &Path, network: &str, tap: std::sync::Arc<T>) -> io::Result<()>
+where
+    T: TapIo + Send + Sync + 'static,
+{
     let (tap_to_bus, tap_rx) = mpsc::channel::<Vec<u8>>();
     let reader = tap.clone();
     std::thread::Builder::new()
@@ -304,7 +343,7 @@ fn bring_up(
                 }
             }
         })?;
-    let writer = tap.clone();
+    let writer = tap;
     super::intnet::spawn(
         dir,
         network,
@@ -313,14 +352,41 @@ fn bring_up(
             let _ = writer.send(f);
             true
         }),
-    )?;
-    Ok(tap)
+    )
 }
 
-#[cfg(not(windows))]
+/// The raw-frame operations an uplink TAP offers, so one wiring helper serves
+/// both the Windows and Linux devices.
+#[cfg(any(windows, target_os = "linux"))]
+trait TapIo {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn send(&self, frame: &[u8]) -> io::Result<()>;
+}
+
+#[cfg(windows)]
+impl TapIo for super::tap_windows::Tap {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        super::tap_windows::Tap::recv(self, buf)
+    }
+    fn send(&self, frame: &[u8]) -> io::Result<()> {
+        super::tap_windows::Tap::send(self, frame)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TapIo for super::tap_linux::Tap {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        super::tap_linux::Tap::recv(self, buf)
+    }
+    fn send(&self, frame: &[u8]) -> io::Result<()> {
+        super::tap_linux::Tap::send(self, frame)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn bring_up(_dir: &Path, network: &str, _kind: Kind, _host_ip: Ipv4Addr) -> io::Result<()> {
-    // Linux (tun) and macOS (utun) host links are not implemented yet; the
-    // machines still see each other over the bus.
+    // macOS (feth) host link is not implemented yet; the machines still see
+    // each other over the bus.
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("a host link for '{network}' is not supported on this OS yet"),
