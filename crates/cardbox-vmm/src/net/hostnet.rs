@@ -16,12 +16,14 @@
 //!   Windows a true bridge needs a packet-filter driver we cannot ship, so
 //!   bridged is refused there (NAT and host-only cover the Windows cases).
 //!
-//! The host end is a TAP device (see [`tap_windows`](super::tap_windows) on
-//! Windows; `/dev/net/tun` on Linux and `feth` on macOS). One machine per
-//! network becomes the *uplink*: it opens the device and bridges it to the
-//! bus, so every machine on the bus reaches the host through it. The others
-//! are bus-only. Bringing the device up needs administrator rights once, so
-//! only the first machine on the network asks.
+//! The host end is a TAP device: [`tap_windows`](super::tap_windows) on
+//! Windows (host-only only), and on Linux (see [`tap_linux`](super::tap_linux))
+//! `/dev/net/tun` for host-only or a `macvtap` on the physical card for
+//! bridged (macOS, with `feth`, is still to do). One machine per network
+//! becomes the *uplink*: it opens the device and bridges it to the bus, so
+//! every machine on the bus reaches the host through it. The others are
+//! bus-only. Bringing the device up needs administrator rights once, so only
+//! the first machine on the network asks.
 
 use super::nat::Deliver;
 use super::{BROADCAST_MAC, ETH_IPV4, PROTO_UDP, dhcp, ethernet, parse_ipv4};
@@ -71,7 +73,7 @@ pub fn spawn(
     dir: &Path,
     network: &str,
     kind: Kind,
-    _guest_mac: [u8; 6],
+    guest_mac: [u8; 6],
     from_guest: Receiver<Vec<u8>>,
     deliver: Deliver,
 ) -> io::Result<()> {
@@ -125,7 +127,7 @@ pub fn spawn(
     };
 
     // Become the host uplink if no one else is; non-fatal if it fails.
-    let uplink = become_uplink(dir, network, &subdir, kind, host_ip);
+    let uplink = become_uplink(dir, network, &subdir, kind, host_ip, guest_mac);
 
     let name = network.to_string();
     std::thread::Builder::new()
@@ -227,6 +229,7 @@ fn become_uplink(
     subdir: &Path,
     kind: Kind,
     host_ip: Ipv4Addr,
+    guest_mac: [u8; 6],
 ) -> Option<Uplink> {
     let lock = subdir.join(format!("uplink.{LOCK_EXT}"));
     if is_stale(&lock) {
@@ -240,7 +243,7 @@ fn become_uplink(
         Ok(_) => {}
         Err(_) => return None, // a peer is already the uplink
     }
-    match bring_up(dir, network, kind, host_ip) {
+    match bring_up(dir, network, kind, host_ip, guest_mac) {
         Ok(up) => {
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -273,6 +276,7 @@ fn bring_up(
     network: &str,
     kind: Kind,
     host_ip: Ipv4Addr,
+    _guest_mac: [u8; 6],
 ) -> io::Result<std::sync::Arc<super::tap_windows::Tap>> {
     use super::tap_windows::{self, Tap};
     use std::sync::Arc;
@@ -295,24 +299,23 @@ fn bring_up(
     network: &str,
     kind: Kind,
     host_ip: Ipv4Addr,
+    guest_mac: [u8; 6],
 ) -> io::Result<std::sync::Arc<super::tap_linux::Tap>> {
     use super::tap_linux::{self, Tap};
     use std::sync::Arc;
-    let name = match kind {
+    let tap = match kind {
         Kind::HostOnly => {
             let name = tap_linux::host_only_name(subnet_of(network));
             tap_linux::ensure(&name, host_ip, 24)?;
-            name
+            Tap::open(&name)?
         }
         Kind::Bridged => {
-            // The Linux bridge with the physical card is not wired up yet.
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "bridged networking on Linux is not implemented yet",
-            ));
+            let name = tap_linux::bridged_name(subnet_of(network));
+            let ifindex = tap_linux::ensure_bridged(&name, guest_mac)?;
+            Tap::open_macvtap(ifindex)?
         }
     };
-    let tap = Arc::new(Tap::open(&name)?);
+    let tap = Arc::new(tap);
     wire_uplink(dir, network, tap.clone())?;
     Ok(tap)
 }
@@ -384,7 +387,13 @@ impl TapIo for super::tap_linux::Tap {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn bring_up(_dir: &Path, network: &str, _kind: Kind, _host_ip: Ipv4Addr) -> io::Result<()> {
+fn bring_up(
+    _dir: &Path,
+    network: &str,
+    _kind: Kind,
+    _host_ip: Ipv4Addr,
+    _guest_mac: [u8; 6],
+) -> io::Result<()> {
     // macOS (feth) host link is not implemented yet; the machines still see
     // each other over the bus.
     Err(io::Error::new(

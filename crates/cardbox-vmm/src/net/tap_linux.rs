@@ -127,6 +127,80 @@ pub fn ensure(name: &str, ip: Ipv4Addr, prefix: u8) -> io::Result<()> {
     Ok(())
 }
 
+/// The physical network card carrying the default route: the one to bridge the
+/// guest onto for bridged networking.
+fn default_phys() -> io::Result<String> {
+    let out = Command::new("ip").args(["route", "show", "default"]).output()?;
+    // e.g. "default via 192.168.1.254 dev eth0 proto dhcp metric 100"
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        while let Some(tok) = it.next() {
+            if tok == "dev" {
+                if let Some(dev) = it.next() {
+                    return Ok(dev.to_string());
+                }
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no default-route network card to bridge with",
+    ))
+}
+
+fn read_ifindex(name: &str) -> io::Result<u32> {
+    let s = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))?;
+    s.trim()
+        .parse()
+        .map_err(|_| io::Error::other("could not read the macvtap ifindex"))
+}
+
+fn mac_str(m: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        m[0], m[1], m[2], m[3], m[4], m[5]
+    )
+}
+
+/// The macvtap name a bridged network uses, e.g. `cbxb12` from the network name.
+pub fn bridged_name(b: u8) -> String {
+    format!("cbxb{b}")
+}
+
+/// Ensures a macvtap device named `name` sits on the host's physical card in
+/// bridge mode, so the guest is a full member of the real local network with
+/// its own MAC and gets its address from the network's DHCP. Returns the
+/// device's ifindex (its character device is `/dev/tap<ifindex>`).
+///
+/// Unlike a classic Linux bridge, a macvtap leaves the host's own address and
+/// routes on the physical card untouched, so it is safe and reversible. It is
+/// put in promiscuous mode so one uplink serves every guest on the bus.
+/// Needs privilege only the first time (a prompt).
+pub fn ensure_bridged(name: &str, mac: [u8; 6]) -> io::Result<u32> {
+    if let Ok(idx) = read_ifindex(name) {
+        log::info!("macvtap '{name}' already present for bridged (ifindex {idx})");
+        return Ok(idx);
+    }
+    let phys = default_phys()?;
+    let uid = unsafe { libc::getuid() };
+    let mac = mac_str(mac);
+    // Wait for udev to make /dev/tap<idx> before handing it to the user.
+    let script = format!(
+        "set -e\n\
+         ip link add link {phys} name {name} address {mac} type macvtap mode bridge\n\
+         ip link set {name} promisc on\n\
+         ip link set {name} up\n\
+         idx=$(cat /sys/class/net/{name}/ifindex)\n\
+         for _ in $(seq 1 30); do [ -e /dev/tap$idx ] && break; sleep 0.1; done\n\
+         chown {uid} /dev/tap$idx\n\
+         chmod 600 /dev/tap$idx\n"
+    );
+    run_privileged(&script)?;
+    let idx = read_ifindex(name)?;
+    log::info!("macvtap '{name}' ready for bridged on {phys} (ifindex {idx})");
+    Ok(idx)
+}
+
 /// An open TAP device: raw Ethernet frames go in and out of it. The file
 /// descriptor closes itself on drop; when the device is persistent it stays.
 pub struct Tap {
@@ -143,6 +217,26 @@ impl Tap {
             .open("/dev/net/tun")?;
         let fd = OwnedFd::from(file);
         let mut req = ifreq(name, (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short)?;
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut req as *mut IfReq) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Tap { fd })
+    }
+
+    /// Opens a macvtap device (for bridged networking) by its ifindex: its
+    /// character device `/dev/tap<ifindex>` carries Ethernet frames.
+    ///
+    /// A macvtap fd defaults to carrying a `virtio-net` header before each
+    /// frame; `TUNSETIFF` with `IFF_TAP | IFF_NO_PI` (and not `IFF_VNET_HDR`)
+    /// turns that off, so what goes in and out is the raw frame the bus wants.
+    pub fn open_macvtap(ifindex: u32) -> io::Result<Tap> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/dev/tap{ifindex}"))?;
+        let fd = OwnedFd::from(file);
+        let mut req = ifreq("", (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short)?;
         let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut req as *mut IfReq) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
