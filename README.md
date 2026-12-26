@@ -94,6 +94,24 @@ L'interprete per ora esegue solo codice a 16 bit: non avvia i sistemi moderni.
 
 **Provati come sistemi ospiti:** Windows 11, Windows 10 a 32 bit, Linux Mint 27.
 
+## Sicurezza
+
+CardBox è software libero: il codice è tutto qui, chiunque può leggerlo e ricompilarlo. I programmi delle Guest Additions non sono firmati — una firma richiede un certificato a pagamento — ma si presentano con nome, icona e metadati onesti, e sono verificabili su VirusTotal.
+
+<a href="https://www.virustotal.com/gui/file/14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d">
+  <img src="docs/img/virustotal.png" alt="Setup.exe su VirusTotal: 0/70" width="760">
+</a>
+
+- **Setup.exe** → [**0/70** su VirusTotal](https://www.virustotal.com/gui/file/14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d): nessun antivirus lo segnala.
+- **Setup-Linux** → [1/65 su VirusTotal](https://www.virustotal.com/gui/file/67d4a7c86984e7e9a7b9ac5b9a6607e7acd28a7077d9aa9e54767837467fdcc9): l'unico a segnalarlo è Microsoft Defender, con un rilevamento automatico (`Wacatac.B!ml`), notoriamente fra i falsi positivi più frequenti. È per di più il motore di *Windows* applicato a un binario *Linux* (che su Windows non girerebbe mai): ClamAV e tutti gli altri lo danno pulito.
+
+I link mostrano sempre il risultato aggiornato. Per controllare di avere i file originali:
+
+```
+Setup.exe    14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d
+Setup-Linux  67d4a7c86984e7e9a7b9ac5b9a6607e7acd28a7077d9aa9e54767837467fdcc9
+```
+
 ## Licenza
 
 [MIT](LICENSE-MIT) oppure [Apache 2.0](LICENSE-APACHE), a scelta.
