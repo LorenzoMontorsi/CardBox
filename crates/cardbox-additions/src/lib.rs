@@ -57,9 +57,10 @@ mod tests {
         find("windows/winfsp-2.2.26323.msi");
         find("licenze/winfsp-GPL-3.txt");
         assert!(!find("linux/installa.sh").contains(&b'\r'));
-        for msi in ["x86", "x64"] {
-            find(&format!("windows/spice-vdagent-{msi}-0.10.0.msi"));
-        }
+        // The 64-bit agent is the newer nefarius build (file transfer);
+        // 32-bit keeps the older one (clipboard only).
+        find("windows/spice-vdagent-x64-0.13.0.msi");
+        find("windows/spice-vdagent-x86-0.10.0.msi");
         for system in ["w10-x86", "w10-amd64", "w11-amd64"] {
             for driver in [
                 "NetKVM/netkvm",
@@ -76,6 +77,7 @@ mod tests {
         // The GPL asks for the source next to the program.
         find("licenze/spice-vdagent-GPL-2.txt");
         find("licenze/vdagent-win-0.10.0.tar.xz");
+        find("licenze/vdagent-win-0.13.0.tar.xz");
         find("licenze/virtio-win.txt");
     }
 

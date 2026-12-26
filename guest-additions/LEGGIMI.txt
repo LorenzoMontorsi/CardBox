@@ -6,7 +6,8 @@ Windows 10 e 11: apri Setup.exe e premi Installa. Installa:
     Microsoft: non serve la modalita' test;
   - il servizio che adatta la risoluzione alla finestra (scheda video
     VirtIO GPU);
-  - l'agente per gli appunti condivisi;
+  - l'agente per gli appunti condivisi e per i file trascinati sulla
+    finestra (a 64 bit; a 32 bit, solo gli appunti);
   - le cartelle condivise, nell'unita' Z:.
 
 Linux: i driver ci sono gia'. Apri Setup-Linux: installa l'agente per gli
@@ -19,7 +20,10 @@ dal menu del disco, nella barra della finestra.
 Licenze (cartella licenze):
   - driver virtio-win 0.1.302, BSD a 3 clausole
     https://github.com/virtio-win/kvm-guest-drivers-windows
-  - spice-vdagent per Windows 0.10.0, GPL 2 o successiva, con i sorgenti
+  - agente vd_agent per Windows, GPL 2 o successiva, con i sorgenti:
+    a 64 bit il fork nefarius 0.13.0 (appunti e file trascinati),
+    https://github.com/nefarius/vd_agent
+    a 32 bit spice-vdagent 0.10.0 (solo appunti),
     https://www.spice-space.org/
 
   - WinFsp 2.2 - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
@@ -31,6 +35,7 @@ English
 -------
 Windows 10 and 11: run Setup.exe. It installs the virtio drivers, signed
 by Microsoft, the service that makes the resolution follow the window, and
-the shared clipboard agent and the shared folders (drive Z:). Linux: the
+the agent for the shared clipboard and dropped files, and the shared folders
+(drive Z:). Linux: the
 drivers are already there; Setup-Linux installs the clipboard agent and mounts
 the shared folders in /media/cardbox.

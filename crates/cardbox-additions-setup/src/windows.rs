@@ -187,7 +187,10 @@ pub fn tasks(cd: &Path) -> Result<Vec<Task>, String> {
     let (folder, msi) = variant(build(), &arch)?;
     let windows = cd.join("windows");
     let dir = windows.join(folder);
-    let msi = windows.join(format!("spice-vdagent-{msi}-0.10.0.msi"));
+    // The 64-bit agent is the nefarius build 0.13.0, which can receive dropped
+    // files; for 32-bit there is only the older 0.10.0 (clipboard, no files).
+    let version = if msi == "x64" { "0.13.0" } else { "0.10.0" };
+    let msi = windows.join(format!("spice-vdagent-{msi}-{version}.msi"));
     let winfsp = windows.join("winfsp-2.2.26323.msi");
     if !dir.is_dir() || !msi.is_file() || !winfsp.is_file() {
         return Err("Mancano i file di installazione: avvia il Setup dal CD.".into());
