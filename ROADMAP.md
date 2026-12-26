@@ -115,8 +115,14 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
      filtro pacchetti non ridistribuibile o da firmare noi), quindi lì si usa NAT o solo-host.
      macOS (`feth`) da fare.
 - virtio: più code per dispositivo
-- Guest Additions: Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
-  nel guest e sull'host
+- ✅ Guest Additions: Windows 7, 8 e 8.1. Usano i driver virtio-win **0.1.173** (l'ultima build con
+  catalogo firmato **SHA-1**, che questi sistemi validano da soli: la 0.1.190+ è SHA-256 e senza
+  l'update KB4474419 Windows 7 mostra il rosso "impossibile verificare l'autore"). Il Setup pre-carica
+  il certificato Red Hat in TrustedPublisher, così i driver si installano **senza alcun prompt né
+  modalità test**; aggiunge gli INF con la vecchia sintassi `pnputil -i -a` (`/add-driver` è solo da
+  Windows 8). Provato su Windows 7 Starter SP1 32-bit e Ultimate RTM 64-bit: install silenzioso e boot
+  da disco virtio confermati. 8/8.1 seguono lo stesso identico meccanismo (vendorizzati, non ancora
+  avviati su un guest reale). Niente viogpudo/viofs lì (esistono solo per Windows 10/11)
 - ✅ Disco virtio in un Windows già installato su IDE/SATA: il Setup delle Guest Additions pre-carica
   viostor (servizio boot-start + Critical Device Database per gli ID PCI virtio-blk), così dopo il
   passaggio del controller a virtio-blk Windows continua a bootare (da provare in un guest reale)

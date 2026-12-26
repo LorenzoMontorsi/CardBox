@@ -1,5 +1,7 @@
-//! Windows 10 and 11: drivers signed by Microsoft, the service of the video
-//! driver and the clipboard agent.
+//! Windows 7 through 11: the VirtIO drivers, the service of the video driver
+//! (Windows 10 and 11) and the clipboard agent. On Windows 7, 8 and 8.1 the
+//! drivers are the virtio-win 0.1.173 build, the last one with a SHA-1 signed
+//! catalog that those systems validate without the SHA-2 servicing update.
 
 use crate::Task;
 use std::os::windows::process::CommandExt;
@@ -42,17 +44,33 @@ fn build() -> u32 {
     v.build
 }
 
-/// The folder of the drivers and the architecture of the agent.
+/// The folder of the drivers and the architecture of the agent. Windows 7, 8
+/// and 8.1 get the virtio-win 0.1.173 drivers (SHA-1 catalog); Windows 10 and
+/// 11 the newer Microsoft-signed build.
 fn variant(build: u32, arch: &str) -> Result<(&'static str, &'static str), String> {
-    if build < 10240 {
-        return Err("Serve Windows 10 o successivo.".into());
-    }
-    match (arch.to_ascii_uppercase().as_str(), build >= 22000) {
-        ("AMD64", true) => Ok(("w11-amd64", "x64")),
-        ("AMD64", false) => Ok(("w10-amd64", "x64")),
-        ("X86", _) => Ok(("w10-x86", "x86")),
-        (other, _) => Err(format!("Processore non supportato: {other}.")),
-    }
+    let is64 = match arch.to_ascii_uppercase().as_str() {
+        "AMD64" => true,
+        "X86" => false,
+        other => return Err(format!("Processore non supportato: {other}.")),
+    };
+    let folder = if build >= 22000 {
+        if is64 {
+            "w11-amd64"
+        } else {
+            return Err("Windows 11 a 32-bit non esiste.".into());
+        }
+    } else if build >= 10240 {
+        if is64 { "w10-amd64" } else { "w10-x86" }
+    } else if build >= 9600 {
+        if is64 { "w8.1-amd64" } else { "w8.1-x86" }
+    } else if build >= 9200 {
+        if is64 { "w8-amd64" } else { "w8-x86" }
+    } else if build >= 7600 {
+        if is64 { "w7-amd64" } else { "w7-x86" }
+    } else {
+        return Err("Serve Windows 7 o successivo.".into());
+    };
+    Ok((folder, if is64 { "x64" } else { "x86" }))
 }
 
 /// A program of Windows. This one is 32-bit: on a 64-bit system the real
@@ -84,14 +102,74 @@ fn outcome(what: &str, code: i32) -> Result<bool, String> {
     }
 }
 
-fn drivers(dir: &Path) -> Result<bool, String> {
-    let mut cmd = Command::new(system_program("pnputil.exe"));
-    cmd.arg("/add-driver")
-        .arg(dir.join("*.inf"))
-        .args(["/subdirs", "/install"]);
-    let restart = outcome("pnputil", run(&mut cmd)?)?;
+/// Installs the VirtIO drivers in `dir` and stages viostor for the boot.
+///
+/// Windows 10 and 11 take the whole folder at once with `pnputil /add-driver`.
+/// Windows 7, 8 and 8.1 lack that switch, so there each INF goes in with the
+/// old `pnputil -i -a`; and first the Red Hat signing certificate is put in the
+/// Trusted Publishers store, so the SHA-1 signed drivers install with no prompt,
+/// the way VirtualBox does it. Without that step they still install, only with
+/// the benign "do you want to install this device software?" click.
+fn drivers(dir: &Path, legacy: bool) -> Result<bool, String> {
+    if !legacy {
+        let mut cmd = Command::new(system_program("pnputil.exe"));
+        cmd.arg("/add-driver")
+            .arg(dir.join("*.inf"))
+            .args(["/subdirs", "/install"]);
+        let restart = outcome("pnputil", run(&mut cmd)?)?;
+        preload_viostor(dir)?;
+        return Ok(restart);
+    }
+    trust_publisher(dir)?;
+    let mut restart = false;
+    for inf in infs(dir)? {
+        let mut cmd = Command::new(system_program("pnputil.exe"));
+        cmd.args(["-i", "-a"]).arg(&inf);
+        if outcome("pnputil", run(&mut cmd)?)? {
+            restart = true;
+        }
+    }
     preload_viostor(dir)?;
     Ok(restart)
+}
+
+/// Pre-trusts the Red Hat publisher so the SHA-1 signed Windows 7/8 drivers
+/// install silently. The certificate rides on the CD next to the driver folders.
+fn trust_publisher(dir: &Path) -> Result<(), String> {
+    let cert = dir
+        .parent()
+        .ok_or("Manca la cartella dei driver.")?
+        .join("redhat-virtio-2019.cer");
+    let mut cmd = Command::new(system_program("certutil.exe"));
+    cmd.args(["-addstore", "-f", "TrustedPublisher"]).arg(&cert);
+    match run(&mut cmd)? {
+        0 => Ok(()),
+        e => Err(format!("certutil: errore {e}")),
+    }
+}
+
+/// Every `.inf` in `dir` and one folder below (enough for our driver layout).
+fn infs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let read = |d: &Path| std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()));
+    let is_inf = |p: &Path| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
+    };
+    let mut found = Vec::new();
+    for entry in read(dir)? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            for sub in read(&path)? {
+                let p = sub.map_err(|e| e.to_string())?.path();
+                if is_inf(&p) {
+                    found.push(p);
+                }
+            }
+        } else if is_inf(&path) {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
 /// The real System32 for this (32-bit) process: Sysnative on 64-bit Windows.
@@ -247,40 +325,57 @@ pub fn tasks(cd: &Path) -> Result<Vec<Task>, String> {
     let arch = env("PROCESSOR_ARCHITEW6432")
         .or_else(|| env("PROCESSOR_ARCHITECTURE"))
         .unwrap_or_default();
-    let (folder, msi) = variant(build(), &arch)?;
+    let build = build();
+    let (folder, msi) = variant(build, &arch)?;
     let windows = cd.join("windows");
     let dir = windows.join(folder);
     // The 64-bit agent is the nefarius build 0.13.0, which can receive dropped
     // files; for 32-bit there is only the older 0.10.0 (clipboard, no files).
     let version = if msi == "x64" { "0.13.0" } else { "0.10.0" };
     let msi = windows.join(format!("spice-vdagent-{msi}-{version}.msi"));
-    let winfsp = windows.join("winfsp-2.2.26323.msi");
-    if !dir.is_dir() || !msi.is_file() || !winfsp.is_file() {
+    if !dir.is_dir() || !msi.is_file() {
         return Err("Mancano i file di installazione: avvia il Setup dal CD.".into());
     }
-    let (gpu, fs) = (dir.clone(), dir.clone());
-    Ok(vec![
-        Task {
-            title: "Driver",
-            detail: "Rete, disco, schermo e cartelle VirtIO (firmati); pre-carica il disco VirtIO per il boot",
-            run: Box::new(move || drivers(&dir)),
+    // Windows 7/8/8.1 take the older, SHA-1 signed drivers and the old pnputil.
+    let legacy = build < 10240;
+    let drv = dir.clone();
+    let mut tasks = vec![Task {
+        title: "Driver",
+        detail: if legacy {
+            "Rete, disco e porta seriale VirtIO (firmati); pre-carica il disco VirtIO per il boot"
+        } else {
+            "Rete, disco, schermo e cartelle VirtIO (firmati); pre-carica il disco VirtIO per il boot"
         },
-        Task {
+        run: Box::new(move || drivers(&drv, legacy)),
+    }];
+    // The video service and the shared folders exist only where their drivers
+    // ship (Windows 10 and 11); on 7/8/8.1 there is no viogpudo or viofs.
+    if dir.join("viogpudo").is_dir() {
+        let gpu = dir.clone();
+        tasks.push(Task {
             title: "Schermo",
             detail: "La risoluzione segue la finestra della macchina",
             run: Box::new(move || screen(&gpu)),
-        },
-        Task {
-            title: "Appunti condivisi",
-            detail: "Copia e incolla fra il computer e la macchina",
-            run: Box::new(move || install(&msi)),
-        },
-        Task {
+        });
+    }
+    tasks.push(Task {
+        title: "Appunti condivisi",
+        detail: "Copia e incolla fra il computer e la macchina",
+        run: Box::new(move || install(&msi)),
+    });
+    if dir.join("viofs").is_dir() {
+        let winfsp = windows.join("winfsp-2.2.26323.msi");
+        if !winfsp.is_file() {
+            return Err("Mancano i file di installazione: avvia il Setup dal CD.".into());
+        }
+        let fs = dir.clone();
+        tasks.push(Task {
             title: "Cartelle condivise",
             detail: "Le cartelle scelte nelle impostazioni, nell'unità Z:",
             run: Box::new(move || folders(&fs, &winfsp)),
-        },
-    ])
+        });
+    }
+    Ok(tasks)
 }
 
 pub fn restart() {
@@ -296,12 +391,25 @@ mod tests {
         assert_eq!(variant(26100, "AMD64"), Ok(("w11-amd64", "x64")));
         assert_eq!(variant(19045, "amd64"), Ok(("w10-amd64", "x64")));
         assert_eq!(variant(19045, "x86"), Ok(("w10-x86", "x86")));
+        assert_eq!(variant(9600, "AMD64"), Ok(("w8.1-amd64", "x64")));
+        assert_eq!(variant(9200, "x86"), Ok(("w8-x86", "x86")));
+        assert_eq!(variant(7601, "AMD64"), Ok(("w7-amd64", "x64")));
+        assert_eq!(variant(7600, "x86"), Ok(("w7-x86", "x86")));
         assert!(variant(26100, "ARM64").is_err());
-        assert!(variant(7601, "AMD64").is_err());
-        assert!(build() >= 10240);
-        // They are on the CD.
+        assert!(variant(7599, "AMD64").is_err()); // older than Windows 7
+        assert!(variant(26100, "X86").is_err()); // no 32-bit Windows 11
+        assert!(build() >= 10240); // the test host is Windows 10 or 11
+        // The driver files are on the CD. On this (Windows 10/11) host, the
+        // four tasks of the modern path are built.
         let cd = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest-additions");
         assert_eq!(tasks(&cd).unwrap().len(), 4);
+        // The legacy driver folders and the signing certificate are shipped too.
+        for folder in ["w7-amd64", "w7-x86", "w8-amd64", "w8-x86", "w8.1-amd64", "w8.1-x86"] {
+            let dir = cd.join("windows").join(folder);
+            assert!(dir.join("viostor").join("viostor.inf").is_file(), "{folder}");
+            assert!(infs(&dir).unwrap().len() >= 3, "{folder}");
+        }
+        assert!(cd.join("windows").join("redhat-virtio-2019.cer").is_file());
     }
 
     #[test]
