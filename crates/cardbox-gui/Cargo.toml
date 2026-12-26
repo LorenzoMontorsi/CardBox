@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control", "image-data"] }
 cpal = "0.18.2"
 cardbox-additions.workspace = true
 cardbox-core.workspace = true

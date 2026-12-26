@@ -32,6 +32,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../bmp.rs"]
+mod bmp;
 #[path = "../host_audio.rs"]
 mod host_audio;
 #[path = "../physical_keys.rs"]
@@ -653,11 +655,29 @@ fn change_disc(shared: &Shared, manager: &VmManager, vm: &str, image: Option<Pat
     });
 }
 
-/// Moves copied text between the clipboard of the host and the guest.
+/// A fingerprint of some pixels, to tell one picture from another without
+/// keeping it all. FNV-1a over the size and the bytes.
+fn picture_key(width: usize, height: usize, rgba: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in width
+        .to_le_bytes()
+        .iter()
+        .chain(height.to_le_bytes().iter())
+        .chain(rgba)
+    {
+        h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// Moves copied text and pictures between the clipboard of the host and the
+/// guest.
 struct HostClipboard {
     clipboard: Option<arboard::Clipboard>,
-    /// What the clipboard held when last seen: it is news only once.
+    /// What text the clipboard held when last seen: it is news only once.
     last: Option<String>,
+    /// The fingerprint of the last picture seen or set, to the same end.
+    last_image: Option<u64>,
     mode: ClipboardMode,
     /// Look at the clipboard again.
     look: bool,
@@ -668,6 +688,7 @@ impl HostClipboard {
         HostClipboard {
             clipboard: None,
             last: None,
+            last_image: None,
             mode: ClipboardMode::Disabled,
             look: true,
         }
@@ -681,11 +702,13 @@ impl HostClipboard {
             self.mode = mode;
             self.look = true;
             self.last = None;
+            self.last_image = None;
         }
         if mode == ClipboardMode::Disabled || !link.connected() {
             // An agent that comes back must hear again.
             self.look = true;
             self.last = None;
+            self.last_image = None;
             return;
         }
         if self.clipboard.is_none() {
@@ -696,19 +719,51 @@ impl HostClipboard {
         let Some(clipboard) = &mut self.clipboard else {
             return;
         };
+        // Something copied in the guest goes onto the host clipboard.
         if let Some(text) = link.take_received() {
             match clipboard.set_text(text.clone()) {
-                Ok(()) => self.last = Some(text),
+                Ok(()) => {
+                    self.last = Some(text);
+                    self.last_image = None;
+                }
                 Err(e) => log::warn!("clipboard: {e}"),
             }
         }
-        if self.look && focused {
+        if let Some(bmp) = link.take_received_image() {
+            if let Some((w, h, rgba)) = bmp::decode(&bmp) {
+                let key = picture_key(w as usize, h as usize, &rgba);
+                let image = arboard::ImageData {
+                    width: w as usize,
+                    height: h as usize,
+                    bytes: rgba.into(),
+                };
+                match clipboard.set_image(image) {
+                    Ok(()) => {
+                        self.last_image = Some(key);
+                        self.last = None;
+                    }
+                    Err(e) => log::warn!("clipboard: {e}"),
+                }
+            }
+        }
+        // Something copied on the host is offered to the guest. Text wins
+        // when both are there; most things on the clipboard are one or
+        // the other. Nothing there is not an error.
+        if self.look && focused && mode.to_guest() {
             self.look = false;
-            // No text there is not an error.
-            if let (true, Ok(text)) = (mode.to_guest(), clipboard.get_text()) {
-                if self.last.as_ref() != Some(&text) && !text.is_empty() {
+            if let Some(text) = clipboard.get_text().ok().filter(|t| !t.is_empty()) {
+                if self.last.as_ref() != Some(&text) {
                     link.offer(&text);
                     self.last = Some(text);
+                    self.last_image = None;
+                }
+            } else if let Ok(image) = clipboard.get_image() {
+                let key = picture_key(image.width, image.height, &image.bytes);
+                if self.last_image != Some(key) {
+                    let bmp = bmp::encode(image.width as u32, image.height as u32, &image.bytes);
+                    link.offer_image(&bmp);
+                    self.last_image = Some(key);
+                    self.last = None;
                 }
             }
         }

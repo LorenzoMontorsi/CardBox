@@ -16,8 +16,10 @@ pub const PORT_NAME: &str = "com.redhat.spice.0";
 
 /// Longest text that crosses, in bytes.
 const MAX_TEXT: usize = 16 << 20;
+/// Longest image (uncompressed BMP) that crosses, in bytes.
+const MAX_IMAGE: usize = 64 << 20;
 /// Longest message kept; longer ones are read and thrown away.
-const MAX_MESSAGE: usize = MAX_TEXT + 64;
+const MAX_MESSAGE: usize = MAX_IMAGE + 64;
 const MAX_CHUNK: usize = 2048;
 const MESSAGE_HEADER: usize = 20;
 
@@ -35,6 +37,8 @@ const CAP_GUEST_CRLF: u32 = 1 << 9;
 
 const TYPE_NONE: u32 = 0;
 const TYPE_TEXT: u32 = 1;
+/// A bitmap, the one image format both agents (Windows and Linux) share.
+const TYPE_IMAGE_BMP: u32 = 3;
 
 #[derive(Default)]
 struct Shared {
@@ -42,10 +46,15 @@ struct Shared {
     connected: bool,
     /// Text the host has copied.
     offer: Option<Arc<str>>,
+    /// An image (BMP bytes) the host has copied. At most one of `offer` and
+    /// `offer_image` is set: the clipboard holds one thing at a time.
+    offer_image: Option<Arc<[u8]>>,
     /// The guest has not heard of it yet.
     announce: bool,
     /// Text the guest has copied, on its way to the host.
     received: Option<String>,
+    /// An image (BMP bytes) the guest has copied, on its way to the host.
+    received_image: Option<Vec<u8>>,
 }
 
 /// What the machine and its window share about the clipboard.
@@ -62,9 +71,11 @@ impl AgentLink {
         s.mode = mode;
         if !mode.to_guest() {
             s.offer = None;
+            s.offer_image = None;
         }
         if !mode.to_host() {
             s.received = None;
+            s.received_image = None;
         }
     }
 
@@ -83,6 +94,18 @@ impl AgentLink {
         let mut s = self.lock();
         if s.mode.to_guest() && text.len() <= MAX_TEXT {
             s.offer = Some(text.into());
+            s.offer_image = None;
+            s.announce = true;
+        }
+    }
+
+    /// The host has copied an image, as the bytes of a BMP file: the guest
+    /// may paste it. Like [`offer`](Self::offer), but for a picture.
+    pub fn offer_image(&self, bmp: &[u8]) {
+        let mut s = self.lock();
+        if s.mode.to_guest() && bmp.len() <= MAX_IMAGE {
+            s.offer_image = Some(bmp.into());
+            s.offer = None;
             s.announce = true;
         }
     }
@@ -96,6 +119,11 @@ impl AgentLink {
     /// Text copied in the guest since the last call.
     pub fn take_received(&self) -> Option<String> {
         self.lock().received.take()
+    }
+
+    /// An image (BMP bytes) copied in the guest since the last call.
+    pub fn take_received_image(&self) -> Option<Vec<u8>> {
+        self.lock().received_image.take()
     }
 }
 
@@ -160,7 +188,7 @@ impl Agent {
         crate::load_fields!(r, self; input, message, skip, caps);
         let mut s = self.link.lock();
         s.connected = self.caps != 0;
-        s.announce = s.offer.is_some();
+        s.announce = s.offer.is_some() || s.offer_image.is_some();
         Ok(())
     }
 
@@ -199,9 +227,19 @@ impl Agent {
         if self.caps & CAP_BY_DEMAND == 0 {
             return;
         }
-        if std::mem::take(&mut self.link.lock().announce) {
-            self.clipboard(MSG_GRAB, TYPE_TEXT, &[], out);
+        let mut s = self.link.lock();
+        if !std::mem::take(&mut s.announce) {
+            return;
         }
+        let what = if s.offer.is_some() {
+            TYPE_TEXT
+        } else if s.offer_image.is_some() {
+            TYPE_IMAGE_BMP
+        } else {
+            return;
+        };
+        drop(s);
+        self.clipboard(MSG_GRAB, what, &[], out);
     }
 
     /// Takes bytes written by the guest.
@@ -280,29 +318,54 @@ impl Agent {
                 // The clipboard is now of the guest.
                 let mut s = self.link.lock();
                 s.offer = None;
+                s.offer_image = None;
                 s.announce = false;
                 drop(s);
-                let text = data.chunks_exact(4).any(|t| word(t, 0) == Some(TYPE_TEXT));
-                if text && mode.to_host() {
-                    self.clipboard(MSG_REQUEST, TYPE_TEXT, &[], out);
+                let has = |t: u32| data.chunks_exact(4).any(|c| word(c, 0) == Some(t));
+                if mode.to_host() {
+                    // Text wins over a picture when both are on the clipboard.
+                    if has(TYPE_TEXT) {
+                        self.clipboard(MSG_REQUEST, TYPE_TEXT, &[], out);
+                    } else if has(TYPE_IMAGE_BMP) {
+                        self.clipboard(MSG_REQUEST, TYPE_IMAGE_BMP, &[], out);
+                    }
                 }
             }
             MSG_REQUEST => {
-                let offer = self.link.lock().offer.clone();
-                match offer {
-                    Some(text) if word(data, 0) == Some(TYPE_TEXT) => {
+                let s = self.link.lock();
+                match word(data, 0) {
+                    Some(TYPE_TEXT) if s.offer.is_some() => {
+                        let text = s.offer.clone().unwrap();
+                        drop(s);
                         let text = line_ends(&text, self.caps & CAP_GUEST_CRLF != 0);
                         self.clipboard(MSG_CLIPBOARD, TYPE_TEXT, text.as_bytes(), out);
                     }
+                    Some(TYPE_IMAGE_BMP) if s.offer_image.is_some() => {
+                        let bmp = s.offer_image.clone().unwrap();
+                        drop(s);
+                        self.clipboard(MSG_CLIPBOARD, TYPE_IMAGE_BMP, &bmp, out);
+                    }
                     // Programs there are waiting for an answer.
-                    _ => self.clipboard(MSG_CLIPBOARD, TYPE_NONE, &[], out),
+                    _ => {
+                        drop(s);
+                        self.clipboard(MSG_CLIPBOARD, TYPE_NONE, &[], out);
+                    }
                 }
             }
             _ => {
-                if word(data, 0) == Some(TYPE_TEXT) && mode.to_host() {
-                    let text = String::from_utf8_lossy(&data[4..]);
-                    let text = line_ends(text.trim_end_matches('\0'), cfg!(windows));
-                    self.link.lock().received = Some(text);
+                if !mode.to_host() {
+                    return;
+                }
+                match word(data, 0) {
+                    Some(TYPE_TEXT) => {
+                        let text = String::from_utf8_lossy(&data[4..]);
+                        let text = line_ends(text.trim_end_matches('\0'), cfg!(windows));
+                        self.link.lock().received = Some(text);
+                    }
+                    Some(TYPE_IMAGE_BMP) => {
+                        self.link.lock().received_image = Some(data[4..].to_vec());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -394,6 +457,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn host_image_goes_to_the_guest() {
+        let (link, mut a) = agent(ClipboardMode::Bidirectional, CAP_BY_DEMAND);
+        let bmp = b"BM\x01\x02\x03\x04 a picture".to_vec();
+        link.offer_image(&bmp);
+        let mut out = Vec::new();
+        a.sync(&mut out);
+        // The guest is told a picture is there, not text.
+        assert_eq!(messages(&out), [(MSG_GRAB, words(&[TYPE_IMAGE_BMP]))]);
+        out.clear();
+        a.receive(&message(MSG_REQUEST, &words(&[TYPE_IMAGE_BMP])), &mut out);
+        let mut want = words(&[TYPE_IMAGE_BMP]);
+        want.extend_from_slice(&bmp);
+        assert_eq!(messages(&out), [(MSG_CLIPBOARD, want)]);
+    }
+
+    #[test]
+    fn guest_image_comes_to_the_host() {
+        let (link, mut a) = agent(ClipboardMode::Bidirectional, CAP_BY_DEMAND);
+        let mut out = Vec::new();
+        a.receive(&message(MSG_GRAB, &words(&[TYPE_IMAGE_BMP])), &mut out);
+        assert_eq!(messages(&out), [(MSG_REQUEST, words(&[TYPE_IMAGE_BMP]))]);
+        let mut data = words(&[TYPE_IMAGE_BMP]);
+        data.extend_from_slice(b"BM the bytes of the picture");
+        for part in message(MSG_CLIPBOARD, &data).chunks(8) {
+            a.receive(part, &mut out);
+        }
+        assert_eq!(
+            link.take_received_image().as_deref(),
+            Some(&b"BM the bytes of the picture"[..])
+        );
+        assert_eq!(link.take_received_image(), None);
+    }
+
+    #[test]
+    fn text_is_preferred_to_a_picture() {
+        let (_link, mut a) = agent(ClipboardMode::Bidirectional, CAP_BY_DEMAND);
+        let mut out = Vec::new();
+        // The guest has both on its clipboard: the host asks for the text.
+        a.receive(
+            &message(MSG_GRAB, &words(&[TYPE_IMAGE_BMP, TYPE_TEXT])),
+            &mut out,
+        );
+        assert_eq!(messages(&out), [(MSG_REQUEST, words(&[TYPE_TEXT]))]);
+    }
+
+    #[test]
     fn each_direction_can_be_closed() {
         let caps = CAP_BY_DEMAND;
         let grab = message(MSG_GRAB, &words(&[TYPE_TEXT]));
@@ -435,10 +544,10 @@ pub(crate) mod tests {
         a.receive(&words(&[1, 4, 7]), &mut out);
         a.opened(true, &mut out);
         // A message too long to keep is read to its end, then all is well.
-        let mut long = words(&[1, MESSAGE_HEADER as u32, 1, MSG_CLIPBOARD, 0, 0, 40 << 20]);
+        let mut long = words(&[1, MESSAGE_HEADER as u32, 1, MSG_CLIPBOARD, 0, 0, 80 << 20]);
         let mut chunk = words(&[1, MAX_CHUNK as u32]);
         chunk.resize(8 + MAX_CHUNK, 0);
-        for _ in 0..(40 << 20) / MAX_CHUNK {
+        for _ in 0..(80 << 20) / MAX_CHUNK {
             long.extend_from_slice(&chunk);
         }
         a.receive(&long, &mut out);
