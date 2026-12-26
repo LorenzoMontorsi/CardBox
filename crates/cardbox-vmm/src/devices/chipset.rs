@@ -8,11 +8,92 @@ use super::pit::Pit;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// The periodic interrupt of the MC146818 RTC (IRQ8). Windows 7 and earlier
+/// drive the system clock from it (`HalpInitializeClock`), so
+/// [`crate::devices::cmos`] forwards the rate (register A) and the enable
+/// (register B bit 6, PIE) here, and the chipset's timer loop raises IRQ8 like
+/// the PIT raises IRQ0. Without it those guests bugcheck 0x5C at boot.
+#[derive(Clone)]
+struct RtcTimer {
+    /// Register B bit 6 (PIE): the periodic interrupt is on.
+    enabled: bool,
+    /// The period from register A's rate, or None when the rate is 0.
+    period: Option<Duration>,
+    /// When the next interrupt is due.
+    next: Option<Instant>,
+    /// Register C flags (IRQF|PF) are pending until the guest reads them.
+    flag: bool,
+}
+
+impl RtcTimer {
+    /// The default register A (0x26) selects 1024 Hz.
+    fn new() -> Self {
+        RtcTimer {
+            enabled: false,
+            period: Self::period_of(0x26),
+            next: None,
+            flag: false,
+        }
+    }
+
+    /// The period of register A's rate select (bits 3:0): 32768 >> (rate-1) Hz.
+    fn period_of(reg_a: u8) -> Option<Duration> {
+        let rate = (reg_a & 0x0F) as u32;
+        if rate == 0 {
+            return None;
+        }
+        let hz = 32_768u32 >> (rate - 1);
+        (hz != 0).then(|| Duration::from_nanos(1_000_000_000 / hz as u64))
+    }
+
+    fn reschedule(&mut self, now: Instant) {
+        self.next = match (self.enabled, self.period) {
+            (true, Some(p)) => Some(now + p),
+            _ => None,
+        };
+    }
+
+    fn set_rate(&mut self, reg_a: u8, now: Instant) {
+        self.period = Self::period_of(reg_a);
+        self.reschedule(now);
+    }
+
+    fn set_enabled(&mut self, on: bool, now: Instant) {
+        self.enabled = on;
+        self.reschedule(now);
+    }
+
+    /// Advances one period; returns true when IRQ8 must be raised. Call again
+    /// to deliver ticks that are still overdue.
+    fn tick(&mut self, now: Instant) -> bool {
+        let (Some(due), Some(p)) = (self.next, self.period) else {
+            return false;
+        };
+        if !self.enabled || now < due {
+            return false;
+        }
+        let p = p.max(Duration::from_micros(100));
+        let mut next = due + p;
+        if now.saturating_duration_since(next) > p * 100 {
+            next = now + p; // far behind (host busy, IRQ8 masked): drop the backlog
+        }
+        self.next = Some(next);
+        self.flag = true;
+        true
+    }
+
+    /// Reads register C: the pending flags (IRQF|PF), then clears them.
+    fn read_c(&mut self) -> u8 {
+        if std::mem::take(&mut self.flag) { 0xC0 } else { 0 }
+    }
+}
+
 pub struct Chipset {
     pub pic: DualPic,
     /// Present when the hypervisor emulates the local APIC.
     pub ioapic: Option<IoApic>,
     pub pit: Pit,
+    rtc: RtcTimer,
     /// Port 0x61 bits 0-3 (PIT gate 2, speaker, parity/check enables).
     port61: u8,
     /// PCI pins asserted on each I/O APIC input (wired-OR).
@@ -68,20 +149,39 @@ impl Chipset {
                 .is_some_and(|io| io.pin_pending(0) || io.pin_pending(2))
     }
 
-    /// Raises IRQ0 if the PIT has fired.
+    /// The PIC or the local APIC still holds an IRQ8 (RTC) the guest has not
+    /// taken.
+    fn irq8_waiting(&self) -> bool {
+        (self.pic.requested(8) && !self.pic.masked(8))
+            || self.ioapic.as_ref().is_some_and(|io| io.pin_pending(8))
+    }
+
+    /// Raises IRQ0 if the PIT has fired, and IRQ8 if the RTC has.
     pub fn update_timers(&mut self, now: Instant) {
+        if self.paused.is_some() {
+            return;
+        }
         // One tick at a time: the next one is raised once the guest has
         // taken the previous interrupt (an edge on a latched IRR is lost).
-        if self.paused.is_none() && !self.irq0_waiting() && self.pit.tick(now) {
+        if !self.irq0_waiting() && self.pit.tick(now) {
             self.pulse(0);
+        }
+        if !self.irq8_waiting() && self.rtc.tick(now) {
+            self.pulse(8);
         }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.paused.is_some() || self.irq0_waiting() {
-            return None; // waiting for the guest to take IRQ0
+        if self.paused.is_some() {
+            return None;
         }
-        self.pit.next_deadline()
+        // Each timer is ignored while the guest has not taken its interrupt.
+        let pit = (!self.irq0_waiting()).then(|| self.pit.next_deadline()).flatten();
+        let rtc = (!self.irq8_waiting()).then_some(self.rtc.next).flatten();
+        match (pit, rtc) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -101,6 +201,7 @@ impl ChipsetHandle {
                 pic: DualPic::new(),
                 ioapic: None,
                 pit: Pit::new(),
+                rtc: RtcTimer::new(),
                 port61: 0,
                 pci_lines: [0; 24],
                 start: Instant::now(),
@@ -119,6 +220,7 @@ impl ChipsetHandle {
         let mut io = IoApic::new(sink);
         io.set_paced(0);
         io.set_paced(2);
+        io.set_paced(8); // the RTC periodic interrupt, like the PIT on IRQ0
         self.lock().ioapic = Some(io);
     }
 
@@ -136,6 +238,24 @@ impl ChipsetHandle {
     pub fn set_pci_irq(&self, pic: Option<u8>, gsi: u8, asserted: bool) {
         self.lock().set_pci_irq(pic, gsi, asserted);
         self.0.1.notify_all();
+    }
+
+    /// RTC register A was written: the periodic rate (bits 3:0).
+    pub fn rtc_write_a(&self, value: u8) {
+        self.lock().rtc.set_rate(value, Instant::now());
+        self.notify(); // a sooner deadline may apply
+    }
+
+    /// RTC register B was written: `pie` is the periodic-interrupt-enable bit.
+    pub fn rtc_set_pie(&self, pie: bool) {
+        self.lock().rtc.set_enabled(pie, Instant::now());
+        self.notify();
+    }
+
+    /// Reads and clears RTC register C (the interrupt flags), which the guest's
+    /// handler reads to acknowledge the periodic interrupt.
+    pub fn rtc_read_c(&self) -> u8 {
+        self.lock().rtc.read_c()
     }
 
     /// Stops the timers since a moment, until [`PortDevice::paused_for`].
@@ -200,6 +320,11 @@ impl PortDevice for ChipsetPorts {
         if let Some(io) = &c.ioapic {
             io.save(w);
         }
+        // RTC periodic timer.
+        w.put(&c.rtc.enabled);
+        w.put(&c.rtc.period.map_or(0u64, |p| p.as_nanos() as u64));
+        w.opt_time(c.rtc.next);
+        w.put(&c.rtc.flag);
         crate::save_fields!(w, c; port61, pci_lines);
         w.time(c.start);
     }
@@ -218,6 +343,12 @@ impl PortDevice for ChipsetPorts {
                 ));
             }
         }
+        // RTC periodic timer.
+        c.rtc.enabled = r.get()?;
+        let rtc_nanos: u64 = r.get()?;
+        c.rtc.period = (rtc_nanos != 0).then(|| Duration::from_nanos(rtc_nanos));
+        c.rtc.next = r.opt_time()?;
+        c.rtc.flag = r.get()?;
         crate::load_fields!(r, c; port61, pci_lines);
         c.start = r.time()?;
         drop(c);
@@ -228,6 +359,7 @@ impl PortDevice for ChipsetPorts {
     fn paused_for(&mut self, time: Duration) {
         let mut c = self.0.lock();
         c.pit.paused_for(time);
+        c.rtc.next = c.rtc.next.map(|t| t + time);
         c.start += time;
         c.paused = None;
         drop(c);

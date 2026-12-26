@@ -1,6 +1,7 @@
 //! MC146818 CMOS/RTC (ports 0x70-0x71): clock and BIOS configuration NVRAM.
 
 use super::PortDevice;
+use super::chipset::ChipsetHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const REG_A: usize = 0x0A;
@@ -13,6 +14,9 @@ pub struct Cmos {
     nvram: [u8; 128],
     /// The clock shows the local time of the host, not UTC.
     local: bool,
+    /// Register A (rate) and B (PIE) feed the RTC periodic timer here, which
+    /// raises IRQ8; register C reads its flags back.
+    chipset: ChipsetHandle,
 }
 
 /// Seconds to add to UTC for the local time of the host, now.
@@ -78,14 +82,8 @@ fn civil(secs: u64) -> (u32, u32, u32, u32, u32, u32, u32) {
     )
 }
 
-impl Default for Cmos {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Cmos {
-    pub fn new() -> Self {
+    pub fn new(chipset: ChipsetHandle) -> Self {
         let mut nvram = [0u8; 128];
         nvram[REG_A] = 0x26; // 32.768 kHz, 1024 Hz periodic rate
         nvram[REG_B] = 0x02; // 24 hour, BCD
@@ -94,6 +92,7 @@ impl Cmos {
             index: 0,
             nvram,
             local: false,
+            chipset,
         }
     }
 
@@ -155,7 +154,7 @@ impl Cmos {
             0x09 => self.encode(y % 100),
             0x32 => self.encode(y / 100),
             REG_A => self.nvram[REG_A] & 0x7F, // update never in progress
-            REG_C => std::mem::take(&mut self.nvram[REG_C]),
+            REG_C => self.chipset.rtc_read_c(),
             _ => self.nvram[i],
         }
     }
@@ -180,12 +179,21 @@ impl PortDevice for Cmos {
     }
 
     fn write(&mut self, offset: u16, _: u8, value: u32) {
+        let v = value as u8;
         match offset {
             0 => self.index = (value & 0x7F) as usize, // bit 7 masks NMI
             _ => match self.index {
                 REG_C | REG_D => {}
                 0x00..=0x09 | 0x32 => {} // the clock follows the host
-                i => self.nvram[i] = value as u8,
+                REG_A => {
+                    self.nvram[REG_A] = v;
+                    self.chipset.rtc_write_a(v); // periodic rate
+                }
+                REG_B => {
+                    self.nvram[REG_B] = v;
+                    self.chipset.rtc_set_pie(v & 0x40 != 0); // periodic interrupt enable
+                }
+                i => self.nvram[i] = v,
             },
         }
     }
@@ -197,7 +205,7 @@ mod tests {
 
     #[test]
     fn memory_and_clock() {
-        let mut c = Cmos::new();
+        let mut c = Cmos::new(ChipsetHandle::new());
         c.set_memory(64 << 20, 0);
         assert_eq!(
             c.get(0x34) as u32 | (c.get(0x35) as u32) << 8,

@@ -824,7 +824,7 @@ impl Machine {
             bus.map_at(cs, base, len, base);
         }
 
-        let mut cmos = Cmos::new();
+        let mut cmos = Cmos::new(chipset.clone());
         cmos.set_local(cfg.local_clock());
         let high = mem.ram_bytes() - mem.low_ram_bytes();
         cmos.set_memory(mem.low_ram_bytes(), high);
