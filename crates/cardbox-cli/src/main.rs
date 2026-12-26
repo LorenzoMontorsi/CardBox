@@ -136,7 +136,7 @@ enum Command {
         vm: String,
         #[arg(long, default_value_t = 1)]
         adapter: usize,
-        /// nat, natnetwork, internal, none (cable unplugged) or off (adapter disabled).
+        /// nat, natnetwork, hostonly, bridged, internal, none (cable unplugged) or off (adapter disabled).
         #[arg(long)]
         attach: Option<String>,
         /// Card model: e1000 or virtio.
@@ -148,6 +148,12 @@ enum Command {
         /// Name of the NAT network (implies --attach natnetwork).
         #[arg(long)]
         natnet: Option<String>,
+        /// Name of the host-only network (implies --attach hostonly).
+        #[arg(long)]
+        hostonly: Option<String>,
+        /// Name of the bridged network group (implies --attach bridged).
+        #[arg(long)]
+        bridged: Option<String>,
         /// A MAC address, or "random".
         #[arg(long)]
         mac: Option<String>,
@@ -442,6 +448,12 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             (true, NetAttachment::Internal) => format!("internal network '{}'", n.internal_network),
             (true, NetAttachment::NatNetwork) => {
                 format!("NAT network '{}'", n.internal_network)
+            }
+            (true, NetAttachment::HostOnly) => {
+                format!("host-only '{}'", n.internal_network)
+            }
+            (true, NetAttachment::Bridged) => {
+                format!("bridged '{}'", n.internal_network)
             }
         };
         println!(
@@ -793,6 +805,8 @@ fn run(cli: Cli) -> Result<i32> {
             model,
             intnet,
             natnet,
+            hostonly,
+            bridged,
             mac,
             forward,
             unforward,
@@ -828,9 +842,20 @@ fn run(cli: Cli) -> Result<i32> {
                     n.enabled = true;
                     n.attachment = NetAttachment::NatNetwork;
                 }
+                Some("hostonly") | Some("host-only") => {
+                    n.enabled = true;
+                    n.attachment = NetAttachment::HostOnly;
+                }
+                Some("bridged") | Some("bridge") => {
+                    n.enabled = true;
+                    n.attachment = NetAttachment::Bridged;
+                }
                 Some("off") => n.enabled = false,
                 Some(other) => {
-                    bail!("unknown attachment '{other}' (nat, natnetwork, internal, none, off)")
+                    bail!(
+                        "unknown attachment '{other}' \
+                         (nat, natnetwork, hostonly, bridged, internal, none, off)"
+                    )
                 }
             }
             if let Some(m) = model {
@@ -854,6 +879,22 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 n.enabled = true;
                 n.attachment = NetAttachment::NatNetwork;
+                n.internal_network = name;
+            }
+            if let Some(name) = hostonly {
+                if !valid_network_name(&name) {
+                    bail!("invalid network name '{name}' (letters, digits, '-', '_', '.')");
+                }
+                n.enabled = true;
+                n.attachment = NetAttachment::HostOnly;
+                n.internal_network = name;
+            }
+            if let Some(name) = bridged {
+                if !valid_network_name(&name) {
+                    bail!("invalid network name '{name}' (letters, digits, '-', '_', '.')");
+                }
+                n.enabled = true;
+                n.attachment = NetAttachment::Bridged;
                 n.internal_network = name;
             }
             match mac.as_deref() {

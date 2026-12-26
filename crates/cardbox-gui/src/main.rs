@@ -164,6 +164,8 @@ impl State {
                     NetAttachment::None => "non connessa".to_string(),
                     NetAttachment::Internal => format!("rete interna '{}'", n.internal_network),
                     NetAttachment::NatNetwork => format!("rete NAT '{}'", n.internal_network),
+                    NetAttachment::HostOnly => format!("solo host '{}'", n.internal_network),
+                    NetAttachment::Bridged => format!("con ponte '{}'", n.internal_network),
                 };
                 let model = match n.model {
                     NicModel::E1000 => "Intel PRO/1000 MT",
@@ -712,6 +714,8 @@ fn main() -> Result<()> {
                     1 => NetAttachment::None,
                     2 => NetAttachment::Internal,
                     3 => NetAttachment::NatNetwork,
+                    4 => NetAttachment::HostOnly,
+                    5 => NetAttachment::Bridged,
                     _ => NetAttachment::Nat,
                 };
             }

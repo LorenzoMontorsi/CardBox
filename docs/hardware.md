@@ -47,8 +47,13 @@ Un PC standard (i440FX/PIIX3, APIC, ACPI, VGA, USB), pensato per qualsiasi siste
   oppure paravirtualizzate **virtio-net** (virtio 1.0 con MSI-X e interfaccia legacy, driver inclusi in Linux),
   collegate a una **NAT in modalità utente** come quella di VirtualBox: rete 10.0.2.0/24 con DHCP,
   DNS (risolto dall'host), TCP/UDP e **ping** verso Internet (senza privilegi di amministratore) e **inoltro delle porte**
-  (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso. In alternativa una
-  **rete interna** con nome, che collega tra loro le macchine come la "Rete interna" di VirtualBox
+  (in ascolto su 127.0.0.1 dell'host); il gateway 10.0.2.2 è l'host stesso. In alternativa:
+  **rete interna** con nome (macchine fra loro, come la "Rete interna" di VirtualBox); **rete NAT**
+  con nome (macchine fra loro *e* Internet, un indirizzo distinto a testa via DHCP, ognuna con la sua
+  NAT); **solo host** (macchine fra loro e con l'host, isolate da Internet); **con ponte** (la macchina
+  sulla LAN fisica, indirizzo dal router). Interna e NAT-network girano in modalità utente senza
+  driver; solo-host e con-ponte usano sull'host una scheda di rete virtuale TAP — su Windows il driver
+  firmato `tap-windows6` di OpenVPN, installato all'occorrenza (serve l'amministratore una volta)
 - Controller dei dischi a scelta per macchina: **IDE PIIX3** con DMA bus-master (dischi sul canale
   primario, **CD-ROM ATAPI** sul secondario, boot El Torito) oppure **SATA AHCI** (Intel ICH9: LBA48,
   NCQ a 32 comandi, CD ATAPI, boot dal BIOS) oppure dischi paravirtualizzati **virtio-blk**

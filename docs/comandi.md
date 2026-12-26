@@ -42,7 +42,10 @@ cardbox modify Ubuntu --storage sata              # ide | sata (AHCI) | virtio
 cardbox nic Ubuntu --adapter 1 --model virtio     # e1000 | virtio
 cardbox nic Ubuntu --adapter 1 --attach nat --forward tcp:2222:22
 cardbox nic Ubuntu --adapter 2 --intnet lab       # rete interna 'lab' tra macchine
-cardbox nic Ubuntu --adapter 3 --attach off      # nat | internal | none | off; --mac random
+cardbox nic Ubuntu --adapter 2 --natnet lab       # come la NAT, ma le macchine si vedono + Internet
+cardbox nic Ubuntu --adapter 2 --hostonly lab     # macchine + host, isolate da Internet
+cardbox nic Ubuntu --adapter 2 --bridged casa     # direttamente sulla LAN fisica (Windows: scheda TAP)
+cardbox nic Ubuntu --adapter 3 --attach off      # nat|natnetwork|hostonly|bridged|internal|none|off; --mac random
 cardbox cdrom Ubuntu --eject
 cardbox cdrom Windows --additions                 # driver virtio e agente per gli appunti
 cardbox modify Ubuntu --clipboard both            # off | to-guest | to-host | both

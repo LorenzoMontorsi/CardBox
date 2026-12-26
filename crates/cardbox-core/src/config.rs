@@ -196,6 +196,15 @@ pub enum NetAttachment {
     /// own user-mode NAT to the outside and gets a distinct address, shared
     /// over the same bus as [`Internal`](Self::Internal).
     NatNetwork,
+    /// VirtualBox's "host-only": an isolated named network whose machines see
+    /// each other and the host, but not the outside. The host gets an address
+    /// on the segment; each machine gets a distinct one by DHCP. No driver on
+    /// Unix; on Windows the host side uses the bundled TAP adapter.
+    HostOnly,
+    /// VirtualBox's "bridged": the machine sits directly on the host's physical
+    /// network and gets its address from that network. On Windows the host's
+    /// TAP adapter is joined to a bridge with the physical card.
+    Bridged,
     /// Cable unplugged.
     None,
 }
@@ -674,7 +683,10 @@ impl VmConfig {
         for (i, n) in self.network.iter().enumerate() {
             if matches!(
                 n.attachment,
-                NetAttachment::Internal | NetAttachment::NatNetwork
+                NetAttachment::Internal
+                    | NetAttachment::NatNetwork
+                    | NetAttachment::HostOnly
+                    | NetAttachment::Bridged
             ) && !valid_network_name(&n.internal_network)
             {
                 return Err(crate::Error::Invalid(format!(

@@ -272,6 +272,8 @@ pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
                     NetAttachment::None => 1,
                     NetAttachment::Internal => 2,
                     NetAttachment::NatNetwork => 3,
+                    NetAttachment::HostOnly => 4,
+                    NetAttachment::Bridged => 5,
                 },
                 model: match n.model {
                     NicModel::E1000 => 0,

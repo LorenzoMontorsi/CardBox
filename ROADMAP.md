@@ -106,10 +106,11 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    con BIOS, Windows 11 con UEFI e Secure Boot), anche dopo la ripresa di uno stato salvato
 23. ✅ Cartelle condivise (virtio-fs, con un server FUSE proprio) e Setup grafico delle Guest
    Additions per Windows e Linux, un solo file senza runtime da installare
-24. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+24. ✅ Rete NAT con nome: le macchine si vedono tra loro *e* vanno su Internet, un indirizzo a testa
+25. 🔧 Solo-host e con-ponte: scheda di rete virtuale TAP sull'host (su Windows il driver firmato
+   `tap-windows6` di OpenVPN, impacchettato e installato all'occorrenza; Linux/macOS ancora da fare)
 - virtio: più code per dispositivo
-- Guest Additions: immagini negli appunti, trascinamento di file (c'è già nel protocollo SPICE),
-  Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
+- Guest Additions: Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
   nel guest e sull'host
 - Disco virtio in un Windows già installato su IDE/SATA: far caricare viostor prima di cambiare controller
 - Salvataggio dello stato: comprimere la RAM (2 GB richiedono minuti su un disco USB)

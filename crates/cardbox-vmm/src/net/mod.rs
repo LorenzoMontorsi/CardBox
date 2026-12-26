@@ -7,10 +7,13 @@
 
 pub mod dhcp;
 pub mod dns;
+pub mod hostnet;
 pub mod intnet;
 pub mod nat;
 pub mod natnet;
 pub mod ping;
+#[cfg(windows)]
+pub mod tap_windows;
 
 use std::net::Ipv4Addr;
 

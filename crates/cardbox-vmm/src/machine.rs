@@ -1017,6 +1017,22 @@ impl Machine {
                     from_guest,
                     deliver,
                 ),
+                NetAttachment::HostOnly => crate::net::hostnet::spawn(
+                    &net_dir(),
+                    &n.internal_network,
+                    crate::net::hostnet::Kind::HostOnly,
+                    mac,
+                    from_guest,
+                    deliver,
+                ),
+                NetAttachment::Bridged => crate::net::hostnet::spawn(
+                    &net_dir(),
+                    &n.internal_network,
+                    crate::net::hostnet::Kind::Bridged,
+                    mac,
+                    from_guest,
+                    deliver,
+                ),
                 NetAttachment::None => Ok(()),
             };
             if let Err(e) = r {
