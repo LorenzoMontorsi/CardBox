@@ -35,6 +35,9 @@ pub struct AcpiConfig {
     pub cpus: u8,
     /// There is a TPM (`devices::tpm`).
     pub tpm: bool,
+    /// The host has a battery: add a battery and AC adapter the guest can read
+    /// (`devices::battery`).
+    pub battery: bool,
 }
 
 /// Adds the ACPI tables and their loader script to `fw`.
@@ -377,8 +380,13 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
     } else {
         Vec::new()
     };
+    let battery = if cfg.battery {
+        battery_devices()
+    } else {
+        Vec::new()
+    };
     let body = [
-        scope_root("_SB_", &[pci0, tpm, cpus].concat()),
+        scope_root("_SB_", &[pci0, tpm, cpus, battery].concat()),
         // \_S5: SLP_TYPa, SLP_TYPb.
         name(
             "_S5_",
@@ -394,6 +402,102 @@ fn dsdt(cfg: &AcpiConfig) -> Vec<u8> {
     let mut t = header(b"DSDT", 2);
     t.extend(body);
     t
+}
+
+/// Battery (`PNP0C0A`) and AC adapter (`ACPI0003`) that read the host's power
+/// state through the I/O region backed by [`crate::devices::battery`].
+fn battery_devices() -> Vec<u8> {
+    use crate::devices::battery::{BASE, LEN, SCALE};
+    use aml::*;
+    // Eight 32-bit fields: present, AC online, _BST state, rate, remaining,
+    // voltage, last-full and design capacity.
+    let region = operation_region("BATR", 1, BASE as u64, LEN as u64);
+    let units = [
+        field_unit("PRES", 32),
+        field_unit("ACON", 32),
+        field_unit("BSTA", 32),
+        field_unit("BRAT", 32),
+        field_unit("BRMN", 32),
+        field_unit("BVOL", 32),
+        field_unit("BLFC", 32),
+        field_unit("BDCP", 32),
+    ]
+    .concat();
+    let fields = field("BATR", 0x03, &units); // DWordAcc, NoLock, Preserve
+    // _STA: 0x1F when a battery is present (bit 4), else 0x0F (slot empty).
+    let sta = method(
+        "_STA",
+        0,
+        &[when(&name_ref("PRES"), &give(&int(0x1F))), give(&int(0x0F))].concat(),
+    );
+    // _BIF and _BST return packages filled from the fields each call.
+    let pbif = name(
+        "PBIF",
+        &package(&[
+            int(0),                 // power unit: mW / mWh
+            int(0),                 // design capacity (filled below)
+            int(0),                 // last full capacity (filled below)
+            int(1),                 // battery technology: rechargeable
+            int(0),                 // design voltage (filled below)
+            int(SCALE as u64 / 10), // design capacity of warning
+            int(SCALE as u64 / 20), // design capacity of low
+            int(1),                 // capacity granularity 1
+            int(1),                 // capacity granularity 2
+            string("CardBox"),      // model number
+            string("0"),            // serial number
+            string("LION"),         // battery type
+            string("CardBox"),      // OEM information
+        ]),
+    );
+    let bif = method(
+        "_BIF",
+        0,
+        &[
+            store(&name_ref("BDCP"), &index(&name_ref("PBIF"), 1)),
+            store(&name_ref("BLFC"), &index(&name_ref("PBIF"), 2)),
+            store(&name_ref("BVOL"), &index(&name_ref("PBIF"), 4)),
+            give(&name_ref("PBIF")),
+        ]
+        .concat(),
+    );
+    let pbst = name("PBST", &package(&[int(0), int(0), int(0), int(0)]));
+    let bst = method(
+        "_BST",
+        0,
+        &[
+            store(&name_ref("BSTA"), &index(&name_ref("PBST"), 0)),
+            store(&name_ref("BRAT"), &index(&name_ref("PBST"), 1)),
+            store(&name_ref("BRMN"), &index(&name_ref("PBST"), 2)),
+            store(&name_ref("BVOL"), &index(&name_ref("PBST"), 3)),
+            give(&name_ref("PBST")),
+        ]
+        .concat(),
+    );
+    let bat0 = device(
+        "BAT0",
+        &[
+            name("_HID", &eisa_id("PNP0C0A")),
+            name("_UID", &int(0)),
+            sta,
+            pbif,
+            pbst,
+            bif,
+            bst,
+        ]
+        .concat(),
+    );
+    // AC adapter: _PSR returns whether mains power is online.
+    let adp0 = device(
+        "ADP0",
+        &[
+            name("_HID", &string("ACPI0003")),
+            name("_UID", &int(0)),
+            method("_PSR", 0, &give(&name_ref("ACON"))),
+            name("_STA", &int(0x0F)),
+        ]
+        .concat(),
+    );
+    [region, fields, bat0, adp0].concat()
 }
 
 /// `_DSM` of the TPM: the Physical Presence Interface, with which an OS
@@ -578,6 +682,42 @@ mod aml {
         d
     }
 
+    /// OperationRegion (`space` 1 = SystemIO) at `offset` for `len` bytes.
+    pub fn operation_region(n: &str, space: u8, offset: u64, len: u64) -> Vec<u8> {
+        [&[0x5B, 0x80][..], seg(n), &[space], &int(offset), &int(len)].concat()
+    }
+
+    /// Field inside a region: `flags` is access type | lock | update (3 =
+    /// DWordAcc, NoLock, Preserve). `units` is a list of [`field_unit`]s.
+    pub fn field(region: &str, flags: u8, units: &[u8]) -> Vec<u8> {
+        [
+            &[0x5B, 0x81][..],
+            &pkg(&[seg(region), &[flags], units].concat()),
+        ]
+        .concat()
+    }
+
+    /// One named field of `bits` bits (under 64) inside a [`field`].
+    pub fn field_unit(n: &str, bits: u8) -> Vec<u8> {
+        assert!(bits < 0x40);
+        [seg(n), &[bits]].concat()
+    }
+
+    /// A reference to a named object (a single four-character name).
+    pub fn name_ref(n: &str) -> Vec<u8> {
+        seg(n).to_vec()
+    }
+
+    /// Store (`src` -> `dst`).
+    pub fn store(src: &[u8], dst: &[u8]) -> Vec<u8> {
+        [&[0x70][..], src, dst].concat()
+    }
+
+    /// Index (`obj`, `idx`) as a store target (its own target is null).
+    pub fn index(obj: &[u8], idx: u64) -> Vec<u8> {
+        [&[0x88][..], obj, &int(idx), &[0x00]].concat()
+    }
+
     pub fn isa_device(n: &str, hid: &str, crs: &[Vec<u8>]) -> Vec<u8> {
         device(
             n,
@@ -620,6 +760,7 @@ mod tests {
                 apic: true,
                 cpus: 4,
                 tpm: true,
+                battery: true,
             },
         );
         let file = |n: &str| fw.file(n).unwrap().to_vec();

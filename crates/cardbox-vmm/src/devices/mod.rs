@@ -9,6 +9,7 @@ use std::time::Duration;
 pub mod acpi_pm;
 pub mod ahci;
 pub mod ata;
+pub mod battery;
 pub mod chipset;
 pub mod cmos;
 pub mod debug_exit;

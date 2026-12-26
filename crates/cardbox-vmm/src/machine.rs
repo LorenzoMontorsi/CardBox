@@ -860,12 +860,15 @@ impl Machine {
 
         let uefi = firmware.is_uefi();
         let tpm = cfg.tpm && firmware != Firmware::Direct;
+        // On a laptop host, give the guest a battery and AC adapter.
+        let battery = firmware != Firmware::Direct && crate::devices::battery::host_has_battery();
         if firmware != Firmware::Direct {
             let acpi = AcpiConfig {
                 low_ram_end: mem.low_ram_bytes(),
                 apic: apic_sink.is_some(),
                 cpus,
                 tpm,
+                battery,
             };
             let mut fw = if uefi {
                 let order = uefi_boot_order(cfg, &disk_slots, has_cd);
@@ -1182,6 +1185,15 @@ impl Machine {
 
         let id = bus.add(Box::new(DebugExit::new(flags.exit_code.clone())));
         bus.map(id, debug_exit::PORT, 1);
+
+        if battery {
+            let id = bus.add(Box::new(crate::devices::battery::Battery::new()));
+            bus.map(
+                id,
+                crate::devices::battery::BASE,
+                crate::devices::battery::LEN,
+            );
+        }
 
         if let Some(sink) = apic_sink {
             chipset.attach_ioapic(sink);
