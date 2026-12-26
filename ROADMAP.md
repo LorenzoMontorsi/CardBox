@@ -104,15 +104,18 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
    stesso istante (TSC, PIT, timer ACPI, audio, USB): niente salti né watchdog alla ripresa
 22. ✅ virtio-gpu sopra la VGA standard: la risoluzione segue la finestra (Mint, Windows 10 a 32 bit
    con BIOS, Windows 11 con UEFI e Secure Boot), anche dopo la ripresa di uno stato salvato
-23. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
+23. ✅ Cartelle condivise (virtio-fs, con un server FUSE proprio) e Setup grafico delle Guest
+   Additions per Windows e Linux, un solo file senza runtime da installare
+24. ⏳ Bridge e host-only (richiedono TAP/driver sull'host)
 - virtio: più code per dispositivo
 - Guest Additions: immagini negli appunti, trascinamento di file (c'è già nel protocollo SPICE),
-  cartelle condivise, Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
+  Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
   nel guest e sull'host
 - Disco virtio in un Windows già installato su IDE/SATA: far caricare viostor prima di cambiare controller
 - Salvataggio dello stato: comprimere la RAM (2 GB richiedono minuti su un disco USB)
 - Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
   e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
+- Batteria e alimentatore ACPI nel guest quando l'host è un portatile (carica, stato, tempo residuo)
 - HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)
 - SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
 - Alla fine: installer grafico multipiattaforma (Windows, Linux, macOS) in Rust e Slint, senza

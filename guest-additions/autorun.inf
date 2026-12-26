@@ -1,4 +1,4 @@
 [autorun]
-open=Installa.cmd
+open=Setup.exe
 action=Installa le CardBox Guest Additions
 label=CardBox Guest Additions

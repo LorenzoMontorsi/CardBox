@@ -1,11 +1,21 @@
 #!/bin/sh
-# Installs the clipboard agent from the packages of the distribution (the
-# virtio drivers are already in Linux).
-# Installa l'agente per gli appunti condivisi dai pacchetti della distribuzione.
+# Mounts the shared folders in /media/cardbox and installs the clipboard
+# agent from the packages of the distribution (the virtio drivers are
+# already in Linux).
+# Monta le cartelle condivise in /media/cardbox e installa l'agente per gli
+# appunti dai pacchetti della distribuzione.
 set -e
 if [ "$(id -u)" != 0 ]; then
     exec sudo sh "$0" "$@"
 fi
+# Now and at every start; without shared folders nothing happens.
+dir=/media/cardbox
+mkdir -p "$dir"
+if ! grep -q "^cardbox[[:space:]]" /etc/fstab; then
+    echo "cardbox $dir virtiofs defaults,nofail 0 0" >>/etc/fstab
+fi
+mountpoint -q "$dir" || mount "$dir" 2>/dev/null || true
+
 if command -v apt-get >/dev/null; then
     apt-get update && apt-get install -y spice-vdagent
 elif command -v dnf >/dev/null; then

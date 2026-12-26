@@ -52,9 +52,10 @@ mod tests {
     #[test]
     fn the_cd_has_what_the_installers_need() {
         let find = |name: &str| FILES.iter().find(|f| f.0 == name).expect(name).1;
-        let cmd = std::str::from_utf8(find("Installa.cmd")).unwrap();
-        assert!(cmd.is_ascii());
-        assert_eq!(cmd.matches('\n').count(), cmd.matches("\r\n").count());
+        assert!(find("Setup.exe").starts_with(b"MZ"));
+        assert!(find("Setup-Linux").starts_with(b"\x7fELF"));
+        find("windows/winfsp-2.2.26323.msi");
+        find("licenze/winfsp-GPL-3.txt");
         assert!(!find("linux/installa.sh").contains(&b'\r'));
         for msi in ["x86", "x64"] {
             find(&format!("windows/spice-vdagent-{msi}-0.10.0.msi"));
@@ -65,6 +66,7 @@ mod tests {
                 "viostor/viostor",
                 "vioserial/vioser",
                 "viogpudo/viogpudo",
+                "viofs/viofs",
             ] {
                 for part in ["inf", "cat", "sys"] {
                     find(&format!("windows/{system}/{driver}.{part}"));

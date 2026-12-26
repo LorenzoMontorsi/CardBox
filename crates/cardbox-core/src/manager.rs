@@ -790,6 +790,7 @@ fn hardware_changed(old: &VmConfig, new: &VmConfig) -> bool {
         || old.disks != new.disks
         || old.has_cd_drive() != new.has_cd_drive()
         || old.guest_agent != new.guest_agent
+        || old.shared_folders.is_empty() != new.shared_folders.is_empty()
         || nics(old) != nics(new)
         || display(old) != display(new)
         || old.usb_tablet != new.usb_tablet

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-additions", "crates/cardbox-cli", "crates/cardbox-gui"]
+members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-additions", "crates/cardbox-additions-setup", "crates/cardbox-cli", "crates/cardbox-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,3 +17,12 @@ cardbox-vmm = { version = "0.1.0", path = "crates/cardbox-vmm" }
 # The big number arithmetic of the virtual TPM is unusable without this.
 [profile.dev.package.num-bigint]
 opt-level = 3
+
+# The setup on the Guest Additions CD: small.
+[profile.setup]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

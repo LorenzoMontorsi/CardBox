@@ -9,8 +9,12 @@ cd "$(dirname "$0")/.."
 step() { printf '\n== %s\n' "$*"; }
 
 step "build and test (host)"
-cargo build --workspace --locked
-cargo test --workspace --locked
+# The setup is only checked: antivirus programs may delete its test program,
+# new, unsigned and named like an installer.
+setup=cardbox-additions-setup
+cargo build --workspace --exclude $setup --locked
+cargo test --workspace --exclude $setup --locked
+cargo check -p $setup --tests --locked
 
 step "smoke test: demo VM on the interpreter"
 export CARDBOX_HOME="$(mktemp -d)"
@@ -41,7 +45,7 @@ if command -v wsl.exe >/dev/null 2>&1 && [ "${CHECK_WSL:-1}" = 1 ]; then
     repo="$(wsl.exe -d "$distro" -- wslpath -a "$(pwd -W)" | tr -d '\r')"
     MSYS_NO_PATHCONV=1 wsl.exe -d "$distro" -- bash -lc \
         "cd '$repo' && CARGO_TARGET_DIR=\$HOME/cardbox-target ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-tpm -p cardbox-vmm -p cardbox -p cardbox-additions --locked \
-        && if command -v pkg-config >/dev/null; then ~/.cargo/bin/cargo check -q -p cardbox-gui --locked; \
+        && if command -v pkg-config >/dev/null; then ~/.cargo/bin/cargo check -q -p cardbox-gui -p cardbox-additions-setup --locked; \
            else echo 'pkg-config missing: GUI not checked'; fi"
 fi
 

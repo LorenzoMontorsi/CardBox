@@ -28,6 +28,13 @@ export struct NetItem {
     intnet: string,
 }
 
+export struct FolderItem {
+    name: string,
+    path: string,
+    read-only: bool,
+    missing: bool,
+}
+
 export global Settings {
     // General
     in-out property <string> name;
@@ -37,6 +44,7 @@ export global Settings {
     in-out property <bool> guest-agent: true;
     // Shared clipboard: off, to the guest, to the host, both ways.
     in-out property <int> clipboard;
+    in property <[FolderItem]> folders;
     // System
     in-out property <int> memory: 64;
     in property <int> host-memory: 8192;
@@ -74,6 +82,10 @@ export global Settings {
     in property <bool> locked;
 
     callback changed();
+    callback folder-add();
+    callback folder-remove(int);
+    callback folder-name(int, string);
+    callback folder-read-only(int, bool);
     callback boot-move(int, int);
     callback boot-toggle(int, bool);
     callback storage-choose(int);
@@ -157,6 +169,7 @@ export component SettingsPanel inherits Rectangle {
             Category { icon: "M7 7h10v10H7z M10 3v4 M14 3v4 M10 17v4 M14 17v4 M3 10h4 M3 14h4 M17 10h4 M17 14h4"; text: "Sistema"; active: page == 1; clicked => { page = 1; } }
             Category { icon: "M3 4h18v12H3z M8 20h8 M12 16v4"; text: "Schermo"; active: page == 2; clicked => { page = 2; } }
             Category { icon: "M4 5h16v14H4z M4 14h16 M15 16.5h2"; text: "Archiviazione"; active: page == 3; clicked => { page = 3; } }
+            Category { icon: "M3 6h6l2 2.5h10V19H3z M8 14h8 M13.5 11.5l2.5 2.5l-2.5 2.5"; text: "Cartelle condivise"; active: page == 8; clicked => { page = 8; } }
             Category { icon: "M4 9.5h4l5-4.5v14l-5-4.5h-4z M16 9a4.5 4.5 0 0 1 0 6 M18.5 6.5a8 8 0 0 1 0 11"; text: "Audio"; active: page == 7; clicked => { page = 7; } }
             Category { icon: "M9 3h6v5H9z M12 8v4 M5 12h14 M5 12v4 M19 12v4 M2.5 16h5v5h-5z M16.5 16h5v5h-5z"; text: "Rete"; active: page == 4; clicked => { page = 4; } }
             Category { icon: "M12 3v13 M12 16a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z M12 8l-4 3v2 M12 11l4 2.5v2 M10 3h4"; text: "USB"; active: page == 5; clicked => { page = 5; } }
@@ -520,6 +533,63 @@ export component SettingsPanel inherits Rectangle {
                     }
 
                     // Network
+                    // Shared folders
+                    if page == 8: GroupBox {
+                        title: "Cartelle condivise";
+                        enabled: !Settings.locked;
+                        VerticalLayout {
+                            spacing: 10px;
+                            if Settings.folders.length == 0: Text {
+                                text: "Nessuna cartella: la macchina non vede i file del computer.";
+                                color: Palette.foreground.with-alpha(0.7);
+                                wrap: word-wrap;
+                            }
+                            for f[i] in Settings.folders: Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text: f.name;
+                                            placeholder-text: "nome nella macchina";
+                                            edited(t) => { Settings.folder-name(i, t); }
+                                        }
+                                        CheckBox {
+                                            text: "Sola lettura";
+                                            checked: f.read-only;
+                                            toggled => { Settings.folder-read-only(i, self.checked); }
+                                        }
+                                        Button {
+                                            text: "Rimuovi";
+                                            clicked => { Settings.folder-remove(i); }
+                                        }
+                                    }
+                                    Text {
+                                        text: (f.missing ? "non trovata: " : "") + f.path;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                        color: f.missing ? #c0392b : Palette.foreground.with-alpha(0.6);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: "Aggiungi cartella…";
+                                    clicked => { Settings.folder-add(); }
+                                }
+                            }
+                            Hint {
+                                text: "La macchina può leggere e modificare i file di queste cartelle, e nient'altro del computer. In Windows, con le Guest Additions, sono nell'unità Z:. In Linux il driver c'è già: le monta il Setup delle Guest Additions in /media/cardbox, oppure «sudo mount -t virtiofs cardbox /mnt».";
+                            }
+                        }
+                    }
+
                     if page == 4: HorizontalLayout {
                         spacing: 6px;
                         for a[i] in Settings.adapters: Button {

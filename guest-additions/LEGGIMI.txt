@@ -1,13 +1,17 @@
 CardBox Guest Additions
 =======================
 
-Windows 10 e 11: apri Installa.cmd e conferma. Installa:
+Windows 10 e 11: apri Setup.exe e premi Installa. Installa:
   - i driver virtio (rete, disco, porta seriale, schermo), firmati da
     Microsoft: non serve la modalita' test;
-  - l'agente per gli appunti condivisi.
+  - il servizio che adatta la risoluzione alla finestra (scheda video
+    VirtIO GPU);
+  - l'agente per gli appunti condivisi;
+  - le cartelle condivise, nell'unita' Z:.
 
-Linux: i driver ci sono gia'. Molte distribuzioni hanno anche l'agente
-(pacchetto spice-vdagent); se manca:  sh linux/installa.sh
+Linux: i driver ci sono gia'. Apri Setup-Linux: installa l'agente per gli
+appunti (spice-vdagent) e monta le cartelle condivise in /media/cardbox.
+Dal terminale:  sh linux/installa.sh
 
 Gli appunti condivisi si accendono nelle impostazioni della macchina o
 dal menu del disco, nella barra della finestra.
@@ -18,9 +22,15 @@ Licenze (cartella licenze):
   - spice-vdagent per Windows 0.10.0, GPL 2 o successiva, con i sorgenti
     https://www.spice-space.org/
 
+  - WinFsp 2.2 - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
+    GPL 3 con eccezione per il software libero
+    https://github.com/winfsp/winfsp
+
 
 English
 -------
-Windows 10 and 11: run Installa.cmd. It installs the virtio drivers, signed
-by Microsoft, and the shared clipboard agent. Linux: the drivers are already
-there; if the agent is missing run  sh linux/installa.sh
+Windows 10 and 11: run Setup.exe. It installs the virtio drivers, signed
+by Microsoft, the service that makes the resolution follow the window, and
+the shared clipboard agent and the shared folders (drive Z:). Linux: the
+drivers are already there; Setup-Linux installs the clipboard agent and mounts
+the shared folders in /media/cardbox.

@@ -703,3 +703,75 @@ fn gpu_draws_and_follows_the_window() {
     dev.mmio_write(COMMON + 0x14, &[0]);
     assert_eq!(screen.frame(), None);
 }
+
+#[test]
+fn fs_serves_requests() {
+    let mem = Arc::new(GuestMemory::new(4).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let new = || {
+        let (_, irq) = fs_pci_function(Arc::new(|_| {}), pin(), None);
+        let folder = cardbox_core::SharedFolder {
+            name: "dati".into(),
+            path: dir.path().into(),
+            read_only: false,
+        };
+        VirtioFs::new(mem.clone(), irq, vec![folder])
+    };
+    let mut dev = new();
+    let mut tag = [0; 40];
+    dev.mmio_read(CONFIG, &mut tag);
+    assert_eq!((&tag[..8], tag[36]), (&b"cardbox\0"[..], 1));
+    let rings = [RING, RING + 0x4000];
+    start_modern(&mut dev, F_VERSION_1, &rings);
+    let mut urgent = Driver::with_size(rings[0], 64);
+    let mut driver = Driver::with_size(rings[1], 64);
+    let answer = BUF + 0x1000;
+    let mut look = |dev: &mut VirtioFs| {
+        let mut r = Vec::new();
+        for v in [45u32, 1, 9, 0, 1, 0, 0, 0, 0, 0] {
+            r.extend(v.to_le_bytes());
+        }
+        r.extend(b"dati\0");
+        mem.write(BUF, &r);
+        // The header and the name on their own, as Linux does.
+        driver.post(
+            &mem,
+            &[
+                (BUF, 40, false),
+                (BUF + 40, 5, false),
+                (answer, 16, true),
+                (answer + 16, 200, true),
+            ],
+        );
+        dev.mmio_write(NOTIFY, &1u32.to_le_bytes());
+        loop {
+            match driver.used(&mem) {
+                Some((_, n)) => break n,
+                None => std::thread::yield_now(),
+            }
+        }
+    };
+    assert_eq!(look(&mut dev), 16 + 128);
+    let mut head = [0; 24];
+    mem.read(answer, &mut head);
+    assert_eq!(head[..9], [144, 0, 0, 0, 0, 0, 0, 0, 9]);
+    assert_eq!(head[16], 2, "the first number after the root");
+
+    // FORGET has no answer.
+    let mut r = Vec::new();
+    for v in [48u32, 2, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0] {
+        r.extend(v.to_le_bytes());
+    }
+    mem.write(BUF, &r);
+    urgent.post(&mem, &[(BUF, 48, false)]);
+    dev.mmio_write(NOTIFY, &0u32.to_le_bytes());
+    let mut w = crate::state::StateWriter::new();
+    dev.save(&mut w); // waits for it
+    assert_eq!(urgent.used(&mem).unwrap().1, 0);
+    let mut dev = new();
+    dev.load(&mut crate::state::StateReader::new(&w.into_bytes()))
+        .unwrap();
+    look(&mut dev);
+    mem.read(answer, &mut head);
+    assert_eq!(head[16], 3);
+}

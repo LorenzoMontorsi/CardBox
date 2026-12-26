@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="CardBox">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e0a060"/><stop offset="1" stop-color="#b8713a"/></linearGradient></defs>
+  <path d="M64 10 114 36 64 62 14 36z" fill="#f0c48c"/>
+  <path d="M14 36 64 62V118L14 92z" fill="url(#g)"/>
+  <path d="M114 36 64 62V118L114 92z" fill="#9a5a2c"/>
+  <path d="M39 23 89 49V67L78 61V54.700L28 28.700z" fill="#fff" opacity=".55"/>
+  <path d="M24 60 50 73.500V92L24 78.500z" fill="#1d1d20"/>
+  <path d="M29 69.500 34 75.500 29 76.500M37 80.500 44 84" fill="none" stroke="#5be38a" stroke-width="2.500" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

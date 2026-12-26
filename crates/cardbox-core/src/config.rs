@@ -438,6 +438,28 @@ impl ClipboardMode {
     }
 }
 
+/// A folder of the host that the guest can use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFolder {
+    /// What the guest sees.
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl SharedFolder {
+    /// Whether every system accepts `name` as the name of a folder.
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 100
+            && name.trim() == name
+            && !name.starts_with('.')
+            && !name.ends_with('.')
+            && !name.contains(|c: char| c.is_control() || "/\\:*?\"<>|".contains(c))
+    }
+}
+
 /// Persistent definition of a virtual machine (stored as `<name>.cbox`, TOML).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -487,6 +509,8 @@ pub struct VmConfig {
     /// What the clipboard shares with the agent.
     #[serde(default)]
     pub clipboard: ClipboardMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_folders: Vec<SharedFolder>,
     /// Time of the hardware clock.
     #[serde(default)]
     pub clock: ClockMode,
@@ -533,6 +557,7 @@ impl VmConfig {
             audio_input: false,
             guest_agent: true,
             clipboard: ClipboardMode::Disabled,
+            shared_folders: Vec::new(),
             clock: ClockMode::Auto,
             boot_order: default_boot_order(),
             description: String::new(),
@@ -593,6 +618,21 @@ impl VmConfig {
                 "cpus must be between 1 and {}",
                 Self::MAX_CPUS
             )));
+        }
+        for (i, f) in self.shared_folders.iter().enumerate() {
+            let same = |o: &SharedFolder| o.name.to_lowercase() == f.name.to_lowercase();
+            if !SharedFolder::valid_name(&f.name) || self.shared_folders[..i].iter().any(same) {
+                return Err(crate::Error::Invalid(format!(
+                    "'{}' cannot be the name of a shared folder, or is there twice",
+                    f.name
+                )));
+            }
+            if !f.path.is_absolute() {
+                return Err(crate::Error::Invalid(format!(
+                    "the shared folder '{}' needs an absolute path",
+                    f.path.display()
+                )));
+            }
         }
         let mut slots: Vec<u8> = self.disks.iter().map(|d| d.slot).collect();
         slots.sort_unstable();

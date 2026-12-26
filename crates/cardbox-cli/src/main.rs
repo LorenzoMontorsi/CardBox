@@ -5,8 +5,8 @@ use cardbox_core::config::{parse_mac, random_mac};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, GraphicsCard,
-    NetAdapter, NetAttachment, NicModel, PortForward, Protocol, SerialMode, StorageController,
-    VmConfig, VmManager, valid_network_name,
+    NetAdapter, NetAttachment, NicModel, PortForward, Protocol, SerialMode, SharedFolder,
+    StorageController, VmConfig, VmManager, valid_network_name,
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{
@@ -114,6 +114,13 @@ enum Command {
         /// Shared clipboard: off, to-guest, to-host or both.
         #[arg(long)]
         clipboard: Option<String>,
+        /// Share a folder with the guest, as "NAME=PATH", or "NAME=PATH,ro"
+        /// for reading only. Can be repeated.
+        #[arg(long, value_name = "NAME=PATH[,ro]")]
+        share: Vec<String>,
+        /// Stop sharing the folder with this name.
+        #[arg(long, value_name = "NAME")]
+        unshare: Vec<String>,
         /// Hardware clock: auto (local time for Windows), utc or local.
         #[arg(long)]
         clock: Option<String>,
@@ -298,6 +305,25 @@ fn human(bytes: u64) -> String {
     }
 }
 
+fn parse_share(v: &str) -> Result<SharedFolder> {
+    let (v, read_only) = match v.strip_suffix(",ro") {
+        Some(v) => (v, true),
+        None => (v, false),
+    };
+    let (name, path) = v
+        .split_once('=')
+        .with_context(|| format!("'{v}' is not NAME=PATH"))?;
+    let path = std::path::absolute(path)?;
+    if !path.is_dir() {
+        bail!("{} is not a folder", path.display());
+    }
+    Ok(SharedFolder {
+        name: name.to_string(),
+        path,
+        read_only,
+    })
+}
+
 fn parse_serial(s: &str) -> Result<SerialMode> {
     Ok(match s {
         "console" => SerialMode::Console,
@@ -376,6 +402,14 @@ fn print_info(m: &VmManager, cfg: &VmConfig) {
             ClipboardMode::Bidirectional => "both",
         }
     );
+    for f in &cfg.shared_folders {
+        println!(
+            "Shared folder: {} -> {}{}",
+            f.name,
+            f.path.display(),
+            if f.read_only { " (read-only)" } else { "" }
+        );
+    }
     println!(
         "Clock:         {}{}",
         if cfg.local_clock() {
@@ -638,6 +672,8 @@ fn run(cli: Cli) -> Result<i32> {
             microphone,
             guest_agent,
             clipboard,
+            share,
+            unshare,
             clock,
             boot,
             storage,
@@ -711,6 +747,16 @@ fn run(cli: Cli) -> Result<i32> {
                     "both" => ClipboardMode::Bidirectional,
                     _ => bail!("unknown clipboard mode '{v}' (off, to-guest, to-host, both)"),
                 };
+            }
+            for name in unshare {
+                let n = cfg.shared_folders.len();
+                cfg.shared_folders.retain(|f| f.name != name);
+                if cfg.shared_folders.len() == n {
+                    bail!("no shared folder is called '{name}'");
+                }
+            }
+            for v in share {
+                cfg.shared_folders.push(parse_share(&v)?);
             }
             if let Some(v) = clock {
                 cfg.clock = match v.to_ascii_lowercase().as_str() {

@@ -30,7 +30,7 @@ use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::usb::uhci::Uhci;
 use crate::devices::vga::{self, GraphicsMode, TextScreen, Vga, Vram};
 use crate::devices::virtio::{
-    self, AgentHandle, GpuHandle, VirtioBlk, VirtioConsole, VirtioGpu, VirtioNet,
+    self, AgentHandle, GpuHandle, VirtioBlk, VirtioConsole, VirtioFs, VirtioGpu, VirtioNet,
 };
 use crate::devices::{IoBus, MmioDevice, Shared};
 use crate::firmware;
@@ -652,6 +652,7 @@ const AHCI_DEV: u8 = 7;
 /// PCI slot of the sound card.
 const HDA_DEV: u8 = 11;
 const AGENT_DEV: u8 = 12;
+const FS_DEV: u8 = 13;
 const VIRTIO_BLK_DEV: u8 = 8;
 
 /// Disk slots 0, 1 and 3 are virtio-blk devices 0, 1 and 2.
@@ -1091,6 +1092,18 @@ impl Machine {
             bus.map_dynamic(id, virtio::IO_SIZE as u16, io_base);
             handle
         });
+        // The same goes for the shared folders.
+        if !cfg.shared_folders.is_empty() {
+            let (base, bar) = e1000::bar_address();
+            let irq = PciIrq::new(pci.pirq_routing(), chipset.clone(), FS_DEV, 0);
+            let (f, irq) = virtio::fs_pci_function(bar, irq, apic_sink.clone());
+            pci.add(FS_DEV, 0, f);
+            mmio.push(MmioRange {
+                base,
+                size: virtio::MMIO_SIZE as u64,
+                dev: Box::new(VirtioFs::new(mem.clone(), irq, cfg.shared_folders.clone())),
+            });
+        }
         if tpm {
             let what = opts.tpm.as_deref().unwrap_or(Path::new("TPM"));
             let tpm = Tpm::new(opts.tpm.clone())

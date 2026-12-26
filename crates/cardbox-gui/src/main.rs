@@ -660,6 +660,36 @@ fn main() -> Result<()> {
             );
         }
     });
+    settings_handler!(on_folder_add, |st, ui| {
+        edit!(st, ui, |d| settings::folder_add(d).map(|_| ()));
+    });
+    settings_handler!(on_folder_remove, |st, ui, i: i32| {
+        edit!(st, ui, |d| {
+            if (i as usize) < d.cfg.shared_folders.len() {
+                d.cfg.shared_folders.remove(i as usize);
+            }
+            Ok(())
+        });
+    });
+    // The list stays as it is: the field being edited is in it.
+    settings_handler!(
+        on_folder_name,
+        |st, ui, i: i32, name: slint::SharedString| {
+            let draft = st.draft.as_mut();
+            if let Some(f) = draft.and_then(|d| d.cfg.shared_folders.get_mut(i as usize)) {
+                f.name = name.into();
+                settings::mark_dirty(&ui);
+            }
+        }
+    );
+    settings_handler!(on_folder_read_only, |st, ui, i: i32, on: bool| {
+        edit!(st, ui, |d| {
+            if let Some(f) = d.cfg.shared_folders.get_mut(i as usize) {
+                f.read_only = on;
+            }
+            Ok(())
+        });
+    });
     settings_handler!(on_storage_remove, |st, ui, slot: i32| {
         edit!(st, ui, |d| {
             settings::storage_remove(d, slot as u8);

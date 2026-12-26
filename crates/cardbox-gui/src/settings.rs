@@ -1,14 +1,14 @@
 //! The settings page: a draft copy of the selected machine's configuration
 //! that the page edits and "Salva" writes back.
 
-use crate::{AppWindow, BootItem, DiskSlot, NetItem, Settings};
+use crate::{AppWindow, BootItem, DiskSlot, FolderItem, NetItem, Settings};
 use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, GraphicsCard,
     NetAdapter, NetAttachment, NicModel, PortForward, Protocol, Resolution, SerialMode,
-    StorageController, VmConfig, VmManager,
+    SharedFolder, StorageController, VmConfig, VmManager,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
@@ -235,6 +235,8 @@ pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
     }
     s.set_slots(ModelRc::new(VecModel::from(slots)));
 
+    show_folders(ui, d);
+
     let boot: Vec<BootItem> = d
         .boot
         .iter()
@@ -281,6 +283,57 @@ pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
         })
         .collect();
     s.set_adapters(ModelRc::new(VecModel::from(adapters)));
+}
+
+fn show_folders(ui: &AppWindow, d: &Draft) {
+    let folders: Vec<FolderItem> = d
+        .cfg
+        .shared_folders
+        .iter()
+        .map(|f| FolderItem {
+            name: f.name.as_str().into(),
+            path: f.path.display().to_string().into(),
+            read_only: f.read_only,
+            missing: !f.path.is_dir(),
+        })
+        .collect();
+    let model = ModelRc::new(VecModel::from(folders));
+    ui.global::<Settings>().set_folders(model);
+}
+
+/// "Aggiungi cartella…", through the system's dialog.
+pub fn folder_add(d: &mut Draft) -> Result<bool> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Scegli la cartella da condividere")
+        .pick_folder()
+    else {
+        return Ok(false);
+    };
+    let name = folder_name(&path, &d.cfg.shared_folders);
+    d.cfg.shared_folders.push(SharedFolder {
+        name,
+        path,
+        read_only: false,
+    });
+    Ok(true)
+}
+
+/// A free name for a folder: its own, if it has one (a whole disk does not).
+fn folder_name(path: &Path, others: &[SharedFolder]) -> String {
+    let own = path
+        .file_name()
+        .map(|n| n.to_string_lossy().trim_matches(['.', ' ']).to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Disco".into());
+    let taken = |n: &str| {
+        let n = n.to_lowercase();
+        others.iter().any(|f| f.name.to_lowercase() == n)
+    };
+    let numbered = (2..).map(|i| format!("{own} {i}"));
+    std::iter::once(own.clone())
+        .chain(numbered)
+        .find(|n| !taken(n))
+        .unwrap_or(own)
 }
 
 fn file_name(p: &Path) -> String {
@@ -485,6 +538,9 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     if c.boot_order.is_empty() {
         bail!("abilita almeno un dispositivo di avvio");
     }
+    for f in &mut c.shared_folders {
+        f.name = f.name.trim().to_string();
+    }
     // Trailing disabled adapters are not worth storing.
     while c
         .network
@@ -504,4 +560,33 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     }
     c.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_shared_folders() {
+        let mut list = Vec::new();
+        for (path, want) in [
+            ("/home/a/Foto", "Foto"),
+            ("/tmp/foto", "foto 2"),
+            ("/tmp/.config", "config"),
+            ("/", "Disco"),
+        ] {
+            let name = folder_name(Path::new(path), &list);
+            assert_eq!(name, want);
+            list.push(SharedFolder {
+                name,
+                path: std::env::temp_dir(),
+                read_only: false,
+            });
+        }
+        let mut c = VmConfig::new("x");
+        c.shared_folders = list;
+        c.validate().unwrap();
+        c.shared_folders[0].name = "a/b".into();
+        assert!(c.validate().is_err());
+    }
 }
