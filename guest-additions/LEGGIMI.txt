@@ -10,6 +10,11 @@ Windows 10 e 11: apri Setup.exe e premi Installa. Installa:
     finestra (a 64 bit; a 32 bit, solo gli appunti);
   - le cartelle condivise, nell'unita' Z:.
 
+Convertire un Windows gia' installato su disco IDE/SATA a disco VirtIO: avvia
+Setup.exe una volta mentre il disco e' ancora IDE/SATA (pre-carica viostor per
+il boot), spegni la macchina, cambia il controller del disco in "VirtIO" nelle
+impostazioni e riaccendi: Windows parte gia' sul disco VirtIO.
+
 Linux: i driver ci sono gia'. Apri Setup-Linux: installa l'agente per gli
 appunti (spice-vdagent) e monta le cartelle condivise in /media/cardbox.
 Dal terminale:  sh linux/installa.sh

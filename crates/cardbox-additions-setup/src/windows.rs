@@ -89,7 +89,70 @@ fn drivers(dir: &Path) -> Result<bool, String> {
     cmd.arg("/add-driver")
         .arg(dir.join("*.inf"))
         .args(["/subdirs", "/install"]);
-    outcome("pnputil", run(&mut cmd)?)
+    let restart = outcome("pnputil", run(&mut cmd)?)?;
+    preload_viostor(dir)?;
+    Ok(restart)
+}
+
+/// The real System32 for this (32-bit) process: Sysnative on 64-bit Windows.
+fn system32() -> PathBuf {
+    let windows = PathBuf::from(env("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let native = windows.join("Sysnative");
+    if native.is_dir() {
+        native
+    } else {
+        windows.join("System32")
+    }
+}
+
+/// A `reg add` (or other) command; errors on a non-zero exit.
+fn reg(args: &[&str]) -> Result<(), String> {
+    match run(Command::new(system_program("reg.exe")).args(args))? {
+        0 => Ok(()),
+        e => Err(format!("reg: errore {e}")),
+    }
+}
+
+/// Stages the VirtIO disk driver so a Windows now on IDE/SATA keeps booting
+/// after its disk controller is switched to virtio-blk. `pnputil` alone only
+/// installs for hardware already present, so here we also: put `viostor.sys`
+/// in `System32\drivers`, register it as a boot-start service, and map the
+/// virtio-blk PCI IDs to it in the Critical Device Database, which the boot
+/// loader reads to load the driver before the boot volume is mounted.
+///
+/// Harmless on a Windows already on virtio (the driver is there and the device
+/// present): the file copy is skipped and the registry writes are idempotent.
+fn preload_viostor(dir: &Path) -> Result<(), String> {
+    // Don't overwrite a viostor.sys that is in use (we are already on virtio).
+    let target = system32().join("drivers").join("viostor.sys");
+    if !target.exists() {
+        copy(&dir.join("viostor").join("viostor.sys"), &target)?;
+    }
+    // The boot-start kernel service (matches viostor.inf).
+    let svc = r"HKLM\SYSTEM\CurrentControlSet\Services\viostor";
+    reg(&["add", svc, "/v", "Type", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+    reg(&["add", svc, "/v", "Start", "/t", "REG_DWORD", "/d", "0", "/f"])?;
+    reg(&["add", svc, "/v", "ErrorControl", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+    reg(&[
+        "add", svc, "/v", "ImagePath", "/t", "REG_EXPAND_SZ", "/d",
+        r"System32\drivers\viostor.sys", "/f",
+    ])?;
+    reg(&["add", svc, "/v", "Group", "/t", "REG_SZ", "/d", "SCSI miniport", "/f"])?;
+    // Critical Device Database: the virtio-blk PCI IDs CardBox presents, mapped
+    // to the viostor service and the SCSIAdapter class.
+    const CLASS: &str = "{4D36E97B-E325-11CE-BFC1-08002BE10318}";
+    let cddb = r"HKLM\SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase";
+    for id in [
+        "pci#ven_1af4&dev_1001&subsys_00021af4&rev_00",
+        "pci#ven_1af4&dev_1001",
+        "pci#ven_1af4&dev_1042&subsys_11001af4&rev_01",
+        "pci#ven_1af4&dev_1042",
+    ] {
+        let key = format!(r"{cddb}\{id}");
+        reg(&["add", &key, "/v", "Service", "/t", "REG_SZ", "/d", "viostor", "/f"])?;
+        reg(&["add", &key, "/v", "ClassGUID", "/t", "REG_SZ", "/d", CLASS, "/f"])?;
+    }
+    Ok(())
 }
 
 /// Where the services go.
@@ -199,7 +262,7 @@ pub fn tasks(cd: &Path) -> Result<Vec<Task>, String> {
     Ok(vec![
         Task {
             title: "Driver",
-            detail: "Rete, disco, schermo e cartelle VirtIO, firmati da Microsoft",
+            detail: "Rete, disco, schermo e cartelle VirtIO (firmati); pre-carica il disco VirtIO per il boot",
             run: Box::new(move || drivers(&dir)),
         },
         Task {

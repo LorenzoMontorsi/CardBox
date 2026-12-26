@@ -117,7 +117,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 - virtio: più code per dispositivo
 - Guest Additions: Windows 7 e 8. Mai driver non firmati né la modalità test di Windows,
   nel guest e sull'host
-- Disco virtio in un Windows già installato su IDE/SATA: far caricare viostor prima di cambiare controller
+- ✅ Disco virtio in un Windows già installato su IDE/SATA: il Setup delle Guest Additions pre-carica
+  viostor (servizio boot-start + Critical Device Database per gli ID PCI virtio-blk), così dopo il
+  passaggio del controller a virtio-blk Windows continua a bootare (da provare in un guest reale)
 - Salvataggio dello stato: comprimere la RAM (2 GB richiedono minuti su un disco USB)
 - Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
   e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
