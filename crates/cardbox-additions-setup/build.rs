@@ -2,13 +2,15 @@ fn main() {
     // The same look on every system.
     let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
     slint_build::compile_with_config("ui/setup.slint", config).unwrap();
-    let var = |name| std::env::var(name).unwrap_or_default();
     // Only the shipped (release) Windows build: in debug the admin manifest
     // would make the tests ask for elevation, and the icon/metadata are not
     // needed there.
     #[cfg(windows)]
-    if var("CARGO_CFG_TARGET_ENV") == "msvc" && var("PROFILE") == "release" {
-        windows_resource();
+    {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        if var("CARGO_CFG_TARGET_ENV") == "msvc" && var("PROFILE") == "release" {
+            windows_resource();
+        }
     }
 }
 
