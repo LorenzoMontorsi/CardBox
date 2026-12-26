@@ -18,8 +18,10 @@ use cardbox_vmm::{
     PausedHook, Pointer, SerialInput, StopHandle, StopReason,
 };
 use physical_keys::PhysicalKeys;
+use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
 use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+use slint::winit_030::winit::window::CursorGrabMode;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::cell::Cell;
@@ -397,6 +399,23 @@ impl Follow {
     }
 }
 
+/// Captures or releases the host pointer for the guest's relative (PS/2)
+/// mouse: confines and hides the cursor, or frees it again.
+fn set_capture(ui: &VmWindow, on: bool) {
+    ui.window().with_winit_window(|w| {
+        if on {
+            let _ = w
+                .set_cursor_grab(CursorGrabMode::Confined)
+                .or_else(|_| w.set_cursor_grab(CursorGrabMode::Locked));
+            w.set_cursor_visible(false);
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+        }
+    });
+    ui.set_captured(on);
+}
+
 /// Where (`x`, `y`) falls on an image of `size` drawn with `image-fit:
 /// contain`, or pixel by pixel if `exact`, in an area, all in physical
 /// pixels: as fractions of the image (None outside).
@@ -757,14 +776,23 @@ fn main() -> Result<()> {
     let focused = Rc::new(Cell::new(false));
     // Copying happens elsewhere: the clipboard may differ on return.
     let returned = Rc::new(Cell::new(false));
+    // The host pointer is captured for the guest's relative (PS/2) mouse.
+    let captured = Rc::new(Cell::new(false));
     {
         let (shared, sent, weak) = (shared.clone(), sent.clone(), ui.as_weak());
-        let (window_focused, returned) = (focused.clone(), returned.clone());
+        let (window_focused, returned, captured) =
+            (focused.clone(), returned.clone(), captured.clone());
         let mut keys = PhysicalKeys::default();
         ui.window().on_winit_window_event(move |_, event| {
             if let WindowEvent::Focused(on) = event {
                 window_focused.set(*on);
                 returned.set(returned.get() || *on);
+                if !*on && captured.get() {
+                    if let Some(ui) = weak.upgrade() {
+                        set_capture(&ui, false);
+                    }
+                    captured.set(false);
+                }
             }
             let codes = match event {
                 WindowEvent::Focused(false) => keys.release_all(),
@@ -789,9 +817,29 @@ fn main() -> Result<()> {
                         sent.set(true);
                         return EventResult::Propagate;
                     }
+                    // Host key + Delete sends Ctrl+Alt+Del to the guest, which
+                    // the host would otherwise keep for itself.
+                    if key == KeyCode::Delete && pressed && keys.is_down(KeyCode::ControlRight) {
+                        if let Some(k) = shared.lock().unwrap().keyboard.as_ref() {
+                            k.push_scancodes(&[0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
+                        }
+                        sent.set(true);
+                        return EventResult::Propagate;
+                    }
                     let Some(codes) = keys.event(key, pressed) else {
                         return EventResult::Propagate;
                     };
+                    // While the pointer is captured the right Ctrl is the host
+                    // key: it frees the pointer and is not sent to the guest.
+                    if key == KeyCode::ControlRight && captured.get() {
+                        if !pressed {
+                            if let Some(ui) = weak.upgrade() {
+                                set_capture(&ui, false);
+                            }
+                            captured.set(false);
+                        }
+                        return EventResult::Propagate;
+                    }
                     sent.set(true);
                     codes
                 }
@@ -837,22 +885,41 @@ fn main() -> Result<()> {
     let screen_size = Arc::new(Mutex::new((640usize, 480usize)));
     {
         let (shared, mouse, size) = (shared.clone(), mouse.clone(), screen_size.clone());
-        let weak = ui.as_weak();
+        let (weak, captured) = (ui.as_weak(), captured.clone());
         ui.on_pointer_moved(move |x, y, w, h| {
             let Some(ui) = weak.upgrade() else { return };
             let k = ui.window().scale_factor();
             let mut m = mouse.lock().unwrap();
-            m.pos = image_position(
-                (x * k, y * k),
-                (w * k, h * k),
-                *size.lock().unwrap(),
-                ui.get_exact(),
-            );
+            let (exact, size) = (ui.get_exact(), *size.lock().unwrap());
+            m.pos = image_position((x * k, y * k), (w * k, h * k), size, exact);
             m.send(&shared, 0);
+            drop(m);
+            // While captured, warp the cursor back to the centre near the
+            // edges so the relative motion never runs out of room.
+            if captured.get() {
+                let margin = 24.0;
+                let edge = x < margin || x > w - margin || y < margin || y > h - margin;
+                if edge {
+                    let (cx, cy) = (w / 2.0, h / 2.0);
+                    if let Some((fx, fy)) =
+                        image_position((cx * k, cy * k), (w * k, h * k), size, exact)
+                    {
+                        if let Some(p) = shared.lock().unwrap().pointer.as_ref() {
+                            p.warp_to(fx, fy);
+                        }
+                    }
+                    let header = ui.window().size().height as f32 - ui.get_screen_height() * k;
+                    let (px, py) = ((cx * k) as f64, (header + cy * k) as f64);
+                    ui.window().with_winit_window(|win| {
+                        let _ = win.set_cursor_position(PhysicalPosition::new(px, py));
+                    });
+                }
+            }
         });
     }
     {
         let (shared, mouse) = (shared.clone(), mouse.clone());
+        let (weak, captured) = (ui.as_weak(), captured.clone());
         ui.on_pointer_button(move |button, pressed| {
             let bit = match button {
                 0 => MOUSE_LEFT,
@@ -860,6 +927,23 @@ fn main() -> Result<()> {
                 2 => MOUSE_MIDDLE,
                 _ => return,
             };
+            // The first click captures the pointer when the guest uses the
+            // relative mouse (no USB tablet active); it is not sent on.
+            if pressed && !captured.get() {
+                let absolute = shared
+                    .lock()
+                    .unwrap()
+                    .pointer
+                    .as_ref()
+                    .is_some_and(Pointer::absolute);
+                if !absolute {
+                    if let Some(ui) = weak.upgrade() {
+                        set_capture(&ui, true);
+                        captured.set(true);
+                    }
+                    return;
+                }
+            }
             let mut m = mouse.lock().unwrap();
             if pressed {
                 m.buttons |= bit;
@@ -1032,6 +1116,7 @@ fn main() -> Result<()> {
         };
         let mut closing_at: Option<Instant> = None;
         let screen_size = screen_size.clone();
+        let captured = captured.clone();
         let mut clipboard = HostClipboard::new();
         let mut follow = Follow::new();
         let follows = cfg.display.card == GraphicsCard::Virtio && cfg.display.auto_resize;
@@ -1078,6 +1163,11 @@ fn main() -> Result<()> {
             ui.set_notice(notice.into());
             let absolute = shared.lock().unwrap().pointer.as_ref().is_some_and(Pointer::absolute);
             ui.set_hide_pointer(absolute);
+            // The guest turned on the USB tablet: free the captured pointer.
+            if absolute && captured.get() {
+                set_capture(&ui, false);
+                captured.set(false);
+            }
             if let Some(msg) = finished {
                 ui.set_running(false);
                 ui.set_message(msg.into());

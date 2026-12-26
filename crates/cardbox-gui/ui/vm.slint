@@ -185,6 +185,8 @@ export component VmWindow inherits Window {
     in property <bool> busy;
     // The guest follows the host pointer (USB tablet): hide the host one.
     in property <bool> hide-pointer;
+    // The host pointer is captured for the guest's relative (PS/2) mouse.
+    in property <bool> captured;
     callback key(string, bool);
     // The guest screen has the keyboard.
     out property <bool> screen-focused: fs.has-focus;
@@ -225,6 +227,14 @@ export component VmWindow inherits Window {
     forward-focus: fs;
     // The right Ctrl key is held: with F it toggles the full screen.
     property <bool> host-key;
+    // Shows the release reminder for a moment after the mouse is captured.
+    property <bool> capture-hint;
+    changed captured => { if root.captured { root.capture-hint = true; } }
+    Timer {
+        interval: 2500ms;
+        running: root.capture-hint;
+        triggered => { root.capture-hint = false; }
+    }
     property <length> header-height: root.full-screen ? 0px : 44px;
     // 0 none, 1 power, 2 keys, 3 disc and clipboard.
     property <int> menu;
@@ -308,7 +318,7 @@ export component VmWindow inherits Window {
         Rectangle {
             background: black;
             ta := TouchArea {
-                mouse-cursor: root.hide-pointer && root.running ? MouseCursor.none : MouseCursor.default;
+                mouse-cursor: (root.captured || root.hide-pointer) && root.running ? MouseCursor.none : MouseCursor.default;
                 // Every motion comes here; `moved` is only for drags.
                 pointer-event(event) => {
                     root.pointer-moved(self.mouse-x, self.mouse-y, self.width, self.height);
@@ -344,6 +354,19 @@ export component VmWindow inherits Window {
                 vertical-alignment: center;
                 wrap: word-wrap;
                 width: parent.width - 40px;
+            }
+            // Brief reminder of the release key while the mouse is captured.
+            if root.captured && root.capture-hint: Rectangle {
+                y: parent.height - self.height - 24px;
+                width: hint-text.width + 28px;
+                height: hint-text.height + 14px;
+                border-radius: self.height / 2;
+                background: #000000c0;
+                hint-text := Text {
+                    text: "Ctrl destro per rilasciare il mouse";
+                    color: #f0f0f0;
+                    font-size: 13px;
+                }
             }
         }
     }

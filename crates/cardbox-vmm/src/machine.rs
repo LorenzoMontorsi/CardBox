@@ -402,6 +402,13 @@ impl Pointer {
     pub fn absolute(&self) -> bool {
         self.tablet.active() && self.usb.bus_master()
     }
+
+    /// Remembers (`x`, `y`) in 0..=1 as the current position without sending
+    /// any motion: used after warping the host cursor during mouse capture,
+    /// so the jump back to the centre is not forwarded to the guest.
+    pub fn warp_to(&self, x: f64, y: f64) {
+        *self.last.lock().unwrap() = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), 0.0, 0.0));
+    }
 }
 
 #[derive(Clone)]
