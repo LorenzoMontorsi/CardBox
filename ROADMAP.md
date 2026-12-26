@@ -123,7 +123,9 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 - Salvataggio dello stato: comprimere la RAM (2 GB richiedono minuti su un disco USB)
 - Pause dei processori virtuali con l'host carico: Linux a volte segnala "vblank wait timed out"
   e letture lente dell'orologio (capire quanto il blocco unico dei dispositivi trattiene le vCPU)
-- Batteria e alimentatore ACPI nel guest quando l'host è un portatile (carica, stato, tempo residuo)
+- ✅ Batteria e alimentatore ACPI nel guest quando l'host è un portatile: carica, stato e, quando
+  l'host riporta il flusso, tempo residuo (present rate reale in `_BST`; "sconosciuto" se l'host non
+  lo sa, senza inventarlo). Letto su Windows (`GetSystemPowerStatus`) e Linux (`/sys/class/power_supply`)
 - HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)
 - SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
 - Alla fine: installer grafico multipiattaforma (Windows, Linux, macOS) in Rust e Slint, senza

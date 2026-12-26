@@ -6,8 +6,10 @@
 //!
 //! Capacities are reported on a fixed scale (so percentage =
 //! remaining / [`SCALE`]); the real milliwatt-hours are not needed, every OS
-//! derives the percentage. The rate is reported as unknown, so the guest
-//! shows the charge without a made-up "time remaining".
+//! derives the percentage. A present rate is reported on the same scale
+//! (capacity per hour) when the host knows how fast the battery is draining
+//! or charging, so the guest can show the time remaining; it stays unknown
+//! otherwise, and then the guest shows the charge with no made-up time.
 
 use super::PortDevice;
 use std::time::{Duration, Instant};
@@ -33,6 +35,10 @@ pub struct Power {
     pub state: u32,
     /// Remaining charge, 0..=[`SCALE`].
     pub remaining: u32,
+    /// ACPI `_BST` present rate, on the same scale as the capacities (so the
+    /// guest reads time = capacity / rate in hours), or [`RATE_UNKNOWN`] when
+    /// the host does not report how fast the battery is charging or draining.
+    pub rate: u32,
 }
 
 impl Power {
@@ -42,6 +48,7 @@ impl Power {
             ac_online: true,
             state: 0,
             remaining: SCALE,
+            rate: RATE_UNKNOWN,
         }
     }
 }
@@ -59,6 +66,9 @@ fn parse_fake(v: &str) -> Option<Power> {
         ac_online: charging,
         state: if charging { 2 } else { 1 },
         remaining: pct * SCALE / 100,
+        // A plausible rate so a demo shows a time remaining: a full battery
+        // lasts ~5 h, or charges in ~4 h.
+        rate: if charging { SCALE / 4 } else { SCALE / 5 },
     })
 }
 
@@ -112,7 +122,7 @@ impl PortDevice for Battery {
             0 => p.present as u32,   // PRES
             4 => p.ac_online as u32, // ACON
             8 => p.state,            // BSTA: _BST state
-            12 => RATE_UNKNOWN,      // BRAT: _BST present rate
+            12 => p.rate,            // BRAT: _BST present rate
             16 => p.remaining,       // BRMN: _BST remaining capacity
             20 => VOLT_MV,           // BVOL: present voltage
             24 => SCALE,             // BLFC: last full capacity
@@ -127,7 +137,7 @@ impl PortDevice for Battery {
 
 #[cfg(windows)]
 mod host {
-    use super::{Power, SCALE};
+    use super::{Power, RATE_UNKNOWN, SCALE};
 
     #[repr(C)]
     struct SystemPowerStatus {
@@ -169,23 +179,57 @@ mod host {
         } else {
             0
         };
+        let remaining = s.battery_life_percent as u32 * SCALE / 100;
+        // Windows reports the seconds of runtime left while discharging (and
+        // 0xFFFFFFFF when unknown); turn it into a rate = remaining / hours so
+        // the guest shows the same time. It reports no time-to-full, so while
+        // charging or on mains the rate stays unknown.
+        let rate = if state == 1 {
+            match s.battery_life_time {
+                0xFFFF_FFFF | 0 => RATE_UNKNOWN,
+                secs => {
+                    let r = (remaining as u64 * 3600) / secs as u64;
+                    if r == 0 { RATE_UNKNOWN } else { r as u32 }
+                }
+            }
+        } else {
+            RATE_UNKNOWN
+        };
         Some(Power {
             present: true,
             ac_online: ac,
             state,
-            remaining: s.battery_life_percent as u32 * SCALE / 100,
+            remaining,
+            rate,
         })
     }
 }
 
 #[cfg(target_os = "linux")]
 mod host {
-    use super::{Power, SCALE};
+    use super::{Power, RATE_UNKNOWN, SCALE};
 
     fn field(path: &str) -> Option<String> {
         std::fs::read_to_string(path)
             .ok()
             .map(|s| s.trim().to_string())
+    }
+
+    /// The present rate on the capacity scale (per hour): the power flowing in
+    /// or out (`power_now`, or `current_now`·`voltage_now`) over the full
+    /// energy (`energy_full`, or `charge_full`·`voltage_now`), times [`SCALE`].
+    /// Unknown when the host does not report a flow.
+    fn rate(dir: &str) -> u32 {
+        let num = |name: &str| field(&format!("{dir}/{name}")).and_then(|s| s.parse::<u64>().ok());
+        let volt_uv = num("voltage_now");
+        // Power drawn or supplied, in microwatts.
+        let power_uw = num("power_now").or_else(|| Some(num("current_now")? * volt_uv? / 1_000_000));
+        // Full energy, in microwatt-hours.
+        let full_uwh = num("energy_full").or_else(|| Some(num("charge_full")? * volt_uv? / 1_000_000));
+        match (power_uw, full_uwh) {
+            (Some(p), Some(f)) if p > 0 && f > 0 => ((p * SCALE as u64) / f) as u32,
+            _ => RATE_UNKNOWN,
+        }
     }
 
     pub fn read() -> Option<Power> {
@@ -215,6 +259,11 @@ mod host {
             ac_online: ac_online.unwrap_or(status != "Discharging"),
             state,
             remaining: capacity.min(100) * SCALE / 100,
+            rate: if state == 0 {
+                RATE_UNKNOWN // full or idle: no meaningful flow
+            } else {
+                rate(&format!("{base}/{battery}"))
+            },
         })
     }
 }
@@ -235,8 +284,10 @@ mod tests {
         let d = parse_fake("77").unwrap();
         assert!(d.present && !d.ac_online && d.state == 1);
         assert_eq!(d.remaining, 7700);
+        assert_eq!(d.rate, SCALE / 5); // discharging
         let c = parse_fake("90c").unwrap();
         assert!(c.ac_online && c.state == 2 && c.remaining == 9000);
+        assert_eq!(c.rate, SCALE / 4); // charging
         assert_eq!(parse_fake("150").unwrap().remaining, SCALE); // clamped
         assert!(parse_fake("abc").is_none());
     }
@@ -248,6 +299,7 @@ mod tests {
         assert_eq!(b.read(0, 4), 1); // present
         assert_eq!(b.read(4, 4), 1); // AC online
         assert_eq!(b.read(8, 4), 2); // charging
+        assert_eq!(b.read(12, 4), SCALE / 4); // present rate (time remaining)
         assert_eq!(b.read(16, 4), 6000); // remaining
         assert_eq!(b.read(24, 4), SCALE); // last full
     }
