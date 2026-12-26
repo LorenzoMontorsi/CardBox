@@ -816,6 +816,7 @@ version = "0.1.0"
 dependencies = [
  "cardbox-core",
  "cardbox-tpm",
+ "flate2",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",

@@ -185,6 +185,24 @@ impl<W: Write> StateOut<W> {
         Ok(())
     }
 
+    /// Guest memory like [`memory`](Self::memory), but the page stream is
+    /// deflated: far fewer bytes reach the disk, which matters on a slow one
+    /// (a few GB of RAM would take minutes uncompressed). The compressed
+    /// bytes are gathered first so the section length is known; only the
+    /// compressed output is held, never a second copy of the memory.
+    pub fn memory_compressed(&mut self, name: &str, mem: &[u8]) -> std::io::Result<()> {
+        use flate2::{Compression, write::ZlibEncoder};
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&(mem.len() as u64).to_le_bytes())?;
+        for (i, p) in mem.chunks(PAGE).enumerate() {
+            if p.iter().any(|&b| b != 0) {
+                enc.write_all(&(i as u32).to_le_bytes())?;
+                enc.write_all(p)?;
+            }
+        }
+        self.section(name, &enc.finish()?)
+    }
+
     pub fn finish(mut self) -> std::io::Result<W> {
         self.w.write_all(&[0])?;
         self.w.flush()?;
@@ -266,6 +284,41 @@ impl<R: Read> StateIn<R> {
         self.left = 0;
         Ok(())
     }
+
+    /// Restores a [`StateOut::memory_compressed`] section into `mem`.
+    pub fn memory_compressed(&mut self, mem: &mut [u8]) -> Result<()> {
+        use flate2::read::ZlibDecoder;
+        let mut src = (&mut self.r).take(self.left);
+        {
+            let mut dec = ZlibDecoder::new(&mut src);
+            let mut n8 = [0u8; 8];
+            dec.read_exact(&mut n8).map_err(|_| bad())?;
+            if u64::from_le_bytes(n8) != mem.len() as u64 {
+                return Err(VmmError::State(
+                    "memory size differs from the saved state".into(),
+                ));
+            }
+            mem.fill(0);
+            loop {
+                let mut n4 = [0u8; 4];
+                match dec.read_exact(&mut n4) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(_) => return Err(bad()),
+                }
+                let start = u32::from_le_bytes(n4) as usize * PAGE;
+                if start >= mem.len() {
+                    return Err(bad());
+                }
+                let end = (start + PAGE).min(mem.len());
+                dec.read_exact(&mut mem[start..end]).map_err(|_| bad())?;
+            }
+        }
+        // Drop any bytes of the section the decoder did not need.
+        std::io::copy(&mut src, &mut std::io::sink())?;
+        self.left = 0;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +362,43 @@ mod tests {
         assert_eq!(input.next_section().unwrap().as_deref(), Some("skipped"));
         assert_eq!(input.next_section().unwrap(), None);
         assert!(StateIn::new(&b"CBSTATE0"[..]).is_err());
+    }
+
+    #[test]
+    fn compressed_memory_round_trips_and_is_smaller() {
+        // Non-zero but repetitive pages (like real guest memory) compress well.
+        let mut mem = vec![0u8; 64 * 4096 + 77];
+        for (i, b) in mem.iter_mut().enumerate() {
+            if (8 * 4096..40 * 4096).contains(&i) {
+                *b = (i % 17) as u8;
+            }
+        }
+        mem[60 * 4096 + 10] = 0xAB;
+
+        let mut out = StateOut::new(Vec::new()).unwrap();
+        out.memory_compressed("memz.0", &mem).unwrap();
+        let bytes = out.finish().unwrap();
+        // Only the non-zero pages are kept, and then deflated.
+        let raw_pages = (40 - 8 + 1) * (4 + 4096);
+        assert!(bytes.len() < raw_pages / 2, "no real compression");
+
+        let mut input = StateIn::new(&bytes[..]).unwrap();
+        assert_eq!(input.next_section().unwrap().as_deref(), Some("memz.0"));
+        let mut back = vec![0x55u8; mem.len()];
+        input.memory_compressed(&mut back).unwrap();
+        assert_eq!(back, mem);
+        assert_eq!(input.next_section().unwrap(), None);
+    }
+
+    #[test]
+    fn compressed_memory_rejects_a_size_mismatch() {
+        let mem = vec![1u8; 4096];
+        let mut out = StateOut::new(Vec::new()).unwrap();
+        out.memory_compressed("memz.0", &mem).unwrap();
+        let bytes = out.finish().unwrap();
+        let mut input = StateIn::new(&bytes[..]).unwrap();
+        input.next_section().unwrap();
+        let mut back = vec![0u8; 8192];
+        assert!(input.memory_compressed(&mut back).is_err());
     }
 }

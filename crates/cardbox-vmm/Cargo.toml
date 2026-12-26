@@ -7,6 +7,7 @@ edition = "2024"
 cardbox-core.workspace = true
 cardbox-tpm.workspace = true
 log = "0.4.35"
+flate2 = "1.1"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
