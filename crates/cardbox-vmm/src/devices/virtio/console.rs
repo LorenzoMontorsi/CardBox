@@ -116,15 +116,30 @@ impl Console {
             self.used.push(CONTROL_RX);
         }
         any = false;
-        while !self.to_guest.is_empty() {
-            let Some(chain) = queues[AGENT_RX].pop(mem) else {
+        loop {
+            // Empty what is waiting into the guest's receive buffers.
+            while !self.to_guest.is_empty() {
+                let Some(chain) = queues[AGENT_RX].pop(mem) else {
+                    break;
+                };
+                let n = chain.writable_len().min(self.to_guest.len());
+                let data: Vec<u8> = self.to_guest.drain(..n).collect();
+                chain.write(mem, &data);
+                queues[AGENT_RX].push(mem, chain.head, n as u32);
+                any = true;
+            }
+            // Top up with more of a file on its way to the guest, as there is
+            // room; a file too big to buffer at once streams across flushes.
+            let room = TO_GUEST_MAX.saturating_sub(self.to_guest.len());
+            if !self.open || room == 0 {
                 break;
-            };
-            let n = chain.writable_len().min(self.to_guest.len());
-            let data: Vec<u8> = self.to_guest.drain(..n).collect();
-            chain.write(mem, &data);
-            queues[AGENT_RX].push(mem, chain.head, n as u32);
-            any = true;
+            }
+            let mut more = Vec::new();
+            self.agent.stream(room.min(4 << 20), &mut more);
+            if more.is_empty() {
+                break;
+            }
+            self.to_guest.extend(more);
         }
         if any {
             self.used.push(AGENT_RX);

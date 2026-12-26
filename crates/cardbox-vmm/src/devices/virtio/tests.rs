@@ -576,6 +576,103 @@ fn serial_port_of_the_agent() {
 }
 
 #[test]
+fn a_file_goes_to_the_guest_through_the_port() {
+    use crate::agent::tests::{message, messages, words};
+    use cardbox_core::ClipboardMode;
+
+    const CONTROL_TX: u32 = 3;
+    const RX: u32 = 4;
+    const TX: u32 = 5;
+    let mem = Arc::new(GuestMemory::new(4).unwrap());
+    let link = Arc::new(crate::agent::AgentLink::default());
+    // Files do not need the clipboard to be on.
+    link.set_mode(ClipboardMode::Disabled);
+    let irq = console_pci_function(bars(), pin(), None).1;
+    let mut dev = VirtioConsole::new(mem.clone(), irq, link.clone());
+    let rings: Vec<u64> = (0..6).map(|q| RING + 0x4000 * q).collect();
+    start_modern(&mut dev, F_VERSION_1 | 2, &rings);
+    let mut drivers: Vec<Driver> = rings.iter().map(|&r| Driver::with_size(r, 64)).collect();
+    let ring = |dev: &mut VirtioConsole, q: u32| PortDevice::write(dev, IO_NOTIFY, 2, q);
+    let write = |dev: &mut VirtioConsole, drivers: &mut [Driver], q: u32, data: &[u8]| {
+        mem.write(BUF, data);
+        drivers[q as usize].post(&mem, &[(BUF, data.len() as u32, false)]);
+        ring(dev, q);
+        drivers[q as usize].used(&mem);
+    };
+    let control = |port: u32, event: u16, value: u16| {
+        let mut m = port.to_le_bytes().to_vec();
+        m.extend(event.to_le_bytes());
+        m.extend(value.to_le_bytes());
+        m
+    };
+    // Reads everything waiting on a queue. Each buffer gets a fresh address,
+    // as the device may fill several before they are read (streaming tops them
+    // up on other notifies); completed buffers come back in the order posted,
+    // so a queue of addresses tells which bytes are which.
+    let rx_next = std::cell::Cell::new(BUF + 0x10000);
+    let rx_fifo = std::cell::RefCell::new(std::collections::VecDeque::<u64>::new());
+    let drain = |dev: &mut VirtioConsole, drivers: &mut [Driver], q: u32| -> Vec<u8> {
+        let mut all = Vec::new();
+        loop {
+            let at = rx_next.get();
+            rx_next.set(at + 4096);
+            drivers[q as usize].post(&mem, &[(at, 4096, true)]);
+            rx_fifo.borrow_mut().push_back(at);
+            ring(dev, q);
+            let mut progressed = false;
+            while let Some((_, n)) = drivers[q as usize].used(&mem) {
+                let addr = rx_fifo.borrow_mut().pop_front().unwrap();
+                if n > 0 {
+                    let mut d = vec![0; n as usize];
+                    mem.read(addr, &mut d);
+                    all.extend_from_slice(&d);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        all
+    };
+
+    // Bring the port up and let the agent connect.
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(0, 0, 1));
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(1, 3, 1));
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(1, 6, 1));
+    write(
+        &mut dev,
+        &mut drivers,
+        TX,
+        &message(6, &words(&[0, 1 << 5])),
+    );
+    assert!(link.connected());
+    let _ = drain(&mut dev, &mut drivers, RX); // the hello and capabilities
+
+    // A file large enough to cross several receive buffers.
+    let bytes: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+    link.send_file("relazione.pdf", bytes.clone());
+    let handle = dev.agent(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    handle.sync(); // sends the start
+
+    let start = messages(&drain(&mut dev, &mut drivers, RX));
+    assert_eq!(start.len(), 1);
+    assert_eq!(start[0].0, 10, "file start");
+    let meta = std::str::from_utf8(&start[0].1[4..]).unwrap();
+    assert!(meta.contains("name=relazione.pdf"), "{meta}");
+    assert!(meta.contains("size=10000"), "{meta}");
+
+    // The guest is ready: the bytes stream over, in order.
+    write(&mut dev, &mut drivers, TX, &message(11, &words(&[0, 0])));
+    let mut got = Vec::new();
+    for (kind, d) in messages(&drain(&mut dev, &mut drivers, RX)) {
+        assert_eq!(kind, 12, "file data");
+        got.extend_from_slice(&d[12..]);
+    }
+    assert_eq!(got, bytes);
+}
+
+#[test]
 fn gpu_draws_and_follows_the_window() {
     use super::gpu::*;
     use cardbox_core::Resolution;

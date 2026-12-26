@@ -697,6 +697,11 @@ impl HostClipboard {
     /// Called often. `focused`: the window has the keyboard; only then the
     /// guest hears of what the host has copied.
     fn update(&mut self, link: &AgentLink, agent: &AgentHandle, focused: bool) {
+        // A file dropped on the window goes to the guest even with the
+        // clipboard off, so start it before anything the clipboard mode gates.
+        if link.pending() {
+            agent.sync();
+        }
         let mode = link.mode();
         if mode != self.mode {
             self.mode = mode;
@@ -771,6 +776,43 @@ impl HostClipboard {
             agent.sync();
         }
     }
+}
+
+/// A file was dropped on the window: read it off the UI thread and hand it to
+/// the guest agent, which saves it in the guest (the Downloads folder). Only
+/// host to guest: dragging a file out of the guest is not supported.
+fn drop_file_to_guest(shared: &Shared, path: PathBuf) {
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("dropped file: {e}");
+                return;
+            }
+        };
+        if meta.is_dir() {
+            let msg = "Le cartelle non si trascinano: usa le cartelle condivise.".to_string();
+            return shared.lock().unwrap().notify(msg);
+        }
+        let link = shared.lock().unwrap().link.clone();
+        if !link.connected() {
+            let msg = "Per ricevere i file trascinati servono le Guest Additions.".to_string();
+            return shared.lock().unwrap().notify(msg);
+        }
+        // The file is read from disk as it is sent, a piece at a time, so even
+        // an ISO of several gigabytes never has to fit in memory.
+        link.send_file_on_disk(&name, path, meta.len());
+        shared
+            .lock()
+            .unwrap()
+            .notify(format!("Invio «{name}» al guest…"));
+    });
 }
 
 fn main() -> Result<()> {
@@ -848,6 +890,10 @@ fn main() -> Result<()> {
                     }
                     captured.set(false);
                 }
+            }
+            if let WindowEvent::DroppedFile(path) = event {
+                drop_file_to_guest(&shared, path.clone());
+                return EventResult::Propagate;
             }
             let codes = match event {
                 WindowEvent::Focused(false) => keys.release_all(),

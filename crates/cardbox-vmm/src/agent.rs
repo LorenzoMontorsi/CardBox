@@ -9,6 +9,7 @@
 //! the host as soon as the guest copies it.
 
 use cardbox_core::ClipboardMode;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Name of the serial port the agents look for.
@@ -30,10 +31,22 @@ const MSG_CLIPBOARD: u32 = 4;
 const MSG_CAPABILITIES: u32 = 6;
 const MSG_GRAB: u32 = 7;
 const MSG_REQUEST: u32 = 8;
+const MSG_FILE_START: u32 = 10;
+const MSG_FILE_STATUS: u32 = 11;
+const MSG_FILE_DATA: u32 = 12;
 
 const CAP_BY_DEMAND: u32 = 1 << 5;
 const CAP_SELECTION: u32 = 1 << 6;
 const CAP_GUEST_CRLF: u32 = 1 << 9;
+/// The guest turned file transfer off: do not send it files.
+const CAP_FILE_XFER_DISABLED: u32 = 1 << 13;
+
+/// The guest has made room and is ready for the file's bytes.
+const FILE_STATUS_CAN_SEND: u32 = 0;
+/// The file arrived whole.
+const FILE_STATUS_SUCCESS: u32 = 3;
+/// How much of a file goes in one message (split again into chunks).
+const FILE_PIECE: usize = 64 << 10;
 
 const TYPE_NONE: u32 = 0;
 const TYPE_TEXT: u32 = 1;
@@ -55,6 +68,29 @@ struct Shared {
     received: Option<String>,
     /// An image (BMP bytes) the guest has copied, on its way to the host.
     received_image: Option<Vec<u8>>,
+    /// Files the host dropped on the window, waiting to go to the guest:
+    /// each a name and where its bytes come from.
+    files: VecDeque<(String, FileSource)>,
+}
+
+/// Where a file's bytes come from. A dropped file is read from disk a piece at
+/// a time, so a huge one (an ISO, say) never sits in memory whole — which also
+/// lets it work on a 32-bit host, where it could not be allocated at all.
+#[derive(Clone)]
+enum FileSource {
+    /// Bytes already in memory (small files and the tests).
+    Memory(Arc<[u8]>),
+    /// A file on the host disk, with its size, read as it is sent.
+    Disk { path: std::path::PathBuf, size: u64 },
+}
+
+impl FileSource {
+    fn size(&self) -> u64 {
+        match self {
+            FileSource::Memory(d) => d.len() as u64,
+            FileSource::Disk { size, .. } => *size,
+        }
+    }
 }
 
 /// What the machine and its window share about the clipboard.
@@ -110,10 +146,29 @@ impl AgentLink {
         }
     }
 
+    /// The host dropped a file on the window: send it to the guest, where
+    /// the agent saves it (the Downloads folder, usually). Files go one at a
+    /// time, in the order they were dropped. This form keeps the bytes in
+    /// memory; for anything large use [`send_file_on_disk`](Self::send_file_on_disk).
+    pub fn send_file(&self, name: &str, data: Vec<u8>) {
+        self.lock()
+            .files
+            .push_back((name.into(), FileSource::Memory(data.into())));
+    }
+
+    /// Like [`send_file`](Self::send_file), but the bytes are read from the file
+    /// at `path` (of length `size`) a piece at a time as it is sent, so a large
+    /// file never sits in memory.
+    pub fn send_file_on_disk(&self, name: &str, path: std::path::PathBuf, size: u64) {
+        self.lock()
+            .files
+            .push_back((name.into(), FileSource::Disk { path, size }));
+    }
+
     /// Something waits for the next [`AgentHandle::sync`](crate::devices::virtio::AgentHandle).
     pub fn pending(&self) -> bool {
         let s = self.lock();
-        s.connected && s.announce
+        s.connected && (s.announce || !s.files.is_empty())
     }
 
     /// Text copied in the guest since the last call.
@@ -127,6 +182,24 @@ impl AgentLink {
     }
 }
 
+/// A file on its way to the guest.
+struct FileSend {
+    id: u32,
+    /// The file's name, kept so it can be sent again after a reconnection.
+    name: String,
+    /// Where the bytes come from, kept so it can be sent again after a
+    /// reconnection.
+    source: FileSource,
+    /// Total length, in bytes.
+    size: u64,
+    /// How many bytes have been turned into messages so far.
+    offset: u64,
+    /// An open handle to the disk file, once sending has begun.
+    file: Option<std::fs::File>,
+    /// The guest has said it is ready for the bytes.
+    ready: bool,
+}
+
 /// The conversation with the agent: bytes in, bytes out.
 pub(crate) struct Agent {
     link: Arc<AgentLink>,
@@ -138,6 +211,10 @@ pub(crate) struct Agent {
     skip: usize,
     /// What the agent can do; 0 until it says so.
     caps: u32,
+    /// The file being sent to the guest, if any: one at a time.
+    sending: Option<FileSend>,
+    /// The number for the next file transfer.
+    next_id: u32,
 }
 
 fn word(b: &[u8], at: usize) -> Option<u32> {
@@ -177,6 +254,8 @@ impl Agent {
             message: Vec::new(),
             skip: 0,
             caps: 0,
+            sending: None,
+            next_id: 0,
         }
     }
 
@@ -186,6 +265,9 @@ impl Agent {
 
     pub fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
         crate::load_fields!(r, self; input, message, skip, caps);
+        // A file in flight does not survive a save: it starts over if dropped
+        // again.
+        self.sending = None;
         let mut s = self.link.lock();
         s.connected = self.caps != 0;
         s.announce = s.offer.is_some() || s.offer_image.is_some();
@@ -198,6 +280,12 @@ impl Agent {
         self.message.clear();
         self.skip = 0;
         self.caps = 0;
+        // A file was on its way when the port closed: the guest throws away a
+        // half-sent transfer, so put the file back at the head of the queue to
+        // send again, whole, on the next connection.
+        if let Some(f) = self.sending.take() {
+            self.link.lock().files.push_front((f.name, f.source));
+        }
         self.link.lock().connected = false;
         if open {
             self.announce(true, out);
@@ -222,24 +310,116 @@ impl Agent {
         send(out, kind, &d);
     }
 
-    /// Tells the guest what changed on the host.
+    /// Tells the guest what changed on the host: a new clipboard, or the
+    /// start of a file the host dropped on the window.
     pub fn sync(&mut self, out: &mut Vec<u8>) {
-        if self.caps & CAP_BY_DEMAND == 0 {
-            return;
+        // The clipboard: say a new text or picture is there, by demand.
+        if self.caps & CAP_BY_DEMAND != 0 {
+            let mut s = self.link.lock();
+            if std::mem::take(&mut s.announce) {
+                let what = if s.offer.is_some() {
+                    Some(TYPE_TEXT)
+                } else if s.offer_image.is_some() {
+                    Some(TYPE_IMAGE_BMP)
+                } else {
+                    None
+                };
+                drop(s);
+                if let Some(what) = what {
+                    self.clipboard(MSG_GRAB, what, &[], out);
+                }
+            }
         }
-        let mut s = self.link.lock();
-        if !std::mem::take(&mut s.announce) {
-            return;
+        // A dropped file: begin the next one when none is on its way and the
+        // guest has not turned file transfer off.
+        if self.caps != 0 && self.caps & CAP_FILE_XFER_DISABLED == 0 && self.sending.is_none() {
+            let next = self.link.lock().files.pop_front();
+            if let Some((name, source)) = next {
+                // Open a disk file now, so a vanished file is dropped before the
+                // guest is told anything.
+                let file = match &source {
+                    FileSource::Disk { path, .. } => match std::fs::File::open(path) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            log::warn!("file to guest: cannot open {}: {e}", path.display());
+                            return;
+                        }
+                    },
+                    FileSource::Memory(_) => None,
+                };
+                let size = source.size();
+                let id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1);
+                let meta = format!("[vdagent-file-xfer]\nname={name}\nsize={size}\n");
+                let mut d = id.to_le_bytes().to_vec();
+                d.extend_from_slice(meta.as_bytes());
+                // The agent for Windows reads this metadata as a C string
+                // (strstr), so it must end in NUL; the one for Linux takes the
+                // length and tolerates the extra byte. Real SPICE clients send
+                // it too.
+                d.push(0);
+                log::debug!("file to guest: start {id}, {size} bytes");
+                send(out, MSG_FILE_START, &d);
+                self.sending = Some(FileSend {
+                    id,
+                    name,
+                    source,
+                    size,
+                    offset: 0,
+                    file,
+                    ready: false,
+                });
+            }
         }
-        let what = if s.offer.is_some() {
-            TYPE_TEXT
-        } else if s.offer_image.is_some() {
-            TYPE_IMAGE_BMP
-        } else {
+    }
+
+    /// Writes more of the file on its way to the guest, up to about `room`
+    /// bytes, once the guest is ready for it. Called as the guest makes room.
+    pub fn stream(&mut self, room: usize, out: &mut Vec<u8>) {
+        let Some(f) = self.sending.as_mut() else {
             return;
         };
-        drop(s);
-        self.clipboard(MSG_GRAB, what, &[], out);
+        if !f.ready {
+            return;
+        }
+        while f.offset < f.size && out.len() < room {
+            let want = (f.size - f.offset).min(FILE_PIECE as u64) as usize;
+            let mut piece = vec![0u8; want];
+            let got = match &f.source {
+                FileSource::Memory(data) => {
+                    let start = f.offset as usize;
+                    piece.copy_from_slice(&data[start..start + want]);
+                    want
+                }
+                FileSource::Disk { .. } => {
+                    use std::io::Read;
+                    match f.file.as_mut().map(|file| file.read(&mut piece)) {
+                        Some(Ok(n)) => n,
+                        _ => {
+                            log::warn!("file to guest: read failed, stopping");
+                            self.sending = None;
+                            return;
+                        }
+                    }
+                }
+            };
+            if got == 0 {
+                // The file is shorter than it said: stop here.
+                log::warn!("file to guest: shorter than expected");
+                self.sending = None;
+                return;
+            }
+            let mut d = Vec::with_capacity(12 + got);
+            d.extend_from_slice(&f.id.to_le_bytes());
+            d.extend_from_slice(&(got as u64).to_le_bytes());
+            d.extend_from_slice(&piece[..got]);
+            send(out, MSG_FILE_DATA, &d);
+            f.offset += got as u64;
+        }
+        if f.offset >= f.size {
+            // All sent; the guest will confirm, and the next file may start.
+            self.sending = None;
+        }
     }
 
     /// Takes bytes written by the guest.
@@ -299,6 +479,21 @@ impl Agent {
             s.announce = s.offer.is_some();
             drop(s);
             return self.sync(out);
+        }
+        if kind == MSG_FILE_STATUS {
+            if let (Some(id), Some(result)) = (word(data, 0), word(data, 4)) {
+                if let Some(f) = self.sending.as_mut() {
+                    if f.id == id {
+                        if result == FILE_STATUS_CAN_SEND {
+                            f.ready = true;
+                        } else if result != FILE_STATUS_SUCCESS {
+                            log::warn!("file to guest: the agent refused it (status {result})");
+                            self.sending = None;
+                        }
+                    }
+                }
+            }
+            return;
         }
         if !matches!(kind, MSG_CLIPBOARD | MSG_GRAB | MSG_REQUEST) {
             return;
@@ -500,6 +695,177 @@ pub(crate) mod tests {
             &mut out,
         );
         assert_eq!(messages(&out), [(MSG_REQUEST, words(&[TYPE_TEXT]))]);
+    }
+
+    #[test]
+    fn a_dropped_file_is_sent() {
+        // File transfer does not depend on the clipboard being on.
+        let (link, mut a) = agent(ClipboardMode::Disabled, CAP_BY_DEMAND);
+        link.send_file("foto.png", b"hello guest".to_vec());
+        assert!(link.pending());
+        let mut out = Vec::new();
+        a.sync(&mut out);
+        let msgs = messages(&out);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, MSG_FILE_START);
+        assert_eq!(word(&msgs[0].1, 0), Some(0)); // id 0
+        let meta = std::str::from_utf8(&msgs[0].1[4..]).unwrap();
+        assert!(meta.contains("name=foto.png"), "{meta}");
+        assert!(meta.contains("size=11"), "{meta}");
+        // Nothing of the file crosses until the guest is ready.
+        out.clear();
+        a.stream(1 << 20, &mut out);
+        assert!(out.is_empty());
+        // The guest says go: the bytes stream, with the id and the length.
+        a.receive(
+            &message(MSG_FILE_STATUS, &words(&[0, FILE_STATUS_CAN_SEND])),
+            &mut out,
+        );
+        out.clear();
+        a.stream(1 << 20, &mut out);
+        let msgs = messages(&out);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, MSG_FILE_DATA);
+        let data = &msgs[0].1;
+        assert_eq!(word(data, 0), Some(0));
+        assert_eq!(u64::from_le_bytes(data[4..12].try_into().unwrap()), 11);
+        assert_eq!(&data[12..], b"hello guest");
+        // The transfer is over: nothing more streams.
+        out.clear();
+        a.stream(1 << 20, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_big_file_streams_in_pieces_as_room_allows() {
+        let (link, mut a) = agent(ClipboardMode::Disabled, CAP_BY_DEMAND);
+        let big = vec![7u8; 200 << 10]; // bigger than one piece
+        link.send_file("big.bin", big.clone());
+        let mut out = Vec::new();
+        a.sync(&mut out); // START
+        a.receive(
+            &message(MSG_FILE_STATUS, &words(&[0, FILE_STATUS_CAN_SEND])),
+            &mut out,
+        );
+        // Small room each time: it takes several calls to send it all.
+        let mut got = Vec::new();
+        let mut rounds = 0;
+        loop {
+            let mut part = Vec::new();
+            a.stream(40 << 10, &mut part);
+            if part.is_empty() {
+                break;
+            }
+            rounds += 1;
+            for (kind, d) in messages(&part) {
+                assert_eq!(kind, MSG_FILE_DATA);
+                got.extend_from_slice(&d[12..]);
+            }
+            assert!(rounds < 100, "should finish");
+        }
+        assert!(rounds > 1, "took more than one call");
+        assert_eq!(got, big);
+    }
+
+    #[test]
+    fn a_file_on_disk_streams_from_disk_a_piece_at_a_time() {
+        // A dropped file is read from the host disk as it is sent, so a huge
+        // one never sits in memory. Write a file, send it by path, read it back.
+        let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        let path = std::env::temp_dir().join(format!("cardbox-xfer-{}.bin", std::process::id()));
+        std::fs::write(&path, &body).unwrap();
+
+        let (link, mut a) = agent(ClipboardMode::Disabled, CAP_BY_DEMAND);
+        link.send_file_on_disk("iso.bin", path.clone(), body.len() as u64);
+        let mut out = Vec::new();
+        a.sync(&mut out); // START
+        let start = messages(&out);
+        assert_eq!(start[0].0, MSG_FILE_START);
+        let meta = std::str::from_utf8(&start[0].1[4..]).unwrap();
+        assert!(meta.contains("name=iso.bin"), "{meta}");
+        assert!(meta.contains("size=100000"), "{meta}");
+        // Stream it all, a little room at a time, and reassemble.
+        a.receive(
+            &message(MSG_FILE_STATUS, &words(&[0, FILE_STATUS_CAN_SEND])),
+            &mut out,
+        );
+        let mut got = Vec::new();
+        loop {
+            let mut part = Vec::new();
+            a.stream(16 << 10, &mut part);
+            if part.is_empty() {
+                break;
+            }
+            for (kind, d) in messages(&part) {
+                assert_eq!(kind, MSG_FILE_DATA);
+                got.extend_from_slice(&d[12..]);
+            }
+        }
+        assert_eq!(got, body);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_vanished_file_on_disk_is_dropped_without_telling_the_guest() {
+        // If the file is gone by the time it would be sent, nothing is started.
+        let (link, mut a) = agent(ClipboardMode::Disabled, CAP_BY_DEMAND);
+        let gone = std::env::temp_dir().join("cardbox-xfer-does-not-exist.bin");
+        link.send_file_on_disk("gone.bin", gone, 123);
+        let mut out = Vec::new();
+        a.sync(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_file_is_not_sent_when_the_guest_forbids_it() {
+        let (link, mut a) = agent(
+            ClipboardMode::Disabled,
+            CAP_BY_DEMAND | CAP_FILE_XFER_DISABLED,
+        );
+        link.send_file("x", b"data".to_vec());
+        let mut out = Vec::new();
+        a.sync(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_file_is_sent_again_after_a_reconnection() {
+        // The agent can drop the port in the middle of a transfer (it does so
+        // while the guest boots). The whole file must go again, not be lost.
+        let (link, mut a) = agent(ClipboardMode::Disabled, CAP_BY_DEMAND);
+        link.send_file("relazione.pdf", b"the whole file".to_vec());
+        let mut out = Vec::new();
+        a.sync(&mut out); // START, id 0
+        assert_eq!(messages(&out)[0].0, MSG_FILE_START);
+        a.receive(
+            &message(MSG_FILE_STATUS, &words(&[0, FILE_STATUS_CAN_SEND])),
+            &mut out,
+        );
+        // The port drops with the file still on its way.
+        out.clear();
+        a.opened(false, &mut out);
+        // The guest comes back: the file starts over, with a fresh id.
+        a.opened(true, &mut out);
+        out.clear();
+        a.receive(
+            &message(MSG_CAPABILITIES, &words(&[1, CAP_BY_DEMAND])),
+            &mut out,
+        );
+        let msgs = messages(&out);
+        let start = msgs.iter().find(|m| m.0 == MSG_FILE_START).expect("resent");
+        assert_eq!(word(&start.1, 0), Some(1), "a fresh id");
+        let meta = std::str::from_utf8(&start.1[4..]).unwrap();
+        assert!(meta.contains("name=relazione.pdf"), "{meta}");
+        assert!(meta.contains("size=14"), "{meta}");
+        // And every byte streams again from the start.
+        a.receive(
+            &message(MSG_FILE_STATUS, &words(&[1, FILE_STATUS_CAN_SEND])),
+            &mut out,
+        );
+        out.clear();
+        a.stream(1 << 20, &mut out);
+        let data = &messages(&out)[0].1;
+        assert_eq!(&data[12..], b"the whole file");
     }
 
     #[test]
