@@ -147,9 +147,71 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
+/// What a non-elevated query found about the `CardBox` adapter.
+struct Found {
+    guid: String,
+    name: String,
+    if_index: u32,
+    ipv4: Vec<Ipv4Addr>,
+}
+
+/// Looks up the `CardBox` adapter without elevation. `None` if it is not there.
+fn find_adapter() -> Option<Found> {
+    let ps = format!(
+        "$a = Get-NetAdapter -IncludeHidden -Name '{ADAPTER}' -ErrorAction SilentlyContinue; \
+         if (-not $a) {{ return }}; \
+         $ips = @(Get-NetIPAddress -InterfaceAlias '{ADAPTER}' -AddressFamily IPv4 -ErrorAction SilentlyContinue \
+         | ForEach-Object {{ $_.IPAddress }}) -join ','; \
+         Write-Output \"$($a.InterfaceGuid)`t$($a.Name)`t$($a.ifIndex)`t$ips\""
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains('\t'))?;
+    let mut p = line.split('\t');
+    let guid = p.next().unwrap_or_default().trim().to_string();
+    let name = p.next().unwrap_or(ADAPTER).trim().to_string();
+    let if_index = p.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+    let ipv4 = p
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    if guid.is_empty() {
+        return None;
+    }
+    Some(Found {
+        guid,
+        name,
+        if_index,
+        ipv4,
+    })
+}
+
 /// Ensures the `CardBox` TAP adapter exists, installing the driver the first
 /// time, and configures it for `mode`. Returns the adapter.
+///
+/// When the adapter is already set up for `mode` (host-only with the right
+/// address), this needs no administrator rights: it only reads the adapter.
+/// The one-time install and the configuration do need them (a UAC prompt).
 pub fn ensure(mode: &Mode) -> io::Result<Adapter> {
+    // Fast path: host-only is ready as soon as the adapter carries its address,
+    // which a plain user can check and use without elevation.
+    if let Mode::HostOnly { ip, .. } = mode {
+        if let Some(f) = find_adapter() {
+            if f.ipv4.contains(ip) {
+                log::info!("TAP adapter '{}' already set for host-only ({ip})", f.name);
+                return Ok(Adapter {
+                    guid: f.guid,
+                    name: f.name,
+                    if_index: f.if_index,
+                });
+            }
+        }
+    }
     let dir = extract_driver()?;
     let dir = dir.to_string_lossy().replace('\'', "''");
     // PowerShell that (idempotently) creates the adapter, then configures it.
@@ -174,7 +236,7 @@ Enable-NetAdapter -Name $name -Confirm:$false -ErrorAction SilentlyContinue
     );
     let configure = match mode {
         Mode::HostOnly { ip, prefix } => format!(
-            r#"netsh bridge destroy 2>$null | Out-Null
+            r#"cmd /c 'netsh bridge destroy >nul 2>nul'
 Set-NetIPInterface -InterfaceAlias $name -Dhcp Disabled -ErrorAction SilentlyContinue
 Get-NetIPAddress -InterfaceAlias $name -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
 New-NetIPAddress -InterfaceAlias $name -IPAddress '{ip}' -PrefixLength {prefix} -ErrorAction SilentlyContinue | Out-Null
@@ -186,7 +248,7 @@ New-NetIPAddress -InterfaceAlias $name -IPAddress '{ip}' -PrefixLength {prefix} 
     Select-Object -First 1
 if (-not $phys) { throw 'no active physical network card to bridge with' }
 $tap = Get-NetAdapter -IncludeHidden -Name $name
-netsh bridge destroy 2>$null | Out-Null
+cmd /c 'netsh bridge destroy >nul 2>nul'
 netsh bridge create $($phys.ifIndex) $($tap.ifIndex) | Out-Null
 "#,
         ),
