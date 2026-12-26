@@ -126,7 +126,10 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
 - ✅ Batteria e alimentatore ACPI nel guest quando l'host è un portatile: carica, stato e, quando
   l'host riporta il flusso, tempo residuo (present rate reale in `_BST`; "sconosciuto" se l'host non
   lo sa, senza inventarlo). Letto su Windows (`GetSystemPowerStatus`) e Linux (`/sys/class/power_supply`)
-- HPET: Windows 11 24H2 accetta come orologio solo l'HPET o il timer dell'APIC (oggi usa questo)
+- HPET: non necessario oggi. Windows 11 24H2 accetta come orologio l'HPET o il timer dell'APIC, e
+  CardBox fornisce già quest'ultimo; non è un requisito confermato del 24H2. Lo costruiremo (device
+  MMIO a 0xFED00000 + routing legacy via IOAPIC + tabella ACPI HPET) solo se un 24H2 reale mostra un
+  problema di orologio
 - SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
 - Alla fine: installer grafico multipiattaforma (Windows, Linux, macOS) in Rust e Slint, senza
   runtime da installare a parte
