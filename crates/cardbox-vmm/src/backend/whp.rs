@@ -253,6 +253,15 @@ pub struct WhpVcpu {
     apic: bool,
     /// An interrupt-window exit said the guest can take an ExtINT now.
     pic_window: bool,
+    /// A legacy PIC ExtINT vector acknowledged from the PIC but not yet
+    /// deliverable (the guest had interrupts disabled): injected once a
+    /// window opens, so it is never lost nor left queued while undeliverable.
+    held_ext_int: Option<u8>,
+    /// We injected an ExtINT event that the hypervisor may not have delivered
+    /// yet (the kicker can cancel the delivering run). While set, the vCPU
+    /// polices the queued event every iteration even when no new interrupt is
+    /// pending, withdrawing it if the guest has since become uninterruptible.
+    event_pending: bool,
     /// Last time `trace_state` logged.
     traced: std::time::Instant,
 }
@@ -786,6 +795,8 @@ impl WhpVcpu {
                 stats: Stats::default(),
                 apic,
                 pic_window: false,
+                held_ext_int: None,
+                event_pending: false,
                 traced: std::time::Instant::now(),
                 mem: mem.clone(),
             });
@@ -1029,11 +1040,17 @@ impl WhpVcpu {
     /// Delivers a pending PIC interrupt, or asks for an interrupt-window
     /// exit if the guest cannot take it right now.
     fn inject_interrupt(&mut self, io: &mut dyn IoHandler) -> Result<()> {
-        if !io.interrupt_pending() {
+        if self.apic {
+            // Enter whenever there is injection work, a held vector to place, or
+            // an outstanding event to police — the last keeps the fast path free
+            // of register reads when nothing is in flight.
+            if io.interrupt_pending() || self.held_ext_int.is_some() || self.event_pending {
+                return self.inject_ext_int(io);
+            }
             return Ok(());
         }
-        if self.apic {
-            return self.inject_ext_int(io);
+        if !io.interrupt_pending() {
+            return Ok(());
         }
         let [rflags, state, pending] = self.get_regs([
             WHvX64RegisterRflags,
@@ -1064,22 +1081,69 @@ impl WhpVcpu {
         Ok(())
     }
 
-    /// With the hypervisor's local APIC the PIC output is an ExtINT event:
-    /// injected after an interrupt-window exit (the hypervisor checks IF,
-    /// the interrupt shadow and TPR), then the vCPU is woken from HLT,
-    /// which the hypervisor handles itself in this mode.
+    /// With the hypervisor's local APIC the legacy PIC output is delivered as an
+    /// ExtINT pending event, injected after an interrupt-window exit has
+    /// confirmed the guest can take it (the hypervisor checks IF, the interrupt
+    /// shadow and TPR); the vCPU is also woken from HLT here. WHP injects the
+    /// event on the next VP entry and rejects the run with
+    /// `WHvRunVpExitReasonInvalidVpRegisterValue` if that entry cannot take it.
+    /// That happens because the kicker can cancel the run that would have
+    /// delivered the event, after which the guest may clear IF (for instance to
+    /// reprogram the PIC during early boot): so a queued event is re-checked
+    /// against the live interruptibility every iteration and, if it has become
+    /// undeliverable, withdrawn and its vector held until a window reopens — the
+    /// interrupt is then never lost and never left queued while unacceptable.
     fn inject_ext_int(&mut self, io: &mut dyn IoHandler) -> Result<()> {
+        let reg128 = |low: u64| WHV_REGISTER_VALUE {
+            Reg128: WHV_UINT128 {
+                Anonymous: WHV_UINT128_0 { Low64: low, High64: 0 },
+            },
+        };
+        // If an event is already queued for the next entry, make sure the guest
+        // can still take it. The kicker may cancel the run that would have
+        // delivered it, after which the guest can clear IF (for instance to
+        // reprogram the PIC during early boot); WHP then rejects the next run
+        // with WHvRunVpExitReasonInvalidVpRegisterValue. Withdraw such an event
+        // and hold its vector so the interrupt is neither lost nor left queued
+        // while the guest cannot accept it.
+        let [pending, state, rflags] = self.get_regs([
+            WHvRegisterPendingEvent,
+            WHvRegisterInterruptState,
+            WHvX64RegisterRflags,
+        ])?;
+        let (pending, state, rflags) = unsafe { (pending.Reg64, state.Reg64, rflags.Reg64) };
+        if pending & 1 != 0 {
+            if rflags & RFLAGS_IF != 0 && state & 1 == 0 {
+                return Ok(()); // still deliverable: let it ride
+            }
+            self.held_ext_int = Some(((pending >> 8) & 0xFF) as u8);
+            self.event_pending = false;
+            return self.set_regs(
+                [
+                    WHvRegisterPendingEvent,
+                    WHvX64RegisterDeliverabilityNotifications,
+                ],
+                [reg128(0), reg64(1 << 1)],
+            );
+        }
+        // Any event we injected has been delivered (the queue is empty).
+        self.event_pending = false;
+        if !io.interrupt_pending() && self.held_ext_int.is_none() {
+            return Ok(());
+        }
+
+        // No event queued: inject one only once an interrupt-window exit has
+        // confirmed the guest can take an ExtINT now (the proven handshake:
+        // the hypervisor checks IF, the interrupt shadow and TPR). A vector
+        // withdrawn earlier is re-injected ahead of a fresh one from the PIC.
         if !std::mem::take(&mut self.pic_window) {
             return self.set_regs([WHvX64RegisterDeliverabilityNotifications], [reg64(1 << 1)]);
         }
-        let [pending] = self.get_regs([WHvRegisterPendingEvent])?;
-        if unsafe { pending.Reg64 } & 1 != 0 {
-            return Ok(()); // previous event not delivered yet
-        }
-        let Some(vector) = io.acknowledge_interrupt() else {
+        let Some(vector) = self.held_ext_int.take().or_else(|| io.acknowledge_interrupt()) else {
             return Ok(());
         };
         self.stats.injected += 1;
+        self.event_pending = true;
         // EventPending (bit 0), EventType ExtInt (bits 1-3), vector (bits 8-15).
         let event = 1 | (WHvX64PendingEventExtInt.0 as u64) << 1 | (vector as u64) << 8;
         let [activity] = self.get_regs([WHvRegisterInternalActivityState])?;
@@ -1090,18 +1154,7 @@ impl WhpVcpu {
                 WHvX64RegisterDeliverabilityNotifications,
                 WHvRegisterInternalActivityState,
             ],
-            [
-                WHV_REGISTER_VALUE {
-                    Reg128: WHV_UINT128 {
-                        Anonymous: WHV_UINT128_0 {
-                            Low64: event,
-                            High64: 0,
-                        },
-                    },
-                },
-                reg64(0),
-                reg64(activity),
-            ],
+            [reg128(event), reg64(0), reg64(activity)],
         )
     }
 
