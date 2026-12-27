@@ -137,8 +137,11 @@ Traguardo: Cinnamon live a schermo. ✅ raggiunto (WHP e KVM)
   MMIO a 0xFED00000 + routing legacy via IOAPIC + tabella ACPI HPET) solo se un 24H2 reale mostra un
   problema di orologio
 - SMM e chipset Q35: protezione completa di Secure Boot e versioni più nuove di edk2
-- Alla fine: installer grafico multipiattaforma (Windows, Linux, macOS) in Rust e Slint, senza
-  runtime da installare a parte
+- 🔧 Installer grafico multipiattaforma in Rust e Slint, senza runtime da installare a parte:
+  - ✅ Windows: installer `.exe` per-utente (Slint, senza amministratore) + `.msi` per-macchina (WiX)
+  - ✅ Linux: pacchetti `.deb`, `.rpm` e `.AppImage` autonomo (nfpm + linuxdeploy)
+  - ⏳ macOS: da fare (Fase 5)
+  - Guest Additions incluse nei binari; artefatti pubblicati come release su GitHub (v0.1.0)
 
 ## Fase 5: altri host ⏳
 - macOS Intel: backend Hypervisor.framework, GUI e installer, dopo tutto il resto (prove su un MacBook Pro del 2012)
