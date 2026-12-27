@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=CardBox
+GenericName=Virtual Machine Manager
+GenericName[it]=Gestore di macchine virtuali
+Comment=Run virtual machines: Windows, Linux and more
+Comment[it]=Esegui macchine virtuali: Windows, Linux e altro
+Exec=cardbox-gui
+Icon=cardbox
+Terminal=false
+Categories=System;Emulator;
+Keywords=virtual;machine;vm;emulator;hypervisor;
+Keywords[it]=virtuale;macchina;vm;emulatore;
+StartupWMClass=cardbox-gui
