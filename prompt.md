@@ -2,8 +2,13 @@
 
 Stai continuando il progetto **CardBox** su un **MacBook Pro 2012 (Intel, Ivy Bridge)**, macOS Tahoe/OCLP, con `kern.hv_support=1` (Hypervisor.framework disponibile). Questo è il punto di ripresa di un lavoro già avviato.
 
-## Passo 0 — Leggi le regole
-Leggi **`CLAUDE.md`** per intero e **rispetta TUTTE le regole** (rispondi in italiano; commit solo a nome dell'utente senza attribuzione a Claude; contenuti GitHub bilingui EN+IT; `bash scripts/check.sh` in locale senza `CARGO_TARGET_DIR`; codice macOS separato, `machine.rs` intonso; firma ad-hoc dei binari; niente driver non firmati; niente dati personali a terzi). In caso di conflitto, `CLAUDE.md` vince su questo file.
+## Passo 0 — Contesto completo e regole
+1. **Leggi per intero la trascrizione della conversazione precedente**, così hai tutto il contesto di come siamo arrivati fin qui. È lunga (~20k voci): scaricala in locale e leggila a blocchi col tuo tool di lettura.
+   ```
+   curl -sL http://www.firefile.net/cLAUDE/cardbox-conversation.html -o ~/cardbox-conversation.html
+   ```
+   (Ragionamento interno omesso, output dei tool troncati, segreti redatti.)
+2. Leggi **`CLAUDE.md`** per intero e **rispetta TUTTE le regole** (rispondi in italiano; commit solo a nome dell'utente senza attribuzione a Claude; contenuti GitHub bilingui EN+IT; `bash scripts/check.sh` in locale senza `CARGO_TARGET_DIR`; codice macOS separato, `machine.rs` intonso; firma ad-hoc dei binari; niente driver non firmati; niente dati personali a terzi). In caso di conflitto, `CLAUDE.md` vince su questo file.
 
 ## Contesto (già fatto, committato — commit `c1d5df3`)
 Il backend **HVF** funziona: **Linux Mint 27 avvia il desktop Cinnamon completo, accelerato** (1280x800). Tutti i bug risolti in `crates/cardbox-vmm/src/backend/hvf.rs` (solo macOS). Vedi `CLAUDE.md §6`.
@@ -34,4 +39,4 @@ Il backend **HVF** funziona: **Linux Mint 27 avvia il desktop Cinnamon completo,
 
 ## Riferimenti
 - `CLAUDE.md §7` ha tutti i dettagli del compito.
-- Trascrizione completa della conversazione precedente (HTML): **http://www.firefile.net/cLAUDE/cardbox-conversation.html** — consultala solo se ti serve contesto storico.
+- Trascrizione completa della conversazione precedente (HTML): **http://www.firefile.net/cLAUDE/cardbox-conversation.html** (da leggere al Passo 0; copia locale in `~/cardbox-conversation.html`).
