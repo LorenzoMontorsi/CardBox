@@ -966,7 +966,7 @@ fn run(cli: Cli) -> Result<i32> {
         } => {
             let mut cfg = manager.get(&vm)?;
             let iso = match additions {
-                true => Some(cardbox_additions::write_image(manager.home())?),
+                true => Some(cardbox_additions::obtain_image(manager.home())?),
                 false => iso,
             };
             match (iso, eject) {

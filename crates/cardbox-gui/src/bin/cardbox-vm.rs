@@ -1147,7 +1147,7 @@ fn main() -> Result<()> {
         let (shared, vm) = (shared.clone(), cfg.name.clone());
         let manager = Rc::new(VmManager::new(manager_home.home())?);
         ui.on_change_disc(move |which| match which {
-            0 => match cardbox_additions::write_image(manager.home()) {
+            0 => match cardbox_additions::obtain_image(manager.home()) {
                 Ok(image) => change_disc(&shared, &manager, &vm, Some(image)),
                 Err(e) => shared
                     .lock()
