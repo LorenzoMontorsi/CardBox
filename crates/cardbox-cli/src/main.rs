@@ -221,6 +221,10 @@ enum Command {
         /// Print the VGA text screen when the machine stops.
         #[arg(long)]
         screen: bool,
+        /// Write the graphics framebuffer to this BMP file when the machine
+        /// stops (nothing is written in text mode).
+        #[arg(long, value_name = "FILE")]
+        screenshot: Option<PathBuf>,
         /// Type on the guest keyboard after a delay: "SECONDS:TEXT", with
         /// keys such as {enter} {tab} {esc} {down} (repeatable).
         #[arg(long = "type", value_name = "SECONDS:TEXT")]
@@ -1009,6 +1013,7 @@ fn run(cli: Cli) -> Result<i32> {
             firmware,
             firmware_log,
             screen,
+            screenshot,
             type_keys,
             save_after,
             snapshot_after,
@@ -1023,6 +1028,7 @@ fn run(cli: Cli) -> Result<i32> {
                 firmware,
                 firmware_log,
                 screen,
+                screenshot,
                 type_keys,
                 save_after,
                 snapshot_after,
@@ -1121,10 +1127,48 @@ struct StartOptions {
     firmware: Option<Firmware>,
     firmware_log: Option<PathBuf>,
     screen: bool,
+    screenshot: Option<PathBuf>,
     type_keys: Vec<String>,
     save_after: Option<u64>,
     snapshot_after: Vec<String>,
     discard_state: bool,
+}
+
+/// Writes `rgb` (3 bytes a pixel, top row first) as a 24-bit BMP, which any
+/// image viewer opens without extra crates.
+fn write_bmp(path: &std::path::Path, rgb: &[u8], width: usize, height: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let row = width.checked_mul(3).unwrap_or(0);
+    if width == 0 || height == 0 || rgb.len() < row * height {
+        return Err(std::io::Error::other("empty or short framebuffer"));
+    }
+    let pad = (4 - row % 4) % 4;
+    let data_size = (row + pad) * height;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    // BITMAPFILEHEADER (14 bytes).
+    f.write_all(b"BM")?;
+    f.write_all(&((54 + data_size) as u32).to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    f.write_all(&54u32.to_le_bytes())?;
+    // BITMAPINFOHEADER (40 bytes); positive height = bottom-up rows.
+    f.write_all(&40u32.to_le_bytes())?;
+    f.write_all(&(width as i32).to_le_bytes())?;
+    f.write_all(&(height as i32).to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
+    f.write_all(&24u16.to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    f.write_all(&(data_size as u32).to_le_bytes())?;
+    for _ in 0..4 {
+        f.write_all(&0u32.to_le_bytes())?;
+    }
+    let padding = [0u8; 3];
+    for y in (0..height).rev() {
+        for px in rgb[y * row..y * row + row].chunks_exact(3) {
+            f.write_all(&[px[2], px[1], px[0]])?; // RGB -> BGR
+        }
+        f.write_all(&padding[..pad])?;
+    }
+    f.flush()
 }
 
 type SharedStop = std::sync::Arc<std::sync::Mutex<Option<cardbox_vmm::StopHandle>>>;
@@ -1326,6 +1370,21 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
                     t.to_text().trim_end()
                 ),
                 None => eprintln!("[cardbox] screen: graphics mode"),
+            }
+        }
+        if let Some(path) = &o.screenshot {
+            let mut rgb = Vec::new();
+            match display.render_graphics(&mut rgb) {
+                Some(m) => match write_bmp(path, &rgb, m.width, m.height) {
+                    Ok(()) => eprintln!(
+                        "[cardbox] screenshot {}x{} written to {}",
+                        m.width,
+                        m.height,
+                        path.display()
+                    ),
+                    Err(e) => eprintln!("[cardbox] screenshot failed: {e}"),
+                },
+                None => eprintln!("[cardbox] screenshot: text mode, nothing to capture"),
             }
         }
         let report = result?;

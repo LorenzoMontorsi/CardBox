@@ -79,6 +79,7 @@ const HV_X86_RDI: u32 = 7;
 const HV_X86_RSP: u32 = 8;
 const HV_X86_RBP: u32 = 9;
 const HV_X86_R8: u32 = 10; // R8..R15 = 10..17
+const HV_X86_XCR0: u32 = 50; // last of hv_x86_reg_t, after CR/DR/TPR
 
 // hv_vmx_capability_t.
 const HV_VMX_CAP_PINBASED: u32 = 0;
@@ -172,6 +173,7 @@ const CPU_ACTIVATE_SECONDARY: u32 = 1 << 31;
 
 // Secondary processor-based controls.
 const CPU2_ENABLE_EPT: u32 = 1 << 1;
+const CPU2_ENABLE_RDTSCP: u32 = 1 << 3;
 const CPU2_UNRESTRICTED_GUEST: u32 = 1 << 7;
 
 // VM-entry controls.
@@ -196,6 +198,8 @@ const EXIT_RDMSR: u64 = 31;
 const EXIT_WRMSR: u64 = 32;
 const EXIT_EPT_VIOLATION: u64 = 48;
 const EXIT_EPT_MISCONFIG: u64 = 49;
+const EXIT_WBINVD: u64 = 54;
+const EXIT_XSETBV: u64 = 55;
 
 // Interruptibility-state blocking bits.
 const INT_BLOCK_STI: u64 = 1 << 0;
@@ -544,6 +548,17 @@ impl HvfVcpu {
             ),
         )?;
 
+        // Enable RDTSCP in the secondary controls: otherwise the instruction
+        // faults with #UD in the guest, and Linux executes it very early (the
+        // TSC read used by migration/stop-machine threads), panicking at about
+        // 0.1 s. Read-modify-write so Hypervisor.framework's own secondary bits
+        // (EPT, unrestricted guest) and its EPT pointer are preserved.
+        let proc2 = self.vmread(VMCS_SEC_PROC_BASED_CTLS)?;
+        self.vmwrite(
+            VMCS_SEC_PROC_BASED_CTLS,
+            add(proc2, read_cap(HV_VMX_CAP_PROCBASED2)?, CPU2_ENABLE_RDTSCP),
+        )?;
+
         // Do not intercept guest exceptions: the guest handles its own.
         self.vmwrite(VMCS_EXCEPTION_BITMAP, 0)?;
         // Hypervisor.framework manages the VMCS link pointer itself and
@@ -553,9 +568,16 @@ impl HvfVcpu {
         // VMM owns just those bits (guest/host mask) and hides them behind the
         // read shadow. Everything else — above all CR0.PE and CR0.PG for the
         // switch to protected and long mode — is left to the guest (which the
-        // unrestricted guest allows), so those writes do not exit.
+        // unrestricted guest allows), so those writes do not exit. Seed the read
+        // shadows with the values the guest expects (NE on, VMXE off): a
+        // mov-to-CR only exits when it writes an owned bit to a value different
+        // from the shadow, so matching the shadow keeps Linux's own CR0 (NE=1)
+        // and CR4 (VMXE=0) writes from faulting. handle_cr_access() covers the
+        // rest.
         self.vmwrite(VMCS_CR0_MASK, 0x20 /* NE */)?;
+        self.vmwrite(VMCS_CR0_SHADOW, 0x20 /* NE on, as the guest sees it */)?;
         self.vmwrite(VMCS_CR4_MASK, 0x2000 /* VMXE */)?;
+        self.vmwrite(VMCS_CR4_SHADOW, 0 /* VMXE off, as the guest sees it */)?;
         Ok(())
     }
 
@@ -647,12 +669,22 @@ impl HvfVcpu {
         Ok(())
     }
 
-    /// Keeps the VM-entry "IA-32e mode guest" control in step with the long
-    /// mode bits of EFER so entry does not fail when the guest turns on
-    /// paging in long mode.
+    /// Keeps the VM-entry "IA-32e mode guest" control and EFER.LMA in step with
+    /// the guest's real mode, so entry does not fail (reason 33) across the
+    /// switch to long mode. Long mode is active exactly when paging is on and
+    /// EFER.LME is set. EFER.LMA is read-only -- the CPU maintains it -- but the
+    /// VMCS copy is not reliably refreshed from hardware (save-EFER does not
+    /// bring the hardware bit back), so derive it here from CR0.PG and EFER.LME
+    /// rather than trusting the saved LMA, and write it back so the entry check
+    /// "IA-32e mode guest == EFER.LMA" holds. Called before every entry.
     fn sync_entry_long_mode(&self) -> Result<()> {
         let efer = self.vmread(VMCS_GUEST_IA32_EFER)?;
-        let long = efer & EFER_LMA != 0;
+        let pg = self.vmread(VMCS_GUEST_CR0)? & (1 << 31) != 0;
+        let long = pg && efer & EFER_LME != 0;
+        let want = if long { efer | EFER_LMA } else { efer & !EFER_LMA };
+        if want != efer {
+            self.vmwrite(VMCS_GUEST_IA32_EFER, want)?;
+        }
         let entry = self.vmread(VMCS_ENTRY_CTLS)? as u32;
         let entry = if long {
             entry | ENTRY_GUEST_IA32E
@@ -660,6 +692,43 @@ impl HvfVcpu {
             entry & !ENTRY_GUEST_IA32E
         };
         self.vmwrite(VMCS_ENTRY_CTLS, entry as u64)
+    }
+
+    /// Emulates a mov-to-CR0/CR4 that exited because it wrote a VMM-owned bit
+    /// (CR0.NE or CR4.VMXE) to a value different from the read shadow. VMX keeps
+    /// owned bits at their real value, so apply the write ourselves: force the
+    /// owned bit on in the real register (VMX requires NE=1 and VMXE=1) and copy
+    /// the guest's intended value into the read shadow, so later reads and
+    /// writes agree and do not keep faulting. CR0.PG or CR4.PAE may change, so
+    /// re-sync the long-mode entry control afterwards.
+    fn handle_cr_access(&self) -> Result<()> {
+        let q = self.vmread(VMCS_EXIT_QUALIFICATION)?;
+        let cr = q & 0xF;
+        let access = (q >> 4) & 0x3;
+        let rip = self.reg(HV_X86_RIP)?;
+        if access != 0 {
+            return Err(VmmError::Backend(format!(
+                "HVF: unsupported CR access (cr{cr}, type {access}) at rip {rip:#x}"
+            )));
+        }
+        let value = self.reg(Self::gp_hv(((q >> 8) & 0xF) as u8))?;
+        match cr {
+            0 => {
+                self.vmwrite(VMCS_GUEST_CR0, value | 0x20)?;
+                self.vmwrite(VMCS_CR0_SHADOW, value)?;
+            }
+            4 => {
+                self.vmwrite(VMCS_GUEST_CR4, value | 0x2000)?;
+                self.vmwrite(VMCS_CR4_SHADOW, value)?;
+            }
+            _ => {
+                return Err(VmmError::Backend(format!(
+                    "HVF: unexpected CR{cr}-access exit at rip {rip:#x}"
+                )));
+            }
+        }
+        self.sync_entry_long_mode()?;
+        self.advance_rip()
     }
 
     fn advance_rip(&self) -> Result<()> {
@@ -814,6 +883,21 @@ impl HvfVcpu {
             let off = (va & 0xFFF) as usize;
             let n = (buf.len() - done).min(0x1000 - off);
             self.mem.read(pa, &mut buf[done..done + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Writes `buf.len()` bytes at a guest linear address, crossing page
+    /// boundaries through the translation.
+    fn write_linear(&self, linear: u64, buf: &[u8]) -> Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = linear.wrapping_add(done as u64);
+            let pa = self.translate(va)?;
+            let off = (va & 0xFFF) as usize;
+            let n = (buf.len() - done).min(0x1000 - off);
+            self.mem.write(pa, &buf[done..done + n]);
             done += n;
         }
         Ok(())
@@ -1132,6 +1216,19 @@ impl HvfVcpu {
             // (PIC only).
             r[2] &= !(1 << 3 | 1 << 21 | 1 << 24);
             r[3] &= !(1 << 9);
+            // Advertise that a hypervisor is present (ECX bit 31). Linux then
+            // takes its virtualization-aware paths and skips probing host
+            // model-specific hardware it would otherwise assume is wired up —
+            // in particular the Intel uncore PMU, whose driver oopses the
+            // kernel at ~0.17 s (allocate_boxes) because CardBox emulates none
+            // of those counters.
+            r[2] |= 1 << 31;
+        }
+        if leaf == 0xA {
+            // No architectural performance-monitoring unit is emulated, so
+            // report none (version 0, no counters). This keeps perf and the
+            // NMI watchdog from driving PMU MSRs that read back as zero.
+            r = [0, 0, 0, 0];
         }
         let amd = crate::cpu::host_is_amd();
         r = crate::cpu::cpuid_topology(leaf, subleaf, self.index, 1, amd, r);
@@ -1167,10 +1264,11 @@ impl HvfVcpu {
         let value = (self.reg(HV_X86_RAX)? & 0xFFFF_FFFF) | (self.reg(HV_X86_RDX)? << 32);
         self.stats.msr += 1;
         if msr == 0xC000_0080 {
-            // IA32_EFER: store it and keep LMA in step with LME, then sync
-            // the VM-entry long-mode control.
-            let lma = if value & EFER_LME != 0 { EFER_LMA } else { 0 };
-            self.vmwrite(VMCS_GUEST_IA32_EFER, (value & !EFER_LMA) | lma)?;
+            // IA32_EFER: store the writable bits. LMA (long-mode active) is
+            // read-only and derived from CR0.PG & EFER.LME, so clear it here and
+            // let sync_entry_long_mode set it (and the matching VM-entry
+            // control) from the guest's real mode.
+            self.vmwrite(VMCS_GUEST_IA32_EFER, value & !EFER_LMA)?;
             self.sync_entry_long_mode()?;
             return self.advance_rip();
         }
@@ -1222,8 +1320,9 @@ impl HvfVcpu {
     }
 
     /// INS/OUTS, usually with REP: moves the elements one at a time through
-    /// the linear address, translated to physical for real mode and
-    /// non-paged protected mode (the common cases for BIOS and early boot).
+    /// the linear address, translated to guest-physical through the page
+    /// tables when paging is on and taken as identity otherwise — so it serves
+    /// BIOS and early boot as well as the paged kernel.
     fn handle_string_io(
         &mut self,
         io: &mut dyn IoHandler,
@@ -1232,13 +1331,6 @@ impl HvfVcpu {
         rep: bool,
         port: u16,
     ) -> Result<()> {
-        let cr0 = self.vmread(VMCS_GUEST_CR0)?;
-        if cr0 & 0x8000_0000 != 0 {
-            // Paging on: a page walk is needed; left to a later stage.
-            return Err(VmmError::Backend(
-                "HVF: string I/O with paging is not supported yet".into(),
-            ));
-        }
         let rflags = self.reg(HV_X86_RFLAGS)?;
         let down = rflags & (1 << 10) != 0;
         let step = if down {
@@ -1314,13 +1406,16 @@ impl HvfVcpu {
         let mut buf = [0u8; 4];
         let n = size as usize;
         while count > 0 {
+            // `base + index` is the linear address; translate it through the
+            // guest page tables (identity when paging is off) so the transfer
+            // lands at the right guest-physical page.
             let addr = base.wrapping_add(index);
             if is_in {
                 let v = io.io_in(port, size);
                 buf[..n].copy_from_slice(&v.to_le_bytes()[..n]);
-                self.mem.write(addr, &buf[..n]);
+                self.write_linear(addr, &buf[..n])?;
             } else {
-                self.mem.read(addr, &mut buf[..n]);
+                self.read_linear(addr, &mut buf[..n])?;
                 io.io_out(port, size, u32::from_le_bytes(buf));
             }
             index = index.wrapping_add(step as u64) & amask;
@@ -1430,14 +1525,31 @@ impl Vcpu for HvfVcpu {
                     )));
                 }
                 EXIT_CR_ACCESS => {
-                    return Err(VmmError::Backend("HVF: unexpected CR-access exit".into()));
+                    self.handle_cr_access()?;
+                }
+                EXIT_WBINVD => {
+                    // Cache write-back/invalidate: a no-op for an emulated
+                    // guest with coherent memory. Step over it.
+                    self.advance_rip()?;
+                }
+                EXIT_XSETBV => {
+                    // XSETBV loads an extended control register (XCR0) to turn
+                    // on XSAVE state such as AVX; it always exits. Mirror the
+                    // write to the guest's XCR0 (ECX selects the register, 0 is
+                    // XCR0) so the feature works, then step over it.
+                    if self.reg(HV_X86_RCX)? as u32 == 0 {
+                        let value = (self.reg(HV_X86_RAX)? & 0xFFFF_FFFF)
+                            | (self.reg(HV_X86_RDX)? << 32);
+                        self.set_reg(HV_X86_XCR0, value)?;
+                    }
+                    self.advance_rip()?;
                 }
                 33 => {
                     let g = |f: u32| self.vmread(f).unwrap_or(0);
                     let seg = |s: u32, b: u32, l: u32, a: u32| {
                         format!("sel={:#06x} base={:#x} lim={:#x} ar={:#x}", g(s), g(b), g(l), g(a))
                     };
-                    log::error!(
+                    let dump = format!(
                         "VM-entry fail (invalid guest state) rip={:#x} qual={:#x}\n \
                          cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} entryctls={:#x}\n \
                          cs {}\n ss {}\n ds {}\n es {}\n fs {}\n gs {}\n tr {}\n ldtr {}\n \
@@ -1463,6 +1575,7 @@ impl Vcpu for HvfVcpu {
                         g(VMCS_GUEST_IDTR_BASE),
                         g(VMCS_GUEST_IDTR_LIMIT),
                     );
+                    log::error!("{dump}");
                     return Err(VmmError::Backend(format!(
                         "HVF: VM-entry failure (invalid guest state) at rip {:#x}",
                         self.reg(HV_X86_RIP).unwrap_or(0)

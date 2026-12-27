@@ -24,6 +24,8 @@ pub mod error;
 pub mod firmware;
 pub mod host;
 pub mod machine;
+#[cfg(target_os = "macos")]
+pub mod machine_macos;
 pub mod memory;
 pub mod net;
 mod share;
