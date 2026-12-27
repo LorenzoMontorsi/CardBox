@@ -202,6 +202,7 @@ const INT_BLOCK_STI: u64 = 1 << 0;
 const INT_BLOCK_MOVSS: u64 = 1 << 1;
 
 const RFLAGS_IF: u64 = 1 << 9;
+const RFLAGS_DF: u64 = 1 << 10;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
 
@@ -840,11 +841,20 @@ impl HvfVcpu {
         let mut i = 0usize;
         let mut op66 = false;
         let mut ad67 = false;
+        let mut rep = false;
+        let mut seg: Option<u32> = None;
         loop {
             match b[i] {
                 0x66 => op66 = true,
                 0x67 => ad67 = true,
-                0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {}
+                0xF2 | 0xF3 => rep = true,
+                0xF0 => {}
+                0x2E => seg = Some(VMCS_GUEST_CS_BASE),
+                0x36 => seg = Some(VMCS_GUEST_SS_BASE),
+                0x3E => seg = Some(VMCS_GUEST_DS_BASE),
+                0x26 => seg = Some(VMCS_GUEST_ES_BASE),
+                0x64 => seg = Some(VMCS_GUEST_FS_BASE),
+                0x65 => seg = Some(VMCS_GUEST_GS_BASE),
                 _ => break,
             }
             i += 1;
@@ -892,6 +902,60 @@ impl HvfVcpu {
         } else {
             (false, 0)
         };
+
+        // String copy (MOVS): memory-to-memory with one side at this MMIO
+        // address. It does not fit the register/immediate Op model below, so
+        // handle it and return. SI/DI/CX are address-sized; a REP prefix
+        // repeats CX times, the direction flag picks the step, and the source
+        // honours a segment override (the destination is always ES:DI).
+        if !two && (op == 0xA4 || op == 0xA5) {
+            let sz = if op == 0xA4 { 1u8 } else { opsize };
+            let n = sz as usize;
+            let amask: u64 = match adsize {
+                2 => 0xFFFF,
+                4 => 0xFFFF_FFFF,
+                _ => u64::MAX,
+            };
+            let df = self.reg(HV_X86_RFLAGS)? & RFLAGS_DF != 0;
+            let step = if df {
+                (!(sz as u64)).wrapping_add(1)
+            } else {
+                sz as u64
+            };
+            let ds_base = self.vmread(seg.unwrap_or(VMCS_GUEST_DS_BASE))?;
+            let es_base = self.vmread(VMCS_GUEST_ES_BASE)?;
+            let full_si = self.reg(HV_X86_RSI)?;
+            let full_di = self.reg(HV_X86_RDI)?;
+            let full_cx = self.reg(HV_X86_RCX)?;
+            let mut si = full_si & amask;
+            let mut di = full_di & amask;
+            let count = if rep { full_cx & amask } else { 1 };
+            // Whichever side translates to the faulting page is the MMIO one;
+            // the other is ordinary RAM.
+            let store = (self.translate(es_base.wrapping_add(di))? & !0xFFF) == (gpa & !0xFFF);
+            let mut buf = [0u8; 8];
+            for _ in 0..count {
+                let sp = self.translate(ds_base.wrapping_add(si))?;
+                let dp = self.translate(es_base.wrapping_add(di))?;
+                if store {
+                    self.mem.read(sp, &mut buf[..n]);
+                    io.mmio_write(dp, &buf[..n]);
+                } else {
+                    io.mmio_read(sp, &mut buf[..n]);
+                    self.mem.write(dp, &buf[..n]);
+                }
+                si = si.wrapping_add(step) & amask;
+                di = di.wrapping_add(step) & amask;
+            }
+            self.set_reg(HV_X86_RSI, (full_si & !amask) | (si & amask))?;
+            self.set_reg(HV_X86_RDI, (full_di & !amask) | (di & amask))?;
+            if rep {
+                self.set_reg(HV_X86_RCX, full_cx & !amask)?;
+            }
+            self.stats.mmio += 1;
+            let rip = self.reg(HV_X86_RIP)?;
+            return self.set_reg(HV_X86_RIP, rip.wrapping_add(i as u64));
+        }
 
         // Decode the access. `mem_sz` is the width at the MMIO address; for
         // MOVZX/MOVSX the destination register is `opsize` wide.
@@ -1182,12 +1246,7 @@ impl HvfVcpu {
         } else {
             size as i64
         };
-        let (base_field, index_reg) = if is_in {
-            (VMCS_GUEST_ES_BASE, HV_X86_RDI)
-        } else {
-            (VMCS_GUEST_DS_BASE, HV_X86_RSI)
-        };
-        let base = self.vmread(base_field)?;
+        let index_reg = if is_in { HV_X86_RDI } else { HV_X86_RSI };
         // The count (CX) and index (SI/DI) are only as wide as the address
         // size: 16-bit in real mode, 32-bit in protected mode, 64-bit in long
         // mode, toggled by a 0x67 prefix. Honouring the prefix matters above
@@ -1209,14 +1268,31 @@ impl HvfVcpu {
         let mut ins = [0u8; 8];
         self.read_linear(cs_base.wrapping_add(self.reg(HV_X86_RIP)?), &mut ins)?;
         let mut ad67 = false;
+        let mut seg: Option<u32> = None;
         for &b in &ins {
             match b {
                 0x67 => ad67 = true,
-                0x66 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {}
+                0x66 | 0xF0 | 0xF2 | 0xF3 => {}
+                0x2E => seg = Some(VMCS_GUEST_CS_BASE),
+                0x36 => seg = Some(VMCS_GUEST_SS_BASE),
+                0x3E => seg = Some(VMCS_GUEST_DS_BASE),
+                0x26 => seg = Some(VMCS_GUEST_ES_BASE),
+                0x64 => seg = Some(VMCS_GUEST_FS_BASE),
+                0x65 => seg = Some(VMCS_GUEST_GS_BASE),
                 0x40..=0x4F if long => {}
                 _ => break,
             }
         }
+        // A string read (OUTS) takes its source from DS:SI unless a
+        // segment-override prefix names another segment — SeaBIOS writes an
+        // ATAPI command packet from a stack (SS:) buffer exactly this way,
+        // and ignoring the override reads zeroes and sends a garbled packet.
+        // A string write (INS) always targets ES:DI and ignores any override.
+        let base = if is_in {
+            self.vmread(VMCS_GUEST_ES_BASE)?
+        } else {
+            self.vmread(seg.unwrap_or(VMCS_GUEST_DS_BASE))?
+        };
         let adsize = if ad67 {
             match def_ad {
                 8 => 4,
@@ -1288,6 +1364,10 @@ impl Vcpu for HvfVcpu {
             }
             self.vm.sync_memory()?;
             self.inject_interrupt(io)?;
+            // The guest may have turned on long mode since the last entry
+            // (CR0.PG is not trapped), so keep the "IA-32e mode guest" entry
+            // control in step with the saved EFER.LMA or entry fails.
+            self.sync_entry_long_mode()?;
 
             let rc = unsafe { hv_vcpu_run(self.id()) };
             if rc != HV_SUCCESS {
@@ -1332,6 +1412,15 @@ impl Vcpu for HvfVcpu {
                     }
                     // Unmapped: a real MMIO access. Decode the faulting
                     // instruction and route it through the device model.
+                    if std::env::var_os("CB_HVF_MMIO").is_some() {
+                        let regs: Vec<String> = self
+                            .mem
+                            .regions()
+                            .iter()
+                            .map(|r| format!("{:x?}+{:#x}", r.gpa(), r.size))
+                            .collect();
+                        log::debug!("MMIO unmapped gpa {gpa:#x} rip {rip:#x}; regions: {regs:?}");
+                    }
                     self.emulate_mmio(gpa, io)?;
                 }
                 EXIT_EXCEPTION => {
@@ -1342,6 +1431,42 @@ impl Vcpu for HvfVcpu {
                 }
                 EXIT_CR_ACCESS => {
                     return Err(VmmError::Backend("HVF: unexpected CR-access exit".into()));
+                }
+                33 => {
+                    let g = |f: u32| self.vmread(f).unwrap_or(0);
+                    let seg = |s: u32, b: u32, l: u32, a: u32| {
+                        format!("sel={:#06x} base={:#x} lim={:#x} ar={:#x}", g(s), g(b), g(l), g(a))
+                    };
+                    log::error!(
+                        "VM-entry fail (invalid guest state) rip={:#x} qual={:#x}\n \
+                         cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} entryctls={:#x}\n \
+                         cs {}\n ss {}\n ds {}\n es {}\n fs {}\n gs {}\n tr {}\n ldtr {}\n \
+                         gdtr base={:#x} lim={:#x} idtr base={:#x} lim={:#x}",
+                        self.reg(HV_X86_RIP).unwrap_or(0),
+                        g(VMCS_EXIT_QUALIFICATION),
+                        g(VMCS_GUEST_CR0),
+                        g(VMCS_GUEST_CR3),
+                        g(VMCS_GUEST_CR4),
+                        g(VMCS_GUEST_IA32_EFER),
+                        self.reg(HV_X86_RFLAGS).unwrap_or(0),
+                        g(VMCS_ENTRY_CTLS),
+                        seg(VMCS_GUEST_CS, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR),
+                        seg(VMCS_GUEST_SS, VMCS_GUEST_SS_BASE, VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_AR),
+                        seg(VMCS_GUEST_DS, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR),
+                        seg(VMCS_GUEST_ES, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR),
+                        seg(VMCS_GUEST_FS, VMCS_GUEST_FS_BASE, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_FS_AR),
+                        seg(VMCS_GUEST_GS, VMCS_GUEST_GS_BASE, VMCS_GUEST_GS_LIMIT, VMCS_GUEST_GS_AR),
+                        seg(VMCS_GUEST_TR, VMCS_GUEST_TR_BASE, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_TR_AR),
+                        seg(VMCS_GUEST_LDTR, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_LDTR_AR),
+                        g(VMCS_GUEST_GDTR_BASE),
+                        g(VMCS_GUEST_GDTR_LIMIT),
+                        g(VMCS_GUEST_IDTR_BASE),
+                        g(VMCS_GUEST_IDTR_LIMIT),
+                    );
+                    return Err(VmmError::Backend(format!(
+                        "HVF: VM-entry failure (invalid guest state) at rip {:#x}",
+                        self.reg(HV_X86_RIP).unwrap_or(0)
+                    )));
                 }
                 other => {
                     return Err(VmmError::Backend(format!(
