@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Per-machine MSI for CardBox, for silent and managed (enterprise) installs.
+     The friendly per-user installer is CardBox-Setup.exe; this MSI puts the
+     same binaries in Program Files, with shortcuts, the PATH entry and an
+     Add/Remove-Programs entry. Build it with scripts/build-installer.ps1. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="CardBox"
+           Manufacturer="CardBox"
+           Version="0.1.0"
+           UpgradeCode="b7e4c3a2-5f61-4d8e-9a2b-3c4d5e6f7a8b"
+           Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="È già installata una versione più recente di CardBox." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="CardBoxIcon" SourceFile="cardbox.ico" />
+    <Property Id="ARPPRODUCTICON" Value="CardBoxIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/LorenzoMontorsi/CardBox" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="CardBox" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="Binaries" Directory="INSTALLFOLDER">
+      <Component Id="Cli">
+        <File Id="cardbox.exe" Source="cardbox.exe" KeyPath="yes" />
+        <!-- The folder on the system PATH, so the "cardbox" command works. -->
+        <Environment Id="PathEnv" Name="PATH" Value="[INSTALLFOLDER]"
+                     Part="last" Action="set" System="yes" Permanent="no" />
+      </Component>
+      <Component Id="Gui">
+        <File Id="cardbox_gui.exe" Source="cardbox-gui.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuGui" Directory="ProgramMenuFolder" Name="CardBox"
+                    Icon="CardBoxIcon" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+          <Shortcut Id="DesktopGui" Directory="DesktopFolder" Name="CardBox"
+                    Icon="CardBoxIcon" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+        </File>
+      </Component>
+      <Component Id="Vm">
+        <File Id="cardbox_vm.exe" Source="cardbox-vm.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="CardBox" Level="1">
+      <ComponentGroupRef Id="Binaries" />
+    </Feature>
+  </Package>
+</Wix>
