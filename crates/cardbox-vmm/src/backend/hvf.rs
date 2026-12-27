@@ -363,6 +363,8 @@ pub struct HvfVcpu {
     /// Boot state stored by `set_boot_state`, applied on the run thread.
     boot: Option<BootState>,
     stats: Stats,
+    /// Diagnostic port-I/O histogram, filled only when CB_HVF_IOHIST is set.
+    io_hist: std::collections::HashMap<u16, u64>,
 }
 
 // SAFETY: the vCPU id is only used from its owning run thread; the kick slot
@@ -434,6 +436,7 @@ impl HvfVcpu {
             }),
             boot: None,
             stats: Stats::default(),
+            io_hist: std::collections::HashMap::new(),
         }])
     }
 
@@ -1126,17 +1129,29 @@ impl HvfVcpu {
         let string = q & (1 << 4) != 0;
         let rep = q & (1 << 5) != 0;
         let port = ((q >> 16) & 0xFFFF) as u16;
+        if !self.io_hist.is_empty() || std::env::var_os("CB_HVF_IOHIST").is_some() {
+            *self.io_hist.entry(port).or_insert(0) += 1;
+        }
         if string {
             return self.handle_string_io(io, size, is_in, rep, port);
         }
         let mask = crate::devices::size_mask(size) as u64;
+        let trace = std::env::var_os("CB_HVF_IOTRACE").is_some()
+            && (300_000..300_400).contains(&self.stats.io);
         if is_in {
             let v = io.io_in(port, size) as u64 & mask;
+            if trace {
+                log::debug!("IO in  {port:#06x}/{size} = {v:#x}");
+            }
             let rax = self.reg(HV_X86_RAX)?;
             self.set_reg(HV_X86_RAX, (rax & !mask) | v)?;
         } else {
             let rax = self.reg(HV_X86_RAX)?;
-            io.io_out(port, size, (rax & mask) as u32);
+            let v = rax & mask;
+            if trace {
+                log::debug!("IO out {port:#06x}/{size} = {v:#x}");
+            }
+            io.io_out(port, size, v as u32);
         }
         self.stats.io += 1;
         self.advance_rip()
@@ -1175,16 +1190,46 @@ impl HvfVcpu {
         let base = self.vmread(base_field)?;
         // The count (CX) and index (SI/DI) are only as wide as the address
         // size: 16-bit in real mode, 32-bit in protected mode, 64-bit in long
-        // mode. Without this mask the stale upper bits of RCX would make the
-        // loop run far too many times.
+        // mode, toggled by a 0x67 prefix. Honouring the prefix matters above
+        // all in big-real mode (a 16-bit code segment), where SeaBIOS uses a
+        // 0x67 to address a 32-bit ES:EDI buffer above 1 MiB for CD data;
+        // without it the index would be truncated to 16 bits and the data
+        // written to the wrong address (and the stale upper bits of RCX would
+        // make the loop run far too many times).
         let cs_ar = self.vmread(VMCS_GUEST_CS_AR)?;
         let long = self.vmread(VMCS_GUEST_IA32_EFER)? & EFER_LMA != 0 && cs_ar & (1 << 13) != 0;
-        let amask: u64 = if long {
-            u64::MAX
+        let def_ad = if long {
+            8u8
         } else if cs_ar & (1 << 14) != 0 {
-            0xFFFF_FFFF
+            4
         } else {
-            0xFFFF
+            2
+        };
+        let cs_base = self.vmread(VMCS_GUEST_CS_BASE)?;
+        let mut ins = [0u8; 8];
+        self.read_linear(cs_base.wrapping_add(self.reg(HV_X86_RIP)?), &mut ins)?;
+        let mut ad67 = false;
+        for &b in &ins {
+            match b {
+                0x67 => ad67 = true,
+                0x66 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {}
+                0x40..=0x4F if long => {}
+                _ => break,
+            }
+        }
+        let adsize = if ad67 {
+            match def_ad {
+                8 => 4,
+                4 => 2,
+                _ => 4,
+            }
+        } else {
+            def_ad
+        };
+        let amask: u64 = match adsize {
+            2 => 0xFFFF,
+            4 => 0xFFFF_FFFF,
+            _ => u64::MAX,
         };
         let full_cx = self.reg(HV_X86_RCX)?;
         let mut count = if rep { full_cx & amask } else { 1 };
@@ -1344,6 +1389,16 @@ impl Vcpu for HvfVcpu {
 impl Drop for HvfVcpu {
     fn drop(&mut self) {
         log::debug!("HVF exit statistics: {:?}", self.stats);
+        if !self.io_hist.is_empty() {
+            let mut top: Vec<_> = self.io_hist.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1));
+            let top: Vec<String> = top
+                .iter()
+                .take(16)
+                .map(|(p, c)| format!("{:#06x}:{}", p, c))
+                .collect();
+            log::debug!("HVF port-I/O histogram (top): {}", top.join(" "));
+        }
         self.kick.live.store(false, Ordering::SeqCst);
         if let Some(id) = self.id {
             // Destroyed on the owning thread: `run` returns on it before the
