@@ -1173,8 +1173,23 @@ impl HvfVcpu {
             (VMCS_GUEST_DS_BASE, HV_X86_RSI)
         };
         let base = self.vmread(base_field)?;
-        let mut count = if rep { self.reg(HV_X86_RCX)? } else { 1 };
-        let mut index = self.reg(index_reg)?;
+        // The count (CX) and index (SI/DI) are only as wide as the address
+        // size: 16-bit in real mode, 32-bit in protected mode, 64-bit in long
+        // mode. Without this mask the stale upper bits of RCX would make the
+        // loop run far too many times.
+        let cs_ar = self.vmread(VMCS_GUEST_CS_AR)?;
+        let long = self.vmread(VMCS_GUEST_IA32_EFER)? & EFER_LMA != 0 && cs_ar & (1 << 13) != 0;
+        let amask: u64 = if long {
+            u64::MAX
+        } else if cs_ar & (1 << 14) != 0 {
+            0xFFFF_FFFF
+        } else {
+            0xFFFF
+        };
+        let full_cx = self.reg(HV_X86_RCX)?;
+        let mut count = if rep { full_cx & amask } else { 1 };
+        let full_index = self.reg(index_reg)?;
+        let mut index = full_index & amask;
         let mut buf = [0u8; 4];
         let n = size as usize;
         while count > 0 {
@@ -1187,12 +1202,12 @@ impl HvfVcpu {
                 self.mem.read(addr, &mut buf[..n]);
                 io.io_out(port, size, u32::from_le_bytes(buf));
             }
-            index = index.wrapping_add(step as u64);
+            index = index.wrapping_add(step as u64) & amask;
             count -= 1;
         }
-        self.set_reg(index_reg, index)?;
+        self.set_reg(index_reg, (full_index & !amask) | (index & amask))?;
         if rep {
-            self.set_reg(HV_X86_RCX, 0)?;
+            self.set_reg(HV_X86_RCX, full_cx & !amask)?;
         }
         self.stats.string_io += 1;
         self.advance_rip()
