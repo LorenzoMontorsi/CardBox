@@ -78,6 +78,7 @@ const HV_X86_RSI: u32 = 6;
 const HV_X86_RDI: u32 = 7;
 const HV_X86_RSP: u32 = 8;
 const HV_X86_RBP: u32 = 9;
+const HV_X86_R8: u32 = 10; // R8..R15 = 10..17
 
 // hv_vmx_capability_t.
 const HV_VMX_CAP_PINBASED: u32 = 0;
@@ -376,6 +377,7 @@ struct Stats {
     halt: u64,
     cpuid: u64,
     msr: u64,
+    mmio: u64,
     injected: u64,
     intr_window: u64,
 }
@@ -662,6 +664,356 @@ impl HvfVcpu {
         self.set_reg(HV_X86_RIP, rip.wrapping_add(len))
     }
 
+    // ---- MMIO instruction emulation -------------------------------------
+    //
+    // Hypervisor.framework does not emulate the faulting instruction for us
+    // (unlike KVM/WHP), so on an EPT violation to an unmapped address we read
+    // the instruction at CS:RIP, decode the common load/store forms and route
+    // the access through the device model.
+
+    /// The x86 register number behind a 0..15 encoding index.
+    fn gp_hv(index: u8) -> u32 {
+        const M: [u32; 8] = [
+            HV_X86_RAX, HV_X86_RCX, HV_X86_RDX, HV_X86_RBX, HV_X86_RSP, HV_X86_RBP, HV_X86_RSI,
+            HV_X86_RDI,
+        ];
+        if index < 8 {
+            M[index as usize]
+        } else {
+            HV_X86_R8 + (index as u32 - 8)
+        }
+    }
+
+    /// Reads a general register at an operand size of 1/2/4/8 bytes. Without a
+    /// REX prefix, 8-bit indices 4..7 are AH/CH/DH/BH (bits 8..15).
+    fn gp_read(&self, index: u8, size: u8, rex: bool) -> Result<u64> {
+        if size == 1 && !rex && (4..8).contains(&index) {
+            let v = self.reg(Self::gp_hv(index - 4))?;
+            return Ok((v >> 8) & 0xFF);
+        }
+        let v = self.reg(Self::gp_hv(index))?;
+        Ok(match size {
+            1 => v & 0xFF,
+            2 => v & 0xFFFF,
+            4 => v & 0xFFFF_FFFF,
+            _ => v,
+        })
+    }
+
+    /// Writes a general register at an operand size of 1/2/4/8 bytes. A 32-bit
+    /// write zeroes the upper half, as on x86-64.
+    fn gp_write(&self, index: u8, size: u8, rex: bool, value: u64) -> Result<()> {
+        if size == 1 && !rex && (4..8).contains(&index) {
+            let hv = Self::gp_hv(index - 4);
+            let old = self.reg(hv)?;
+            return self.set_reg(hv, (old & !0xFF00) | ((value & 0xFF) << 8));
+        }
+        let hv = Self::gp_hv(index);
+        let new = match size {
+            1 => (self.reg(hv)? & !0xFF) | (value & 0xFF),
+            2 => (self.reg(hv)? & !0xFFFF) | (value & 0xFFFF),
+            4 => value & 0xFFFF_FFFF,
+            _ => value,
+        };
+        self.set_reg(hv, new)
+    }
+
+    /// Translates a guest linear address to a guest-physical one, walking the
+    /// page tables when paging is on (identity otherwise).
+    fn translate(&self, va: u64) -> Result<u64> {
+        let cr0 = self.vmread(VMCS_GUEST_CR0)?;
+        if cr0 & 0x8000_0000 == 0 {
+            return Ok(va); // paging off: linear == physical
+        }
+        let cr3 = self.vmread(VMCS_GUEST_CR3)?;
+        let cr4 = self.vmread(VMCS_GUEST_CR4)?;
+        let efer = self.vmread(VMCS_GUEST_IA32_EFER)?;
+        let pae = cr4 & 0x20 != 0;
+        let lma = efer & EFER_LMA != 0;
+        let rd64 = |addr: u64| -> u64 {
+            let mut b = [0u8; 8];
+            self.mem.read(addr, &mut b);
+            u64::from_le_bytes(b)
+        };
+        let bad = || VmmError::Backend(format!("HVF: page fault translating {va:#x}"));
+        const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+        if lma {
+            let e = rd64((cr3 & ADDR) + ((va >> 39) & 0x1FF) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            let e = rd64((e & ADDR) + ((va >> 30) & 0x1FF) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            if e & 0x80 != 0 {
+                return Ok((e & 0x000F_FFFF_C000_0000) | (va & 0x3FFF_FFFF));
+            }
+            let e = rd64((e & ADDR) + ((va >> 21) & 0x1FF) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            if e & 0x80 != 0 {
+                return Ok((e & 0x000F_FFFF_FFE0_0000) | (va & 0x1F_FFFF));
+            }
+            let e = rd64((e & ADDR) + ((va >> 12) & 0x1FF) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            Ok((e & ADDR) | (va & 0xFFF))
+        } else if pae {
+            let e = rd64((cr3 & 0xFFFF_FFE0) + ((va >> 30) & 3) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            let e = rd64((e & ADDR) + ((va >> 21) & 0x1FF) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            if e & 0x80 != 0 {
+                return Ok((e & 0x000F_FFFF_FFE0_0000) | (va & 0x1F_FFFF));
+            }
+            let e = rd64((e & ADDR) + ((va >> 12) & 0x1FF) * 8);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            Ok((e & ADDR) | (va & 0xFFF))
+        } else {
+            let rd32 = |addr: u64| -> u64 {
+                let mut b = [0u8; 4];
+                self.mem.read(addr, &mut b);
+                u32::from_le_bytes(b) as u64
+            };
+            let e = rd32((cr3 & 0xFFFF_F000) + ((va >> 22) & 0x3FF) * 4);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            if e & 0x80 != 0 && cr4 & 0x10 != 0 {
+                // 4 MiB page (PSE); bits 20..13 of the entry are PA bits 39..32.
+                return Ok(((e & 0xFFC0_0000) | ((e & 0x1FE000) << 19)) | (va & 0x3F_FFFF));
+            }
+            let e = rd32((e & 0xFFFF_F000) + ((va >> 12) & 0x3FF) * 4);
+            if e & 1 == 0 {
+                return Err(bad());
+            }
+            Ok((e & 0xFFFF_F000) | (va & 0xFFF))
+        }
+    }
+
+    /// Reads `buf.len()` instruction bytes at a guest linear address, crossing
+    /// page boundaries through the translation.
+    fn read_linear(&self, linear: u64, buf: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = linear.wrapping_add(done as u64);
+            let pa = self.translate(va)?;
+            let off = (va & 0xFFF) as usize;
+            let n = (buf.len() - done).min(0x1000 - off);
+            self.mem.read(pa, &mut buf[done..done + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn emulate_mmio(&mut self, gpa: u64, io: &mut dyn IoHandler) -> Result<()> {
+        let rip = self.reg(HV_X86_RIP)?;
+        let cs_base = self.vmread(VMCS_GUEST_CS_BASE)?;
+        let mut b = [0u8; 16];
+        self.read_linear(cs_base.wrapping_add(rip), &mut b)?;
+
+        let cs_ar = self.vmread(VMCS_GUEST_CS_AR)?;
+        let efer = self.vmread(VMCS_GUEST_IA32_EFER)?;
+        let long = efer & EFER_LMA != 0 && cs_ar & (1 << 13) != 0;
+        let def_op = if long || cs_ar & (1 << 14) != 0 { 4u8 } else { 2 };
+        let def_ad = if long {
+            8u8
+        } else if cs_ar & (1 << 14) != 0 {
+            4
+        } else {
+            2
+        };
+
+        // Prefixes.
+        let mut i = 0usize;
+        let mut op66 = false;
+        let mut ad67 = false;
+        loop {
+            match b[i] {
+                0x66 => op66 = true,
+                0x67 => ad67 = true,
+                0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut rex = 0u8;
+        if long && (0x40..=0x4F).contains(&b[i]) {
+            rex = b[i];
+            i += 1;
+        }
+        let rex_w = rex & 8 != 0;
+        let rex_r = (rex & 4 != 0) as u8;
+        // REX.B/.X would extend the ModR/M r/m and SIB fields; the memory
+        // operand is the known faulting GPA, so only REX.R (the reg field) and
+        // REX.W (operand size) matter here.
+        let has_rex = rex != 0;
+
+        let opsize = if rex_w {
+            8
+        } else if op66 {
+            if def_op == 4 {
+                2
+            } else {
+                4
+            }
+        } else {
+            def_op
+        };
+        let adsize = if ad67 {
+            match def_ad {
+                8 => 4,
+                4 => 2,
+                _ => 4,
+            }
+        } else {
+            def_ad
+        };
+
+        // Opcode (one or two bytes).
+        let op = b[i];
+        i += 1;
+        let (two, op2) = if op == 0x0F {
+            let o = b[i];
+            i += 1;
+            (true, o)
+        } else {
+            (false, 0)
+        };
+
+        // Decode the access. `mem_sz` is the width at the MMIO address; for
+        // MOVZX/MOVSX the destination register is `opsize` wide.
+        enum Op {
+            Load { reg: u8, mem_sz: u8, dst_sz: u8, signed: bool },
+            Store { mem_sz: u8, value: u64 },
+        }
+
+        let access = if !two && (0xA0..=0xA3).contains(&op) {
+            // Accumulator <-> moffs: no ModR/M, an absolute address follows.
+            i += adsize as usize;
+            match op {
+                0xA0 => Op::Load { reg: 0, mem_sz: 1, dst_sz: 1, signed: false },
+                0xA1 => Op::Load { reg: 0, mem_sz: opsize, dst_sz: opsize, signed: false },
+                0xA2 => Op::Store { mem_sz: 1, value: self.gp_read(0, 1, has_rex)? },
+                _ => Op::Store { mem_sz: opsize, value: self.gp_read(0, opsize, has_rex)? },
+            }
+        } else {
+            // ModR/M.
+            let modrm = b[i];
+            i += 1;
+            let md = modrm >> 6;
+            let reg = ((modrm >> 3) & 7) | (rex_r << 3);
+            if md == 3 {
+                return Err(VmmError::Backend(format!(
+                    "HVF: MMIO at gpa {gpa:#x} with register ModR/M (op {op:#x}/{op2:#x}) at rip {rip:#x}"
+                )));
+            }
+            // Skip SIB + displacement to find the instruction length.
+            if adsize >= 4 {
+                let mut sib_base = 8u8; // sentinel = no SIB
+                if modrm & 7 == 4 {
+                    sib_base = b[i] & 7;
+                    i += 1;
+                }
+                match md {
+                    0 => {
+                        if modrm & 7 == 5 || sib_base == 5 {
+                            i += 4; // disp32 (RIP-relative when no SIB in long mode)
+                        }
+                    }
+                    1 => i += 1, // disp8
+                    2 => i += 4, // disp32
+                    _ => {}
+                }
+            } else {
+                // 16-bit addressing: no SIB.
+                match md {
+                    0 => {
+                        if modrm & 7 == 6 {
+                            i += 2;
+                        }
+                    }
+                    1 => i += 1,
+                    2 => i += 2,
+                    _ => {}
+                }
+            }
+            if two {
+                match op2 {
+                    0xB6 => Op::Load { reg, mem_sz: 1, dst_sz: opsize, signed: false },
+                    0xB7 => Op::Load { reg, mem_sz: 2, dst_sz: opsize, signed: false },
+                    0xBE => Op::Load { reg, mem_sz: 1, dst_sz: opsize, signed: true },
+                    0xBF => Op::Load { reg, mem_sz: 2, dst_sz: opsize, signed: true },
+                    _ => {
+                        return Err(VmmError::Backend(format!(
+                            "HVF: unsupported MMIO opcode 0f {op2:#x} at rip {rip:#x} gpa {gpa:#x}"
+                        )))
+                    }
+                }
+            } else {
+                match op {
+                    0x88 => Op::Store { mem_sz: 1, value: self.gp_read(reg, 1, has_rex)? },
+                    0x89 => Op::Store { mem_sz: opsize, value: self.gp_read(reg, opsize, has_rex)? },
+                    0x8A => Op::Load { reg, mem_sz: 1, dst_sz: 1, signed: false },
+                    0x8B => Op::Load { reg, mem_sz: opsize, dst_sz: opsize, signed: false },
+                    0xC6 => {
+                        let imm = b[i] as u64;
+                        i += 1;
+                        Op::Store { mem_sz: 1, value: imm }
+                    }
+                    0xC7 => {
+                        let n = opsize.min(4) as usize;
+                        let mut v = [0u8; 8];
+                        v[..n].copy_from_slice(&b[i..i + n]);
+                        i += n;
+                        // imm32 is sign-extended to a 64-bit operand.
+                        let mut imm = u64::from_le_bytes(v);
+                        if opsize == 8 && imm & 0x8000_0000 != 0 {
+                            imm |= 0xFFFF_FFFF_0000_0000;
+                        }
+                        Op::Store { mem_sz: opsize, value: imm }
+                    }
+                    _ => {
+                        return Err(VmmError::Backend(format!(
+                            "HVF: unsupported MMIO opcode {op:#x} at rip {rip:#x} gpa {gpa:#x}"
+                        )))
+                    }
+                }
+            }
+        };
+
+        let len = i as u64;
+        match access {
+            Op::Load { reg, mem_sz, dst_sz, signed } => {
+                let mut data = [0u8; 8];
+                io.mmio_read(gpa, &mut data[..mem_sz as usize]);
+                let mut val = u64::from_le_bytes(data);
+                if signed && mem_sz < 8 {
+                    let shift = 64 - mem_sz * 8;
+                    val = ((val << shift) as i64 >> shift) as u64;
+                }
+                self.gp_write(reg, dst_sz, has_rex, val)?;
+            }
+            Op::Store { mem_sz, value } => {
+                let data = value.to_le_bytes();
+                io.mmio_write(gpa, &data[..mem_sz as usize]);
+            }
+        }
+        self.stats.mmio += 1;
+
+        let rip = self.reg(HV_X86_RIP)?;
+        self.set_reg(HV_X86_RIP, rip.wrapping_add(len))
+    }
+
     /// Whether the guest can take an external interrupt right now.
     fn interruptible(&self) -> Result<bool> {
         let rflags = self.reg(HV_X86_RFLAGS)?;
@@ -918,13 +1270,9 @@ impl Vcpu for HvfVcpu {
                             "HVF: stuck EPT fault at gpa {gpa:#x} rip {rip:#x}"
                         )));
                     }
-                    // Unmapped: a real MMIO access, needs the instruction
-                    // emulator (next stage).
-                    let q = self.vmread(VMCS_EXIT_QUALIFICATION)?;
-                    return Err(VmmError::Backend(format!(
-                        "HVF: MMIO at gpa {gpa:#x} qual {q:#x} rip {rip:#x} — \
-                         instruction emulator not done yet"
-                    )));
+                    // Unmapped: a real MMIO access. Decode the faulting
+                    // instruction and route it through the device model.
+                    self.emulate_mmio(gpa, io)?;
                 }
                 EXIT_EXCEPTION => {
                     return Err(VmmError::Backend(format!(
