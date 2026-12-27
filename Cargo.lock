@@ -750,6 +750,7 @@ dependencies = [
  "ctrlc",
  "env_logger",
  "log",
+ "winresource",
 ]
 
 [[package]]
@@ -796,6 +797,17 @@ dependencies = [
  "rfd",
  "slint",
  "slint-build",
+ "winresource",
+]
+
+[[package]]
+name = "cardbox-installer"
+version = "0.1.0"
+dependencies = [
+ "fontique",
+ "slint",
+ "slint-build",
+ "winresource",
 ]
 
 [[package]]

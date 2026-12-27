@@ -20,3 +20,6 @@ slint = { version = "~1.19.1", features = ["unstable-winit-030"] }
 
 [build-dependencies]
 slint-build = "1.19.1"
+# Icon and version metadata in the Windows cardbox-gui.exe and cardbox-vm.exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

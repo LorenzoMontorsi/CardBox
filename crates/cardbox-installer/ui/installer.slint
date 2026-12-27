@@ -1,0 +1,158 @@
+import { Button, Spinner, LineEdit } from "std-widgets.slint";
+
+// 0 waiting, 1 running, 2 done, 3 failed.
+export struct Step {
+    title: string,
+    detail: string,
+    state: int,
+}
+
+export component InstallerWindow inherits Window {
+    title: "CardBox \u{2013} installazione";
+    preferred-width: 540px;
+    preferred-height: 470px;
+    min-width: 480px;
+    min-height: 450px;
+    background: #1e1e20;
+
+    in-out property <string> install-path;
+    in property <[Step]> steps;
+    // 0 ready, 1 working, 2 done, 3 something failed.
+    in property <int> stage;
+    in property <string> message;
+    callback install();
+    callback dismiss();
+    callback browse();
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 18px;
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "CardBox";
+                font-size: 22px;
+                font-weight: 700;
+                color: #f2f2f4;
+            }
+            Text {
+                text: "Macchine virtuali per Windows, Linux e altri sistemi.";
+                color: #a5a5ab;
+                wrap: word-wrap;
+            }
+        }
+
+        // Stage 0: choose where to install.
+        if root.stage == 0: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Cartella di installazione";
+                color: #d5d5da;
+                font-size: 13px;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.install-path;
+                }
+                Button {
+                    text: "Sfoglia\u{2026}";
+                    clicked => { root.browse(); }
+                }
+            }
+            Text {
+                text: "Verranno installati il gestore delle macchine, la finestra della macchina e il comando 'cardbox'. Nessun driver da firmare.";
+                color: #7d7d84;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+
+        // Stage >= 1: the steps.
+        if root.stage >= 1: Rectangle {
+            background: #2a2a2e;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+                for s in root.steps: HorizontalLayout {
+                    spacing: 14px;
+                    Rectangle {
+                        width: 22px;
+                        if s.state == 1: Spinner {
+                            width: 20px;
+                            height: 20px;
+                            indeterminate: true;
+                        }
+                        if s.state != 1: Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: s.state == 2 ? #3fbf6f : s.state == 3 ? #d9534f : #45454b;
+                            if s.state == 2: Path {
+                                width: 10px;
+                                height: 8px;
+                                stroke: white;
+                                stroke-width: 2px;
+                                viewbox-width: 10;
+                                viewbox-height: 8;
+                                commands: "M 0 4 L 4 8 L 10 0";
+                            }
+                            if s.state == 3: Text {
+                                text: "!";
+                                color: white;
+                                font-weight: 800;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: s.title;
+                            color: #f2f2f4;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: s.detail;
+                            color: s.state == 3 ? #f0908c : #a5a5ab;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            vertical-stretch: 1;
+            text: root.message;
+            color: root.stage >= 3 ? #f0908c : #d5d5da;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            if root.stage == 0: Button {
+                text: "Annulla";
+                clicked => { root.dismiss(); }
+            }
+            if root.stage == 0: Button {
+                text: "Installa";
+                primary: true;
+                clicked => { root.install(); }
+            }
+            if root.stage == 1: Button {
+                text: "Installazione in corso\u{2026}";
+                enabled: false;
+            }
+            if root.stage >= 2: Button {
+                text: "Chiudi";
+                primary: true;
+                clicked => { root.dismiss(); }
+            }
+        }
+    }
+}
