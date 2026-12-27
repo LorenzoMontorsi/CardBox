@@ -4,14 +4,149 @@
 
 # CardBox
 
-**Macchine virtuali semplici, scritte in Rust.**<br>
-Windows, Linux e altri sistemi in una finestra del tuo computer.
+**Simple virtual machines, written in Rust.**<br>
+Windows, Linux and other systems in a window on your computer.
 
-[Per iniziare](#per-iniziare) · [Funzioni](#funzioni) · [Comandi](docs/comandi.md) · [Hardware](docs/hardware.md) · [Architettura](docs/architettura.md) · [Scaletta](ROADMAP.md)
+<sub><a href="#-download--scarica">Download</a> · <a href="#english">English</a> · <a href="#italiano">Italiano</a> · <a href="docs/comandi.md">Commands</a> · <a href="docs/hardware.md">Hardware</a> · <a href="docs/architettura.md">Architecture</a> · <a href="ROADMAP.md">Roadmap</a></sub>
 
-<img src="docs/img/windows11.jpg" width="820" alt="Windows 11 in una finestra di CardBox">
+<img src="docs/img/windows11.jpg" width="820" alt="Windows 11 in a CardBox window">
 
 </div>
+
+## ⬇️ Download / Scarica
+
+**EN —** Grab the latest build from the [**v0.1.0 release**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). The Guest Additions are built into every binary, so there is nothing else to download.
+
+**IT —** Scarica l'ultima build dalla [**release v0.1.0**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). Le Guest Additions sono incluse in ogni binario, quindi non serve scaricare altro.
+
+| Platform / Piattaforma | File | Install / Installazione |
+|---|---|---|
+| Windows — per-user / per-utente | `CardBox-0.1.0-Setup.exe` | run it, no admin / eseguilo, senza amministratore |
+| Windows — per-machine / per-macchina | `CardBox-0.1.0.msi` | `msiexec /i CardBox-0.1.0.msi /quiet` |
+| Debian / Ubuntu | `cardbox_0.1.0_amd64.deb` | `sudo apt install ./cardbox_0.1.0_amd64.deb` |
+| Fedora / RHEL / openSUSE | `cardbox-0.1.0-1.x86_64.rpm` | `sudo dnf install ./cardbox-0.1.0-1.x86_64.rpm` |
+| Any Linux / Linux portabile | `CardBox-0.1.0-x86_64.AppImage` | `chmod +x` and run / ed esegui |
+
+- **Unsigned by design / Non firmato per scelta** — no paid certificate. On Windows, SmartScreen may warn: *More info → Run anyway* / *Ulteriori informazioni → Esegui comunque*.
+- **Linux `/dev/kvm`** — for hardware acceleration: `sudo usermod -aG kvm "$USER"`, then log back in / poi rifai il login.
+- **macOS** — coming in a later release / in arrivo in una release successiva.
+
+---
+
+# English
+
+## Features
+
+<table>
+<tr>
+<td width="33%" valign="top"><h3>⚡ Fast</h3>Hardware acceleration with WHP on Windows and KVM on Linux, up to 64 processors.</td>
+<td width="33%" valign="top"><h3>🔒 Windows 11 ready</h3>UEFI, Secure Boot and TPM 2.0. It installs with no tricks.</td>
+<td width="33%" valign="top"><h3>🖥️ Crisp display</h3>The resolution follows the window, one pixel for one pixel.</td>
+</tr>
+<tr>
+<td valign="top"><h3>📁 Shared folders</h3>The folders you choose, read-only if you like. The rest of your computer stays out.</td>
+<td valign="top"><h3>📸 Snapshots</h3>Even while running, without copying the disks. Save the state and resume from there.</td>
+<td valign="top"><h3>🌐 Networking</h3>NAT with port forwarding, internal networks and host-only on every platform, plus bridged on Linux. No administrator rights.</td>
+</tr>
+<tr>
+<td valign="top"><h3>📋 Clipboard &amp; files</h3>Copy and paste text in the directions you decide, and drag files from the host into the machine.</td>
+<td valign="top"><h3>🔊 Audio</h3>Output and, if you allow it, the microphone.</td>
+<td valign="top"><h3>💿 Guest Additions</h3>A single Setup installs everything, from Windows 7 through 11 and on Linux. Signed drivers, no test mode.</td>
+</tr>
+</table>
+
+## Getting started
+
+Download a ready-made build from the [release](#-download--scarica), or build from source:
+
+```sh
+git clone https://github.com/LorenzoMontorsi/CardBox.git
+cd CardBox
+cargo build --release
+./target/release/cardbox-gui
+```
+
+1. **Create** a machine and choose its memory and disk.
+2. **Insert** the system ISO under *Storage*.
+3. **Start**. Once the system is installed, insert the Guest Additions from the window's 💿 menu.
+
+<details>
+<summary><b>What you need to build</b></summary>
+
+| | |
+|---|---|
+| **Windows** | Rust. For full speed, turn on the "Windows Hypervisor Platform" feature |
+| **Linux** | Rust and `libfontconfig1-dev libxkbcommon-dev libwayland-dev libasound2-dev`. Your user must be in the `kvm` group |
+
+</details>
+
+<details>
+<summary><b>Where the machine files live</b></summary>
+
+In `~/CardBox VMs`. Change the folder with `--home` or the `CARDBOX_HOME` variable.
+
+</details>
+
+<details>
+<summary><b>Where the shared folders show up</b></summary>
+
+After the Guest Additions Setup: on Windows under drive `Z:`, on Linux under `/media/cardbox`.
+
+</details>
+
+## Where it runs
+
+| Computer | Runs via | Status |
+|---|---|:---:|
+| Windows 64-bit | WHP | ✅ |
+| Linux 64-bit | KVM | ✅ |
+| macOS | interpreter | 🚧 |
+| 32-bit systems | interpreter | 🚧 |
+
+The interpreter currently runs only 16-bit code: it does not boot modern systems.
+
+**Tested as guests:** Windows 11, Windows 10 (32-bit), Windows 7, Linux Mint 27, Debian 13 (KDE).
+
+## Security
+
+CardBox is free software: the whole source is here, anyone can read it and rebuild it. The Guest Additions programs are not signed — a signature needs a paid certificate — but they come with an honest name, icon and metadata, and are verifiable on VirusTotal.
+
+<a href="https://www.virustotal.com/gui/file/14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d">
+  <img src="docs/img/virustotal.png" alt="Setup.exe on VirusTotal: 0/70" width="760">
+</a>
+
+- **Setup.exe** → [**0/70** on VirusTotal](https://www.virustotal.com/gui/file/14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d): no antivirus flags it.
+- **Setup-Linux** → [1/65 on VirusTotal](https://www.virustotal.com/gui/file/67d4a7c86984e7e9a7b9ac5b9a6607e7acd28a7077d9aa9e54767837467fdcc9): the only one flagging it is Microsoft Defender, an automatic detection (`Wacatac.B!ml`), notoriously among the most frequent false positives. It is moreover the *Windows* engine applied to a *Linux* binary (which would never run on Windows): ClamAV and all the others call it clean.
+
+The links always show the current result. To check you have the original files:
+
+```
+Setup.exe    14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d
+Setup-Linux  67d4a7c86984e7e9a7b9ac5b9a6607e7acd28a7077d9aa9e54767837467fdcc9
+```
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), your choice.
+
+<details>
+<summary><b>Third-party components</b></summary>
+
+| Component | License |
+|---|---|
+| SeaBIOS, SeaVGABIOS | LGPL-3.0 |
+| OVMF (edk2) | BSD-2-Clause-Patent |
+| virtio-win drivers | BSD-3-Clause |
+| SPICE agent for Windows | GPL-2.0-or-later |
+| [WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp) | GPL-3.0 with a free-software exception |
+
+Details in [firmware](firmware/README.md) and [guest-additions](guest-additions/README.md).
+
+</details>
+
+---
+
+# Italiano
 
 ## Funzioni
 
@@ -24,12 +159,12 @@ Windows, Linux e altri sistemi in una finestra del tuo computer.
 <tr>
 <td valign="top"><h3>📁 Cartelle condivise</h3>Le cartelle che scegli, anche in sola lettura. Il resto del computer resta fuori.</td>
 <td valign="top"><h3>📸 Snapshot</h3>Anche a macchina accesa, senza copiare i dischi. Salvi lo stato e riprendi da lì.</td>
-<td valign="top"><h3>🌐 Rete</h3>NAT con inoltro delle porte e reti interne, senza permessi di amministratore.</td>
+<td valign="top"><h3>🌐 Rete</h3>NAT con inoltro delle porte, reti interne e solo-host su ogni piattaforma, più con-ponte su Linux. Senza permessi di amministratore.</td>
 </tr>
 <tr>
-<td valign="top"><h3>📋 Appunti</h3>Copia e incolla del testo, nelle direzioni che decidi tu.</td>
+<td valign="top"><h3>📋 Appunti e file</h3>Copia e incolla del testo nelle direzioni che decidi tu, e trascini i file dall'host nella macchina.</td>
 <td valign="top"><h3>🔊 Audio</h3>Uscita e, se lo permetti, microfono.</td>
-<td valign="top"><h3>💿 Guest Additions</h3>Un solo Setup installa tutto. Driver firmati, niente modalità test.</td>
+<td valign="top"><h3>💿 Guest Additions</h3>Un solo Setup installa tutto, da Windows 7 fino a 11 e su Linux. Driver firmati, niente modalità test.</td>
 </tr>
 </table>
 
@@ -45,6 +180,8 @@ Windows, Linux e altri sistemi in una finestra del tuo computer.
 </table>
 
 ## Per iniziare
+
+Scarica una build pronta dalla [release](#-download--scarica), oppure compila dai sorgenti:
 
 ```sh
 git clone https://github.com/LorenzoMontorsi/CardBox.git
@@ -92,7 +229,7 @@ Dopo il Setup delle Guest Additions, in Windows nell'unità `Z:`, in Linux in `/
 
 L'interprete per ora esegue solo codice a 16 bit: non avvia i sistemi moderni.
 
-**Provati come sistemi ospiti:** Windows 11, Windows 10 a 32 bit, Linux Mint 27.
+**Provati come sistemi ospiti:** Windows 11, Windows 10 a 32 bit, Windows 7, Linux Mint 27, Debian 13 (KDE).
 
 ## Sicurezza
 
