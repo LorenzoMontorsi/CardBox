@@ -1089,32 +1089,39 @@ impl WhpVcpu {
     /// `WHvRunVpExitReasonInvalidVpRegisterValue` if that entry cannot take it.
     /// That happens because the kicker can cancel the run that would have
     /// delivered the event, after which the guest may clear IF (for instance to
-    /// reprogram the PIC during early boot): so a queued event is re-checked
-    /// against the live interruptibility every iteration and, if it has become
-    /// undeliverable, withdrawn and its vector held until a window reopens — the
-    /// interrupt is then never lost and never left queued while unacceptable.
+    /// reprogram the PIC during early boot). So interruptibility (IF set, no
+    /// shadow) is read live every iteration, never trusted from the possibly
+    /// stale window exit: a fresh injection happens only when the guest can take
+    /// it right now, and a queued event that has become undeliverable is
+    /// withdrawn and its vector held until a window reopens — the interrupt is
+    /// then never lost and the VP never runs with an event it cannot take.
     fn inject_ext_int(&mut self, io: &mut dyn IoHandler) -> Result<()> {
         let reg128 = |low: u64| WHV_REGISTER_VALUE {
             Reg128: WHV_UINT128 {
                 Anonymous: WHV_UINT128_0 { Low64: low, High64: 0 },
             },
         };
-        // If an event is already queued for the next entry, make sure the guest
-        // can still take it. The kicker may cancel the run that would have
-        // delivered it, after which the guest can clear IF (for instance to
-        // reprogram the PIC during early boot); WHP then rejects the next run
-        // with WHvRunVpExitReasonInvalidVpRegisterValue. Withdraw such an event
-        // and hold its vector so the interrupt is neither lost nor left queued
-        // while the guest cannot accept it.
         let [pending, state, rflags] = self.get_regs([
             WHvRegisterPendingEvent,
             WHvRegisterInterruptState,
             WHvX64RegisterRflags,
         ])?;
         let (pending, state, rflags) = unsafe { (pending.Reg64, state.Reg64, rflags.Reg64) };
+        // The guest can take an ExtINT right now only with EFLAGS.IF set and no
+        // interrupt shadow. This is read live every time: an interrupt-window
+        // exit sets `pic_window`, but by the time we act on it the guest may
+        // have run and cleared IF, leaving the window stale.
+        let deliverable = rflags & RFLAGS_IF != 0 && state & 1 == 0;
+
         if pending & 1 != 0 {
-            if rflags & RFLAGS_IF != 0 && state & 1 == 0 {
-                return Ok(()); // still deliverable: let it ride
+            // An event injected earlier is still queued at the *start* of an
+            // iteration, so the run that should have delivered it was canceled
+            // by the kicker before delivery. If the guest can still take it, let
+            // the next entry deliver it; otherwise withdraw it and hold the
+            // vector — running with an event the guest cannot take is what WHP
+            // rejects with WHvRunVpExitReasonInvalidVpRegisterValue.
+            if deliverable {
+                return Ok(());
             }
             self.held_ext_int = Some(((pending >> 8) & 0xFF) as u8);
             self.event_pending = false;
@@ -1132,11 +1139,11 @@ impl WhpVcpu {
             return Ok(());
         }
 
-        // No event queued: inject one only once an interrupt-window exit has
-        // confirmed the guest can take an ExtINT now (the proven handshake:
-        // the hypervisor checks IF, the interrupt shadow and TPR). A vector
-        // withdrawn earlier is re-injected ahead of a fresh one from the PIC.
-        if !std::mem::take(&mut self.pic_window) {
+        // We have a vector to deliver. Inject only when an interrupt-window exit
+        // has fired (`pic_window`) *and* the guest is interruptible at this very
+        // moment: injecting into a stale window (IF cleared since the exit) is
+        // exactly the case WHP rejects. Otherwise (re-)arm the window and wait.
+        if !std::mem::take(&mut self.pic_window) || !deliverable {
             return self.set_regs([WHvX64RegisterDeliverabilityNotifications], [reg64(1 << 1)]);
         }
         let Some(vector) = self.held_ext_int.take().or_else(|| io.acknowledge_interrupt()) else {
