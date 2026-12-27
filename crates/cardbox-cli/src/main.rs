@@ -229,6 +229,14 @@ enum Command {
         /// keys such as {enter} {tab} {esc} {down} (repeatable).
         #[arg(long = "type", value_name = "SECONDS:TEXT")]
         type_keys: Vec<String>,
+        /// Left-click the guest at a pixel after a delay: "SECONDS:X:Y"
+        /// (coordinates in the current screen resolution; repeatable).
+        #[arg(long, value_name = "SECONDS:X:Y")]
+        click: Vec<String>,
+        /// Left double-click the guest at a pixel after a delay:
+        /// "SECONDS:X:Y" (repeatable).
+        #[arg(long, value_name = "SECONDS:X:Y")]
+        dclick: Vec<String>,
         /// Save the machine state and stop after this many seconds (the
         /// next start resumes it).
         #[arg(long, value_name = "SECONDS")]
@@ -1015,6 +1023,8 @@ fn run(cli: Cli) -> Result<i32> {
             screen,
             screenshot,
             type_keys,
+            click,
+            dclick,
             save_after,
             snapshot_after,
             discard_state,
@@ -1030,6 +1040,8 @@ fn run(cli: Cli) -> Result<i32> {
                 screen,
                 screenshot,
                 type_keys,
+                click,
+                dclick,
                 save_after,
                 snapshot_after,
                 discard_state,
@@ -1129,6 +1141,8 @@ struct StartOptions {
     screen: bool,
     screenshot: Option<PathBuf>,
     type_keys: Vec<String>,
+    click: Vec<String>,
+    dclick: Vec<String>,
     save_after: Option<u64>,
     snapshot_after: Vec<String>,
     discard_state: bool,
@@ -1203,6 +1217,34 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             .with_context(|| format!("--type {t:?}: bad delay"))?;
         let strokes = cardbox_vmm::devices::keymap::type_text(text).map_err(anyhow::Error::msg)?;
         scripted.push((Duration::from_secs_f64(secs), strokes));
+    }
+    // Scripted pointer clicks: "SECONDS:X:Y" in screen pixels. --dclick is the
+    // same, done twice in quick succession (a double-click).
+    let mut clicks: Vec<(Duration, usize, usize, u8)> = Vec::new();
+    for (spec, count) in o
+        .click
+        .iter()
+        .map(|s| (s, 1u8))
+        .chain(o.dclick.iter().map(|s| (s, 2u8)))
+    {
+        let mut it = spec.splitn(3, ':');
+        let (secs, x, y) = match (it.next(), it.next(), it.next()) {
+            (Some(s), Some(x), Some(y)) => (s, x, y),
+            _ => bail!("--click/--dclick {spec:?}: expected SECONDS:X:Y"),
+        };
+        let secs: f64 = secs
+            .trim()
+            .parse()
+            .with_context(|| format!("--click {spec:?}: bad delay"))?;
+        let x: usize = x
+            .trim()
+            .parse()
+            .with_context(|| format!("--click {spec:?}: bad X"))?;
+        let y: usize = y
+            .trim()
+            .parse()
+            .with_context(|| format!("--click {spec:?}: bad Y"))?;
+        clicks.push((Duration::from_secs_f64(secs), x, y, count));
     }
     let current: SharedStop = Default::default();
     let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1355,6 +1397,30 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
                 for s in strokes {
                     kb.push_scancodes(&s);
                     std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+        }
+        // Scripted pointer clicks (first boot only). The USB tablet uses
+        // absolute coordinates, so a pixel maps straight onto the guest screen.
+        for (delay, px, py, count) in std::mem::take(&mut clicks) {
+            let pointer = machine.pointer();
+            let display = machine.display();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let (w, h) = display.size();
+                if w == 0 || h == 0 {
+                    return;
+                }
+                let fx = px as f64 / w as f64;
+                let fy = py as f64 / h as f64;
+                // Move there first so the position registers, then click.
+                pointer.update(fx, fy, 0, 0);
+                std::thread::sleep(Duration::from_millis(80));
+                for _ in 0..count {
+                    pointer.update(fx, fy, 1, 0); // left button down
+                    std::thread::sleep(Duration::from_millis(50));
+                    pointer.update(fx, fy, 0, 0); // left button up
+                    std::thread::sleep(Duration::from_millis(70));
                 }
             });
         }
