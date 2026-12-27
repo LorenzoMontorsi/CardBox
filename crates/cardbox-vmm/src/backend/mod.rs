@@ -1,6 +1,8 @@
 //! vCPU backends.
 
 pub mod interp;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod hvf;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kvm;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -134,6 +136,11 @@ fn create_hw(mem: Arc<GuestMemory>, count: u32) -> Result<Vec<Box<dyn Vcpu>>> {
         .into_iter()
         .map(|v| Box::new(v) as Box<dyn Vcpu>)
         .collect());
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    return Ok(hvf::HvfVcpu::create(mem, count)?
+        .into_iter()
+        .map(|v| Box::new(v) as Box<dyn Vcpu>)
+        .collect());
     #[allow(unreachable_code)]
     Err(VmmError::HwUnavailable(format!(
         "no x86 hardware virtualization backend for {}-{}",
@@ -148,6 +155,8 @@ pub fn hardware_backend_status() -> (&'static str, std::result::Result<(), Strin
     return ("WHP (Windows Hypervisor Platform)", whp::probe());
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return ("KVM", kvm::probe());
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    return ("HVF (Hypervisor.framework)", hvf::probe());
     #[allow(unreachable_code)]
     (
         "none",

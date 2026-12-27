@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      CardBox uses Apple's Hypervisor.framework to run guests with hardware
+      acceleration. macOS grants access only to an executable that carries
+      this entitlement, applied with an ad-hoc signature (codesign -s -),
+      which is free and needs no paid Developer ID.
+    -->
+    <key>com.apple.security.hypervisor</key>
+    <true/>
+</dict>
+</plist>
