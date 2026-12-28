@@ -379,6 +379,10 @@ pub struct HvfVcpu {
     stats: Stats,
     /// Diagnostic port-I/O histogram, filled only when CB_HVF_IOHIST is set.
     io_hist: std::collections::HashMap<u16, u64>,
+    /// The same for MSR accesses (number, write).
+    msr_hist: std::collections::HashMap<(u32, bool), u64>,
+    /// CB_HVF_IOHIST is set (read once: it is checked on hot paths).
+    hist_on: bool,
     /// Diagnostic sampling (CB_HVF_SAMPLE): when the next sample is due.
     sample_at: Option<std::time::Instant>,
     /// The local APIC, emulated here (see `lapic`); None runs PIC-only
@@ -474,6 +478,8 @@ impl HvfVcpu {
             boot: None,
             stats: Stats::default(),
             io_hist: std::collections::HashMap::new(),
+            msr_hist: std::collections::HashMap::new(),
+            hist_on: std::env::var_os("CB_HVF_IOHIST").is_some(),
             sample_at: None,
         }])
     }
@@ -541,6 +547,14 @@ impl HvfVcpu {
         for &msr in NATIVE_MSRS {
             unsafe {
                 let _ = hv_vcpu_enable_native_msr(id, msr, true);
+            }
+        }
+        // Spectre controls: Windows writes them on every kernel entry, so a
+        // trap each time would slow it to a crawl. Native when the host allows.
+        for msr in [0x48u32, 0x49] {
+            let rc = unsafe { hv_vcpu_enable_native_msr(id, msr, true) };
+            if rc != HV_SUCCESS {
+                log::warn!("HVF: MSR {msr:#x} cannot be native ({rc:#x})");
             }
         }
         // Map guest memory now, on the run thread, after the vCPU exists.
@@ -811,6 +825,16 @@ impl HvfVcpu {
             top.sort_unstable_by(|a, b| b.cmp(a));
             let top: Vec<String> = top.iter().take(12).map(|(n, p)| format!("{p:#x}:{n}")).collect();
             log::warn!("sample: ports {}", top.join(" "));
+        }
+        if !self.msr_hist.is_empty() {
+            let mut top: Vec<_> = self.msr_hist.iter().map(|(k, n)| (*n, *k)).collect();
+            top.sort_unstable_by(|a, b| b.cmp(a));
+            let top: Vec<String> = top
+                .iter()
+                .take(8)
+                .map(|(n, (m, w))| format!("{}{m:#x}:{n}", if *w { "w" } else { "r" }))
+                .collect();
+            log::warn!("sample: msrs {}", top.join(" "));
         }
         let rip = r(HV_X86_RIP).wrapping_add(g(VMCS_GUEST_CS_BASE));
         let mut code = [0u8; 48];
@@ -1480,6 +1504,9 @@ impl HvfVcpu {
 
     fn handle_rdmsr(&mut self) -> Result<()> {
         let msr = self.reg(HV_X86_RCX)? as u32;
+        if self.hist_on {
+            *self.msr_hist.entry((msr, false)).or_insert(0) += 1;
+        }
         self.stats.msr += 1;
         if msr == 0xC000_0080 {
             // IA32_EFER, trapped (not native).
@@ -1506,6 +1533,9 @@ impl HvfVcpu {
 
     fn handle_wrmsr(&mut self) -> Result<()> {
         let msr = self.reg(HV_X86_RCX)? as u32;
+        if self.hist_on {
+            *self.msr_hist.entry((msr, true)).or_insert(0) += 1;
+        }
         let value = (self.reg(HV_X86_RAX)? & 0xFFFF_FFFF) | (self.reg(HV_X86_RDX)? << 32);
         self.stats.msr += 1;
         if msr == 0xC000_0080 {
@@ -1540,7 +1570,7 @@ impl HvfVcpu {
         let string = q & (1 << 4) != 0;
         let rep = q & (1 << 5) != 0;
         let port = ((q >> 16) & 0xFFFF) as u16;
-        if !self.io_hist.is_empty() || std::env::var_os("CB_HVF_IOHIST").is_some() {
+        if self.hist_on {
             *self.io_hist.entry(port).or_insert(0) += 1;
         }
         if string {
