@@ -86,7 +86,8 @@ Espelli il CD prima di riavviare: `./target/debug/cardbox cdrom MintHvf --eject`
 ## 8. Stato
 - Mint installato su `disk0.cbd` e verificato (utente/password `cardbox`, auto-login). CD espulso.
 - Windows 11 Pro 26300 installato su HVF (`Win11`: 2 CPU, 6 GB, UEFI+Secure Boot+TPM, account locale `cardbox`/`cardbox`), senza bypass dei requisiti. Prestazioni Win x64: TPR shadow per CR8 (`CARDBOX_HVF_TPR=0` lo spegne) e orologio Hyper-V/reference TSC (`CARDBOX_HVF_HYPERV=0`). Con 8 GB di RAM guest il Mac va in swap: usare 6 GB.
-- Windows 7 Starter x86 installato su HVF (`Win7x86`, utente/password `cardbox`), collaudato e spento. Prossimi: Win10 x86, Win7 x64, Win11, Debian. Una VM alla volta (Mac vecchio); usare la build **release**.
+- Debian 13 KDE installato su HVF (`Debian`: 2 CPU, 4 GB, BIOS; utente `cardbox`, password `CardBox.2026` perché Calamares rifiuta `cardbox`; auto-login; layout US). Usa `hyperv_clocksource_tsc_page`.
+- Windows 7 Starter x86 installato su HVF (`Win7x86`, utente/password `cardbox`), collaudato e spento. Win10 x86, Win7 x64, Win11 e Debian fatti. Una VM alla volta (Mac vecchio); usare la build **release**.
 - HVF ha ora un LAPIC software (serve a Windows 8+; `CARDBOX_HVF_APIC=0` lo spegne) e la flash UEFI in sola lettura (variabili/Secure Boot salvati).
 - Manager: pulsante "Visualizza" → porta in primo piano la finestra della VM, o per una VM headless apre `cardbox-vm --attach` (canale locale 127.0.0.1 + token in `<vm>/.viewer`).
 - `check.sh` sul Mac passa tutto: `scripts/macos-runner.sh` (via `.cargo/config.toml`) firma i test per HVF; i test Linux con KVM girano nella VM Ubuntu di VMware Fusion (`~/Virtual Machines.localized/CardBoxLinux.vmwarevm`, avviata/spenta dallo script). Con Fusion acceso, CardBox spento.
