@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect(),
         nat: std::env::var_os("ARM_NAT").map(|_| [0x52, 0x54, 0, 0x12, 0x34, 0x56]),
+        screen: None,
     };
     let input = std::sync::Arc::new(std::sync::Mutex::new(None));
     let current = input.clone();

@@ -7,6 +7,7 @@
 //! counterpart here. What can be shared (guest memory, the device traits) is.
 
 mod fdt;
+pub mod viewer;
 
 use crate::backend::hvf_arm::{
     ArmBus, ArmExit, ArmKicker, ArmMemory, ArmVcpu, ArmVm, GicLayout, HostPages, host_counter,
@@ -14,16 +15,21 @@ use crate::backend::hvf_arm::{
 };
 use crate::devices::MmioDevice;
 use crate::devices::arm::fwcfg::{self, FwCfgMmio};
+use crate::devices::arm::keyboard::{Keyboard, KeyboardHandle};
 use crate::devices::arm::nor::NorFlash;
 use crate::devices::arm::pcie::{self, PcieRoot};
 use crate::devices::arm::pl011::Pl011;
 use crate::devices::arm::pl031::Pl031;
+use crate::devices::arm::xhci::{self, XhciHandle};
 use crate::devices::chipset::ChipsetHandle;
 use crate::devices::fwcfg::FwCfg;
-use crate::devices::pci::{PciIrq, PirqRouting};
-use crate::devices::virtio::{self, VirtioBlk, VirtioNet};
+use crate::devices::pci::{PciFunction, PciIrq, PirqRouting};
+use crate::devices::usb::UsbDevice;
+use crate::devices::usb::tablet::{Tablet, TabletHandle};
+use crate::devices::virtio::{self, GpuHandle, VirtioBlk, VirtioGpu, VirtioNet};
 use crate::net::nat::{self, NatConfig};
 use crate::{Result, VmmError};
+use cardbox_core::Resolution;
 use cardbox_core::disk::open_disk;
 use fdt::FdtWriter;
 use std::io::{Read, Write};
@@ -77,6 +83,8 @@ const ALIGN_2M: u64 = 2 << 20;
 
 /// PCI slots: the network card, then the disks.
 const NET_DEV: u8 = 1;
+const GPU_DEV: u8 = 16;
+const USB_DEV: u8 = 17;
 const DISK_DEV: u8 = 2;
 
 pub const MAX_CPUS: u8 = 8;
@@ -111,6 +119,8 @@ pub struct ArmConfig {
     pub disks: Vec<ArmDisk>,
     /// A network card behind the NAT, with this address.
     pub nat: Option<[u8; 6]>,
+    /// A video card with a monitor of this size, a keyboard and a pointer.
+    pub screen: Option<Resolution>,
 }
 
 impl ArmConfig {
@@ -122,6 +132,7 @@ impl ArmConfig {
             boot,
             disks: Vec::new(),
             nat: None,
+            screen: None,
         }
     }
 }
@@ -154,6 +165,7 @@ struct Shared {
     vars: Option<Mutex<NorFlash>>,
     fw_cfg: Option<Mutex<FwCfgMmio>>,
     pci: PcieRoot,
+    screen: Option<ArmScreen>,
     cpus: Vec<Cpu>,
     stop: AtomicBool,
     result: Mutex<Option<Result<ArmStop>>>,
@@ -252,12 +264,14 @@ impl ArmMachine {
             power: Mutex::new(Power::Off),
             changed: Condvar::new(),
         });
+        let (pci, screen) = pci_devices(config, vm.memory())?;
         let shared = Shared {
             uart: Mutex::new(uart),
             rtc: Mutex::default(),
             vars,
             fw_cfg: fw_cfg(config).map(Mutex::new),
-            pci: pci_devices(config, vm.memory())?,
+            pci,
+            screen,
             cpus: cpus.collect(),
             stop: AtomicBool::new(false),
             result: Mutex::new(None),
@@ -271,6 +285,10 @@ impl ArmMachine {
 
     pub fn serial_input(&self) -> ArmSerialInput {
         ArmSerialInput(Arc::downgrade(&self.shared))
+    }
+
+    pub fn screen(&self) -> Option<ArmScreen> {
+        self.shared.screen.clone()
     }
 
     pub fn stop_handle(&self) -> ArmStopHandle {
@@ -359,7 +377,7 @@ fn run_cpu(shared: &Shared, index: usize, mut cpu: ArmVcpu, origin: u64) -> Resu
 }
 
 /// Disks and network card, the same virtio devices as in a PC.
-fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<PcieRoot> {
+fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<(PcieRoot, Option<ArmScreen>)> {
     let mut root = PcieRoot::new();
     let sink = pcie::message_sink(|intid| send_msi(MSI_BASE, intid));
     // The devices also want an interrupt pin, which leads nowhere: drivers
@@ -411,7 +429,77 @@ fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<PcieRoot> {
         root.add_memory(memory, mmio_size, Box::new(blk.mmio()));
         root.add_io(io, io_size, Box::new(blk));
     }
-    Ok(root)
+
+    let Some(size) = config.screen else {
+        return Ok((root, None));
+    };
+    let (memory, mmio) = pcie::memory_bar();
+    // The card is the virtio side of the PC's, without its VGA.
+    let mut f = PciFunction::new(0x1AF4, 0x1050, 1, 0x03_80_00, 0);
+    let irq = virtio::upgrade_vga(&mut f, mmio, pin(GPU_DEV), Some(sink.clone()));
+    let gpu = VirtioGpu::new(mem.shared(), irq, size);
+    let mut screen = ArmScreen {
+        gpu: gpu.handle(Arc::default()),
+        tablet: TabletHandle::default(),
+        keyboard: KeyboardHandle::default(),
+        usb: None,
+    };
+    root.add_function(GPU_DEV, f);
+    root.add_memory(memory, mmio_size, Box::new(gpu));
+
+    let (memory, mmio) = pcie::memory_bar();
+    let devices: Vec<Box<dyn UsbDevice>> = vec![
+        Box::new(Keyboard::new(screen.keyboard.clone())),
+        Box::new(Tablet::new(screen.tablet.clone())),
+    ];
+    let (f, registers, handle) = xhci::xhci(mem.shared(), mmio, sink, devices);
+    screen.usb = Some(handle);
+    root.add_function(USB_DEV, f);
+    root.add_memory(memory, xhci::MMIO_SIZE as u64, Box::new(registers));
+    Ok((root, Some(screen)))
+}
+
+/// The screen, the keyboard and the pointer, from any thread.
+#[derive(Clone)]
+pub struct ArmScreen {
+    gpu: GpuHandle,
+    tablet: TabletHandle,
+    keyboard: KeyboardHandle,
+    usb: Option<XhciHandle>,
+}
+
+impl ArmScreen {
+    /// Draws the screen as RGB; returns its width and height, or None while
+    /// the guest shows nothing.
+    pub fn render(&self, rgb: &mut Vec<u8>) -> Option<(usize, usize)> {
+        self.gpu.render(rgb).map(|mode| (mode.width, mode.height))
+    }
+
+    /// PC scan codes, set 1.
+    pub fn push_scancodes(&self, codes: &[u8]) {
+        self.keyboard.push_scancodes(codes);
+        self.changed();
+    }
+
+    /// Pointer at (`x`, `y`) in 0..=1 over the screen, `buttons` held (bit 0
+    /// left, 1 right, 2 middle), `wheel` clicks (positive = away from the
+    /// user).
+    pub fn pointer(&self, x: f64, y: f64, buttons: u8, wheel: i32) {
+        let scale = |v: f64| (v.clamp(0.0, 1.0) * 0x7FFF as f64).round() as u16;
+        self.tablet.update(scale(x), scale(y), buttons, wheel);
+        self.changed();
+    }
+
+    /// The guest has a driver for the pointer.
+    pub fn follows_pointer(&self) -> bool {
+        self.tablet.active()
+    }
+
+    fn changed(&self) {
+        if let Some(usb) = &self.usb {
+            usb.poll();
+        }
+    }
 }
 
 struct Bus<'a>(&'a Shared);

@@ -4,7 +4,8 @@ use crate::boot::{BootConfig, DEFAULT_CMDLINE};
 use crate::terminal::{ESCAPE, RawMode};
 use anyhow::{Context, Result, bail};
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{DiskAttachment, NetAttachment, VmConfig, VmManager};
+use cardbox_core::{DiskAttachment, NetAttachment, Resolution, VmConfig, VmManager};
+use cardbox_vmm::machine_arm::viewer::{ArmScreens, ArmViewer};
 use cardbox_vmm::machine_arm::{
     ArmBoot, ArmConfig, ArmDisk, ArmMachine, ArmSerialInput, ArmStop, ArmStopHandle, MAX_CPUS,
 };
@@ -94,6 +95,8 @@ enum Command {
         #[arg(long)]
         from_cdrom: bool,
     },
+    /// Open a window with the screen of a running machine.
+    View { vm: String },
     /// Power a running machine off at once, as by pulling the plug.
     Stop { vm: String },
     /// Delete a machine and the disks in its folder.
@@ -199,6 +202,20 @@ pub fn run() -> Result<()> {
             Ok(m.save(&vm)?)
         }
         Command::Start { vm, from_cdrom } => start(&m, &vm, from_cdrom),
+        Command::View { vm } => {
+            let (vm, _) = find(&m, &vm)?;
+            if !m.is_running(&vm.name) {
+                bail!("'{}' is not running", vm.name);
+            }
+            let program = std::env::current_exe()?.with_file_name("cardbox-vm");
+            std::process::Command::new(&program)
+                .arg("--home")
+                .arg(m.home())
+                .args(["--attach", &vm.name])
+                .spawn()
+                .with_context(|| format!("cannot open {}", program.display()))?;
+            Ok(())
+        }
         Command::Stop { vm } => {
             let (vm, _) = find(&m, &vm)?;
             if !m.is_running(&vm.name) {
@@ -255,6 +272,7 @@ fn arm_config(m: &VmManager, vm: &VmConfig, boot: &BootConfig) -> Result<ArmConf
         boot: boot.load_images(&m.vm_dir(&vm.name), (0..disks.len()).collect())?,
         disks,
         nat: card.and_then(|n| n.mac_bytes()),
+        screen: Some(vm.display.resolution.unwrap_or(Resolution::DEFAULT)),
     })
 }
 
@@ -271,6 +289,9 @@ fn start(m: &VmManager, name: &str, from_cdrom: bool) -> Result<()> {
     // Left by a request that came too late.
     let _ = fs::remove_file(&request);
     let mut config = arm_config(m, &vm, &boot)?;
+    let screens = ArmScreens::default();
+    let _viewer = ArmViewer::start(&m.vm_dir(&vm.name), screens.clone())
+        .context("cannot publish the screen")?;
     if from_cdrom && let ArmBoot::Uefi { order, .. } = &mut config.boot {
         order.rotate_right(1);
     }
@@ -290,6 +311,7 @@ fn start(m: &VmManager, name: &str, from_cdrom: bool) -> Result<()> {
             Ok(machine) => machine,
             Err(e) => break Err(e),
         };
+        *screens.lock().unwrap() = machine.screen();
         let first = current
             .lock()
             .unwrap()
