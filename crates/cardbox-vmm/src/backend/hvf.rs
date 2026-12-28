@@ -60,6 +60,8 @@ unsafe extern "C" {
     fn hv_vmx_vcpu_read_vmcs(vcpu: HvVcpuid, field: u32, value: *mut u64) -> HvReturn;
     fn hv_vmx_vcpu_write_vmcs(vcpu: HvVcpuid, field: u32, value: u64) -> HvReturn;
     fn hv_vmx_read_capability(field: u32, value: *mut u64) -> HvReturn;
+    fn hv_vcpu_read_fpstate(vcpu: HvVcpuid, buffer: *mut std::ffi::c_void, size: usize) -> HvReturn;
+    fn hv_vcpu_write_fpstate(vcpu: HvVcpuid, buffer: *const std::ffi::c_void, size: usize) -> HvReturn;
 }
 
 // Memory protection flags for hv_vm_map.
@@ -104,6 +106,8 @@ const VMCS_SEC_PROC_BASED_CTLS: u32 = 0x401E;
 
 const VMCS_EXIT_REASON: u32 = 0x4402;
 const VMCS_EXIT_INSTRUCTION_LENGTH: u32 = 0x440C;
+const VMCS_EXIT_INTR_INFO: u32 = 0x4404;
+const VMCS_EXIT_INTR_ERROR: u32 = 0x4406;
 const VMCS_IDT_VECTORING_INFO: u32 = 0x4408;
 const VMCS_IDT_VECTORING_ERROR: u32 = 0x440A;
 const VMCS_EXIT_QUALIFICATION: u32 = 0x6400;
@@ -607,7 +611,9 @@ impl HvfVcpu {
         )?;
 
         // Do not intercept guest exceptions: the guest handles its own.
-        self.vmwrite(VMCS_EXCEPTION_BITMAP, 0)?;
+        // CB_HVF_EXC (diagnostics) traps all but #PF, logs and re-injects them.
+        let trace = std::env::var_os("CB_HVF_EXC").is_some();
+        self.vmwrite(VMCS_EXCEPTION_BITMAP, if trace { !(1u64 << 14) & 0xFFFF_FFFF } else { 0 })?;
         // Hypervisor.framework manages the VMCS link pointer itself and
         // rejects a write to it, so leave it alone.
 
@@ -713,7 +719,39 @@ impl HvfVcpu {
         ] {
             self.set_reg(r, 0)?;
         }
+        self.reset_fpu();
         Ok(())
+    }
+
+    /// Puts the FPU/SSE state in its power-on values. A new vCPU of
+    /// Hypervisor.framework starts with it all zero: MXCSR 0 unmasks every
+    /// SIMD exception, and with CR4.OSXMMEXCPT still clear an inexact SSE
+    /// result then raises #UD (the Windows x64 boot loader dies on a divsd).
+    fn reset_fpu(&self) {
+        #[repr(C, align(64))]
+        struct Area([u8; 4096]);
+        let mut a = Area([0; 4096]);
+        let size = [4096usize, 2048, 1024, 832, 576, 512].into_iter().find(|&n| {
+            let rc = unsafe { hv_vcpu_read_fpstate(self.id(), a.0.as_mut_ptr().cast(), n) };
+            rc == HV_SUCCESS
+        });
+        let Some(size) = size else {
+            log::warn!("HVF: cannot read the FPU state");
+            return;
+        };
+        a.0[..512].fill(0);
+        a.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // FCW
+        a.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR
+        a.0[28..32].copy_from_slice(&0xFFFFu32.to_le_bytes()); // MXCSR_MASK
+        if size > 512 {
+            a.0[512] |= 3; // XSTATE_BV: x87 and SSE state present
+        }
+        let rc = unsafe { hv_vcpu_write_fpstate(self.id(), a.0.as_ptr().cast(), size) };
+        if rc != HV_SUCCESS {
+            log::warn!("HVF: cannot write the FPU state ({rc:#x})");
+        } else {
+            log::debug!("HVF: FPU state reset ({size} bytes)");
+        }
     }
 
     /// Keeps the VM-entry "IA-32e mode guest" control and EFER.LMA in step with
@@ -1171,6 +1209,10 @@ impl HvfVcpu {
             /// the result in memory or in register `reg`.
             Alu { kind: u8, mem_sz: u8, src: u64, to_mem: bool, reg: u8 },
             Xchg { reg: u8, mem_sz: u8 },
+            /// BT/BTS/BTR/BTC (`kind` 0-3): test a bit into CF, then keep,
+            /// set, clear or flip it. The offset is within the operand, as
+            /// the faulting address already points at the right one.
+            Bit { kind: u8, mem_sz: u8, bit: u64 },
         }
 
         let access = if !two && (0xA0..=0xA3).contains(&op) {
@@ -1229,6 +1271,17 @@ impl HvfVcpu {
                     0xB7 => Op::Load { reg, mem_sz: 2, dst_sz: opsize, signed: false },
                     0xBE => Op::Load { reg, mem_sz: 1, dst_sz: opsize, signed: true },
                     0xBF => Op::Load { reg, mem_sz: 2, dst_sz: opsize, signed: true },
+                    0xBA if reg & 7 >= 4 => {
+                        // BT/BTS/BTR/BTC m, imm8 (Windows x64 polls the
+                        // local APIC's ICR delivery status this way).
+                        let bit = b[i] as u64;
+                        i += 1;
+                        Op::Bit { kind: reg & 3, mem_sz: opsize, bit }
+                    }
+                    0xA3 | 0xAB | 0xB3 | 0xBB => {
+                        let bit = self.gp_read(reg, opsize, has_rex)?;
+                        Op::Bit { kind: (op2 >> 3) & 3, mem_sz: opsize, bit }
+                    }
                     _ => {
                         return Err(VmmError::Backend(format!(
                             "HVF: unsupported MMIO opcode 0f {op2:#x} at rip {rip:#x} gpa {gpa:#x}"
@@ -1341,6 +1394,24 @@ impl HvfVcpu {
                 let v = self.gp_read(reg, mem_sz, has_rex)?;
                 io.mmio_write(gpa, &v.to_le_bytes()[..n]);
                 self.gp_write(reg, mem_sz, has_rex, u64::from_le_bytes(data))?;
+            }
+            Op::Bit { kind, mem_sz, bit } => {
+                let n = mem_sz as usize;
+                let mut data = [0u8; 8];
+                io.mmio_read(gpa, &mut data[..n]);
+                let m = u64::from_le_bytes(data);
+                let mask = 1u64 << (bit % (mem_sz as u64 * 8));
+                let new = match kind {
+                    1 => m | mask,
+                    2 => m & !mask,
+                    3 => m ^ mask,
+                    _ => m,
+                };
+                if kind != 0 {
+                    io.mmio_write(gpa, &new.to_le_bytes()[..n]);
+                }
+                let rflags = self.reg(HV_X86_RFLAGS)?;
+                self.set_reg(HV_X86_RFLAGS, (rflags & !1) | u64::from(m & mask != 0))?;
             }
         }
         self.stats.mmio += 1;
@@ -1554,6 +1625,65 @@ impl HvfVcpu {
         // Unknown MSR writes are ignored (see handle_rdmsr).
         let _ = value;
         self.advance_rip()
+    }
+
+    /// An exception trapped for CB_HVF_EXC: log it and give it back to the guest.
+    fn trace_exception(&mut self) -> Result<()> {
+        let info = self.vmread(VMCS_EXIT_INTR_INFO)?;
+        let rip = self.reg(HV_X86_RIP)?;
+        let err = if info & (1 << 11) != 0 { Some(self.vmread(VMCS_EXIT_INTR_ERROR)?) } else { None };
+        let mut code = [0u8; 16];
+        let cs_base = self.vmread(VMCS_GUEST_CS_BASE)?;
+        let _ = self.read_linear(cs_base.wrapping_add(rip), &mut code);
+        log::warn!(
+            "HVF exception {} rip={rip:#x} err={err:x?} rax={:#x} rcx={:#x} rdx={:#x} code={code:02x?}",
+            info & 0xFF,
+            self.reg(HV_X86_RAX)?,
+            self.reg(HV_X86_RCX)?,
+            self.reg(HV_X86_RDX)?,
+        );
+        if let Some(e) = err {
+            self.vmwrite(VMCS_ENTRY_EXCEPTION_ERROR, e)?;
+        }
+        if matches!(info >> 8 & 7, 4..=6) {
+            let len = self.vmread(VMCS_EXIT_INSTRUCTION_LENGTH)?;
+            self.vmwrite(VMCS_ENTRY_INST_LENGTH, len)?;
+        }
+        self.vmwrite(VMCS_ENTRY_INTR_INFO, info & 0x8000_0FFF)
+    }
+
+    /// The guest's control registers and segments, for a diagnostic.
+    fn state_dump(&self, what: &str) -> String {
+        let g = |f: u32| self.vmread(f).unwrap_or(0);
+        let seg = |s: u32, b: u32, l: u32, a: u32| {
+            format!("sel={:#06x} base={:#x} lim={:#x} ar={:#x}", g(s), g(b), g(l), g(a))
+        };
+        format!(
+            "{what} rip={:#x} qual={:#x}\n \
+             cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} entryctls={:#x}\n \
+             cs {}\n ss {}\n ds {}\n es {}\n fs {}\n gs {}\n tr {}\n ldtr {}\n \
+             gdtr base={:#x} lim={:#x} idtr base={:#x} lim={:#x}",
+            self.reg(HV_X86_RIP).unwrap_or(0),
+            g(VMCS_EXIT_QUALIFICATION),
+            g(VMCS_GUEST_CR0),
+            g(VMCS_GUEST_CR3),
+            g(VMCS_GUEST_CR4),
+            g(VMCS_GUEST_IA32_EFER),
+            self.reg(HV_X86_RFLAGS).unwrap_or(0),
+            g(VMCS_ENTRY_CTLS),
+            seg(VMCS_GUEST_CS, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR),
+            seg(VMCS_GUEST_SS, VMCS_GUEST_SS_BASE, VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_AR),
+            seg(VMCS_GUEST_DS, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR),
+            seg(VMCS_GUEST_ES, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR),
+            seg(VMCS_GUEST_FS, VMCS_GUEST_FS_BASE, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_FS_AR),
+            seg(VMCS_GUEST_GS, VMCS_GUEST_GS_BASE, VMCS_GUEST_GS_LIMIT, VMCS_GUEST_GS_AR),
+            seg(VMCS_GUEST_TR, VMCS_GUEST_TR_BASE, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_TR_AR),
+            seg(VMCS_GUEST_LDTR, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_LDTR_AR),
+            g(VMCS_GUEST_GDTR_BASE),
+            g(VMCS_GUEST_GDTR_LIMIT),
+            g(VMCS_GUEST_IDTR_BASE),
+            g(VMCS_GUEST_IDTR_LIMIT),
+        )
     }
 
     fn inject_gp(&mut self) -> Result<()> {
@@ -1792,7 +1922,10 @@ impl Vcpu for HvfVcpu {
                 EXIT_WRMSR => self.handle_wrmsr()?,
                 EXIT_INTR_WINDOW => self.set_intr_window(false)?,
                 EXIT_EXT_INTR => {} // a host interrupt: re-enter the guest
-                EXIT_TRIPLE_FAULT => return Ok(CpuExit::Shutdown),
+                EXIT_TRIPLE_FAULT => {
+                    log::warn!("{}", self.state_dump("triple fault"));
+                    return Ok(CpuExit::Shutdown);
+                }
                 EXIT_EPT_VIOLATION | EXIT_EPT_MISCONFIG => {
                     let gpa = self.vmread(VMCS_GUEST_PHYSICAL_ADDRESS)?;
                     let rip = self.reg(HV_X86_RIP).unwrap_or(0);
@@ -1838,12 +1971,7 @@ impl Vcpu for HvfVcpu {
                         _ => self.emulate_mmio(gpa, io)?,
                     }
                 }
-                EXIT_EXCEPTION => {
-                    return Err(VmmError::Backend(format!(
-                        "HVF: unexpected exception exit at rip {:#x}",
-                        self.reg(HV_X86_RIP).unwrap_or(0)
-                    )));
-                }
+                EXIT_EXCEPTION => self.trace_exception()?,
                 EXIT_CR_ACCESS => {
                     self.handle_cr_access()?;
                 }
@@ -1865,36 +1993,7 @@ impl Vcpu for HvfVcpu {
                     self.advance_rip()?;
                 }
                 33 => {
-                    let g = |f: u32| self.vmread(f).unwrap_or(0);
-                    let seg = |s: u32, b: u32, l: u32, a: u32| {
-                        format!("sel={:#06x} base={:#x} lim={:#x} ar={:#x}", g(s), g(b), g(l), g(a))
-                    };
-                    let dump = format!(
-                        "VM-entry fail (invalid guest state) rip={:#x} qual={:#x}\n \
-                         cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} entryctls={:#x}\n \
-                         cs {}\n ss {}\n ds {}\n es {}\n fs {}\n gs {}\n tr {}\n ldtr {}\n \
-                         gdtr base={:#x} lim={:#x} idtr base={:#x} lim={:#x}",
-                        self.reg(HV_X86_RIP).unwrap_or(0),
-                        g(VMCS_EXIT_QUALIFICATION),
-                        g(VMCS_GUEST_CR0),
-                        g(VMCS_GUEST_CR3),
-                        g(VMCS_GUEST_CR4),
-                        g(VMCS_GUEST_IA32_EFER),
-                        self.reg(HV_X86_RFLAGS).unwrap_or(0),
-                        g(VMCS_ENTRY_CTLS),
-                        seg(VMCS_GUEST_CS, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR),
-                        seg(VMCS_GUEST_SS, VMCS_GUEST_SS_BASE, VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_AR),
-                        seg(VMCS_GUEST_DS, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR),
-                        seg(VMCS_GUEST_ES, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR),
-                        seg(VMCS_GUEST_FS, VMCS_GUEST_FS_BASE, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_FS_AR),
-                        seg(VMCS_GUEST_GS, VMCS_GUEST_GS_BASE, VMCS_GUEST_GS_LIMIT, VMCS_GUEST_GS_AR),
-                        seg(VMCS_GUEST_TR, VMCS_GUEST_TR_BASE, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_TR_AR),
-                        seg(VMCS_GUEST_LDTR, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_LDTR_AR),
-                        g(VMCS_GUEST_GDTR_BASE),
-                        g(VMCS_GUEST_GDTR_LIMIT),
-                        g(VMCS_GUEST_IDTR_BASE),
-                        g(VMCS_GUEST_IDTR_LIMIT),
-                    );
+                    let dump = self.state_dump("VM-entry fail (invalid guest state)");
                     log::error!("{dump}");
                     return Err(VmmError::Backend(format!(
                         "HVF: VM-entry failure (invalid guest state) at rip {:#x}",
