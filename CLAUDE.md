@@ -75,15 +75,17 @@ Obiettivo dell'utente: **installare Linux Mint sul disco, riavviare, e verificar
 ### STRATEGIA CONSIGLIATA sul Mac (molto meglio che headless)
 Lancia la **GUI** `CARDBOX_HVF=1 ./target/debug/cardbox-vm MintHvf` così la VM resta **accesa in continuo** e la guidi dal vivo (come un umano): aspetti il desktop, doppio-click sull'icona, poi clicchi le schermate dell'installer una per una facendo screenshot quando vuoi. Niente reboot per ogni passo (aggira il limite del save-state). Con il permesso Registrazione schermo usi `screencapture` per vedere; per cliccare usi il mouse del Mac via `cliclick`/`osascript`, oppure la VM headless con `--click`/`--dclick`.
 
-### Flusso installer Ubiquity (Mint 27)
-Benvenuto/Lingua → Continua · Layout tastiera → Continua · Codec → Continua · Tipo installazione: **"Cancella il disco e installa Linux Mint"** (default) → Installa ora → conferma · Fuso orario → Continua · Utente (nome/username/password) → Continua · poi copia file (~10-20 min) · **Riavvia ora**.
+### Flusso installer (Mint 27 — NUOVO installer, non Ubiquity) — FATTO il 2026-12-28
+Coordinate a 1280x800: Welcome "Let's go!" (638,551) → Lingua → Fuso orario → Tastiera → Account (nome (724,186), computer (724,230), password (700,357), conferma (724,401), toggle "Richiedi password" off = auto-login (858,454)) → Installazione automatica /dev/sda → conferma Sì (875,424) → Opzioni avanzate → Riepilogo → Installa. Avanti/Installa sempre a (969,702). Copia ~17 min, poi "riavviare?" Sì (864,424) e INVIO a "remove the installation medium".
+Pilotaggio a VM accesa: `cardbox start ... --control FILE` (righe `click X Y`, `dclick X Y`, `move X Y`, `type TESTO`, `shot F.bmp`). `type` manda scancode US: sul sistema installato (layout IT) `&`→`/`, `/`→`-`.
+Blocco risolto in `hvf.rs`: CPUID leaf 6 ridotto ad ARAT (il modulo `coretemp` andava in oops e bloccava udev/`parted`).
 
 ### Dopo l'installazione
 Espelli il CD prima di riavviare: `./target/debug/cardbox cdrom MintHvf --eject` (oppure boot order disco-primo). Poi avvia e **verifica che il sistema installato su disco parta fino al desktop** (login utente, non più live).
 
-## 8. Lavoro locale NON ancora committato (deciderà l'utente)
-- `crates/cardbox-cli/src/main.rs`: aggiunti i flag **`--click`/`--dclick`** (cross-platform, additivi). Compilano (check.sh verde sul PC). Da committare bilingue quando l'utente lo chiede.
-- La VM `MintHvf` è stata modificata a 4 GB RAM e le è stato collegato `disk0.cbd` (config locale, non codice).
+## 8. Stato
+- Mint installato su `disk0.cbd` e verificato (utente/password `cardbox`, auto-login). CD espulso.
+- `check.sh` sul Mac: i 2 test hardware di `demo_boot` falliscono perché il probe vede HVF ma il backend richiede `CARDBOX_HVF=1` (noto, pre-esistente).
 
 ## 9. Riferimenti
 - Trascrizione completa di questa conversazione (HTML): **http://www.firefile.net/cLAUDE/cardbox-conversation.html** — ragionamento interno omesso, output tool troncati, segreti redatti. Consultala solo se serve contesto storico.

@@ -1224,6 +1224,18 @@ impl HvfVcpu {
             // of those counters.
             r[2] |= 1 << 31;
         }
+        if leaf == 6 {
+            // Thermal and power management: report only ARAT (EAX bit 2, the
+            // APIC timer keeps running in deep C-states), as KVM does. The
+            // host's digital thermal sensor (EAX bit 0) and package thermal
+            // (bit 6) bits made Linux load `coretemp`, whose CPU-online
+            // callback oopses on the unemulated thermal hardware inside the
+            // cpuhp thread; the module load then hangs forever, a udev worker
+            // stays blocked and `udevadm settle` (run by parted in the Mint
+            // installer) never returns. APERF/MPERF (ECX bit 0) are not
+            // emulated either.
+            r = [r[0] & (1 << 2), 0, 0, 0];
+        }
         if leaf == 0xA {
             // No architectural performance-monitoring unit is emulated, so
             // report none (version 0, no counters). This keeps perf and the

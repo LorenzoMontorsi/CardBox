@@ -237,6 +237,11 @@ enum Command {
         /// "SECONDS:X:Y" (repeatable).
         #[arg(long, value_name = "SECONDS:X:Y")]
         dclick: Vec<String>,
+        /// Drive the running machine from a text file: each line appended to
+        /// it is a command ("click X Y", "dclick X Y", "type TEXT",
+        /// "shot FILE.bmp"), run as soon as it is read.
+        #[arg(long, value_name = "FILE")]
+        control: Option<PathBuf>,
         /// Save the machine state and stop after this many seconds (the
         /// next start resumes it).
         #[arg(long, value_name = "SECONDS")]
@@ -1025,6 +1030,7 @@ fn run(cli: Cli) -> Result<i32> {
             type_keys,
             click,
             dclick,
+            control,
             save_after,
             snapshot_after,
             discard_state,
@@ -1042,6 +1048,7 @@ fn run(cli: Cli) -> Result<i32> {
                 type_keys,
                 click,
                 dclick,
+                control,
                 save_after,
                 snapshot_after,
                 discard_state,
@@ -1143,6 +1150,7 @@ struct StartOptions {
     type_keys: Vec<String>,
     click: Vec<String>,
     dclick: Vec<String>,
+    control: Option<PathBuf>,
     save_after: Option<u64>,
     snapshot_after: Vec<String>,
     discard_state: bool,
@@ -1150,7 +1158,12 @@ struct StartOptions {
 
 /// Writes `rgb` (3 bytes a pixel, top row first) as a 24-bit BMP, which any
 /// image viewer opens without extra crates.
-fn write_bmp(path: &std::path::Path, rgb: &[u8], width: usize, height: usize) -> std::io::Result<()> {
+fn write_bmp(
+    path: &std::path::Path,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) -> std::io::Result<()> {
     use std::io::Write;
     let row = width.checked_mul(3).unwrap_or(0);
     if width == 0 || height == 0 || rgb.len() < row * height {
@@ -1183,6 +1196,134 @@ fn write_bmp(path: &std::path::Path, rgb: &[u8], width: usize, height: usize) ->
         f.write_all(&padding[..pad])?;
     }
     f.flush()
+}
+
+type ControlHandles = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            cardbox_vmm::machine::Display,
+            cardbox_vmm::machine::Pointer,
+            cardbox_vmm::devices::i8042::I8042,
+        )>,
+    >,
+>;
+
+fn control_click(
+    pointer: &cardbox_vmm::machine::Pointer,
+    display: &cardbox_vmm::machine::Display,
+    px: usize,
+    py: usize,
+    count: u8,
+) {
+    let (w, h) = display.size();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (fx, fy) = (px as f64 / w as f64, py as f64 / h as f64);
+    pointer.update(fx, fy, 0, 0);
+    std::thread::sleep(Duration::from_millis(80));
+    for _ in 0..count {
+        pointer.update(fx, fy, 1, 0);
+        std::thread::sleep(Duration::from_millis(50));
+        pointer.update(fx, fy, 0, 0);
+        std::thread::sleep(Duration::from_millis(70));
+    }
+}
+
+/// Follows `path` like `tail -f` and runs each new line as a command on the
+/// machine that is current (it is rebuilt on a guest reset).
+fn spawn_control(path: PathBuf, handles: ControlHandles) -> Result<()> {
+    std::fs::write(&path, b"").with_context(|| path.display().to_string())?;
+    std::thread::spawn(move || {
+        let mut offset = 0usize;
+        let mut pending = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            if data.len() < offset {
+                offset = 0; // truncated: start over
+            }
+            pending.push_str(&String::from_utf8_lossy(&data[offset..]));
+            offset = data.len();
+            while let Some(nl) = pending.find('\n') {
+                let line: String = pending.drain(..=nl).collect();
+                let line = line.trim_end_matches(['\r', '\n']);
+                let (cmd, arg) = line
+                    .trim_start()
+                    .split_once(' ')
+                    .unwrap_or((line.trim(), ""));
+                let Some((display, pointer, kb)) = handles.lock().unwrap().clone() else {
+                    eprintln!("\n[cardbox] control: no machine running, '{line}' skipped");
+                    continue;
+                };
+                let xy = || -> Option<(usize, usize)> {
+                    let mut it = arg.split_whitespace();
+                    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                };
+                match cmd {
+                    "click" | "dclick" => match xy() {
+                        Some((x, y)) => control_click(
+                            &pointer,
+                            &display,
+                            x,
+                            y,
+                            if cmd == "click" { 1 } else { 2 },
+                        ),
+                        None => eprintln!("\n[cardbox] control: {cmd} needs X Y"),
+                    },
+                    "move" => match xy() {
+                        Some((x, y)) => {
+                            let (w, h) = display.size();
+                            if w > 0 && h > 0 {
+                                pointer.update(x as f64 / w as f64, y as f64 / h as f64, 0, 0);
+                            }
+                        }
+                        None => eprintln!("\n[cardbox] control: move needs X Y"),
+                    },
+                    "type" => match cardbox_vmm::devices::keymap::type_text(arg) {
+                        Ok(strokes) => {
+                            for s in strokes {
+                                kb.push_scancodes(&s);
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                        }
+                        Err(e) => eprintln!("\n[cardbox] control: type: {e}"),
+                    },
+                    "shot" => {
+                        let mut rgb = Vec::new();
+                        match display.render_graphics(&mut rgb) {
+                            Some(m) => match write_bmp(
+                                std::path::Path::new(arg.trim()),
+                                &rgb,
+                                m.width,
+                                m.height,
+                            ) {
+                                Ok(()) => eprintln!(
+                                    "\n[cardbox] control: screenshot {}x{} written to {}",
+                                    m.width,
+                                    m.height,
+                                    arg.trim()
+                                ),
+                                Err(e) => eprintln!("\n[cardbox] control: screenshot failed: {e}"),
+                            },
+                            None => match display.text_screen() {
+                                Some(t) => eprintln!(
+                                    "\n[cardbox] control: text screen:\n{}",
+                                    t.to_text().trim_end()
+                                ),
+                                None => eprintln!("\n[cardbox] control: nothing to capture"),
+                            },
+                        }
+                    }
+                    "" => {}
+                    _ => eprintln!("\n[cardbox] control: unknown command '{cmd}'"),
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 type SharedStop = std::sync::Arc<std::sync::Mutex<Option<cardbox_vmm::StopHandle>>>;
@@ -1247,6 +1388,10 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
         clicks.push((Duration::from_secs_f64(secs), x, y, count));
     }
     let current: SharedStop = Default::default();
+    let control: ControlHandles = Default::default();
+    if let Some(path) = o.control.clone() {
+        spawn_control(path, control.clone())?;
+    }
     let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let power_off = {
         let current = current.clone();
@@ -1389,6 +1534,7 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             return Ok(0);
         }
         let display = machine.display();
+        *control.lock().unwrap() = Some((machine.display(), machine.pointer(), machine.keyboard()));
         // Scripted typing (first boot only).
         for (delay, strokes) in std::mem::take(&mut scripted) {
             let kb = machine.keyboard();
@@ -1426,6 +1572,7 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
         }
         let result = machine.run();
         *current.lock().unwrap() = None;
+        *control.lock().unwrap() = None;
         std::io::stdout().flush().ok();
         if o.screen {
             match display.text_screen() {
