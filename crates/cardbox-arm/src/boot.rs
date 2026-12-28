@@ -16,6 +16,9 @@ const UEFI_VARS: &str = "nvram.fd";
 /// The firmware used by default; see `firmware/README.md`.
 static CODE: &[u8] = include_bytes!("../../../firmware/aavmf-code.fd");
 static VARS: &[u8] = include_bytes!("../../../firmware/aavmf-vars.fd");
+/// The same with Secure Boot, and variables that hold Microsoft's keys.
+static SECURE_CODE: &[u8] = include_bytes!("../../../firmware/aavmf-code-secure.fd");
+static SECURE_VARS: &[u8] = include_bytes!("../../../firmware/aavmf-vars-secure.fd");
 /// Names in Debian's package qemu-efi-aarch64.
 const FIRMWARE_CODE: [&str; 2] = ["AAVMF_CODE.no-secboot.fd", "AAVMF_CODE.fd"];
 const FIRMWARE_VARS: &str = "AAVMF_VARS.fd";
@@ -64,10 +67,12 @@ impl BootConfig {
     }
 
     /// Gives the machine new variables and a copy of the firmware: the one in
-    /// this program, or the one in the folder `from`.
-    pub fn install_uefi(&mut self, dir: &Path, from: Option<&Path>) -> Result<()> {
+    /// this program, with Secure Boot if `secure`, or the one in the folder
+    /// `from`.
+    pub fn install_uefi(&mut self, dir: &Path, from: Option<&Path>, secure: bool) -> Result<()> {
         let (code, vars) = match from {
             Some(from) => read_firmware(from)?,
+            None if secure => (SECURE_CODE.to_vec(), SECURE_VARS.to_vec()),
             None => (CODE.to_vec(), VARS.to_vec()),
         };
         fs::write(dir.join(UEFI_CODE), code)?;

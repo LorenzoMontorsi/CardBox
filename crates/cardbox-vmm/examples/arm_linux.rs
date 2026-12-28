@@ -26,7 +26,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let config = ArmConfig {
         ram_mb: arg(2).unwrap_or("1024").parse()?,
-        boot,
         cpus: std::env::var("ARM_CPUS").map_or(Ok(1), |v| v.parse())?,
         disks: std::env::var("ARM_DISKS")
             .iter()
@@ -37,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect(),
         nat: std::env::var_os("ARM_NAT").map(|_| [0x52, 0x54, 0, 0x12, 0x34, 0x56]),
-        screen: None,
+        ..ArmConfig::new(boot)
     };
     let input = std::sync::Arc::new(std::sync::Mutex::new(None));
     let current = input.clone();

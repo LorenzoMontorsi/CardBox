@@ -1,29 +1,40 @@
 //! ARM64 machine for Apple Silicon hosts, in the style of QEMU's `virt`
 //! board: RAM at 1 GiB, a PL011 serial port, a GICv3, PSCI and virtio devices
-//! on PCI Express, described to the guest by a device tree. It boots a Linux kernel directly.
+//! on PCI Express. It boots a Linux kernel directly, described by a device tree,
+//! or UEFI firmware, which describes it to the guest with ACPI tables.
 //!
 //! It is a separate machine rather than a wrapper of [`Machine`]
 //! (crate::Machine), which is a PC: chipset, port I/O and firmware have no
 //! counterpart here. What can be shared (guest memory, the device traits) is.
 
+mod acpi;
 mod fdt;
 pub mod viewer;
 
+use crate::audio::AudioPipes;
 use crate::backend::hvf_arm::{
     ArmBus, ArmExit, ArmKicker, ArmMemory, ArmVcpu, ArmVm, GicLayout, HostPages, host_counter,
     send_msi, set_spi,
 };
 use crate::devices::MmioDevice;
 use crate::devices::arm::fwcfg::{self, FwCfgMmio};
+use crate::devices::arm::hda;
 use crate::devices::arm::keyboard::{Keyboard, KeyboardHandle};
 use crate::devices::arm::nor::NorFlash;
+use crate::devices::arm::nvme::{self, nvme};
 use crate::devices::arm::pcie::{self, PcieRoot};
 use crate::devices::arm::pl011::Pl011;
 use crate::devices::arm::pl031::Pl031;
-use crate::devices::arm::xhci::{self, XhciHandle};
+use crate::devices::arm::ramfb::RamFb;
+use crate::devices::arm::tpm::{self, ArmTpm};
+use crate::devices::arm::usb_cdrom::UsbCdrom;
+use crate::devices::arm::usb_net::UsbNet;
+use crate::devices::arm::xhci::{self, Speed, XhciHandle};
+use crate::devices::ata::Cdrom;
 use crate::devices::chipset::ChipsetHandle;
 use crate::devices::fwcfg::FwCfg;
 use crate::devices::pci::{PciFunction, PciIrq, PirqRouting};
+use crate::devices::tpm::Tpm;
 use crate::devices::usb::UsbDevice;
 use crate::devices::usb::tablet::{Tablet, TabletHandle};
 use crate::devices::virtio::{self, GpuHandle, VirtioBlk, VirtioGpu, VirtioNet};
@@ -56,6 +67,8 @@ const RTC_END: u64 = RTC_BASE + RTC_SIZE;
 const RTC_SIZE: u64 = 0x1000;
 const FW_CFG_BASE: u64 = 0x0902_0000;
 const FW_CFG_END: u64 = FW_CFG_BASE + fwcfg::SIZE;
+const TPM_BASE: u64 = 0x0903_0000;
+const TPM_END: u64 = TPM_BASE + tpm::SIZE;
 /// Apple's redistributor region is 32 MiB, too large for its place on the
 /// `virt` board (it would cover the serial port).
 const GICR_BASE: u64 = 0x1000_0000;
@@ -73,6 +86,7 @@ pub const RAM_BASE: u64 = 0x4000_0000;
 const SPI_BASE: u32 = 32;
 const UART_SPI: u32 = 1;
 const RTC_SPI: u32 = 2;
+const AUDIO_SPI: u32 = 3;
 /// Interrupt numbers for the messages of PCI devices.
 const FIRST_MESSAGE: u32 = 64;
 const MESSAGE_COUNT: u32 = 128;
@@ -85,6 +99,7 @@ const ALIGN_2M: u64 = 2 << 20;
 const NET_DEV: u8 = 1;
 const GPU_DEV: u8 = 16;
 const USB_DEV: u8 = 17;
+const AUDIO_DEV: u8 = 18;
 const DISK_DEV: u8 = 2;
 
 pub const MAX_CPUS: u8 = 8;
@@ -92,7 +107,20 @@ pub const MAX_DISKS: usize = 8;
 
 pub struct ArmDisk {
     pub path: PathBuf,
+    /// On a [`ArmDevices::Standard`] machine, a disc in the CD drive: there
+    /// can be one.
     pub read_only: bool,
+}
+
+/// The devices of the machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArmDevices {
+    /// Disks and screen are virtio: the fastest, for Linux.
+    #[default]
+    Virtio,
+    /// Disks are NVMe, CD drive and network card are USB and the screen is the
+    /// one of the firmware: for Windows, which has no virtio drivers.
+    Standard,
 }
 
 pub enum ArmBoot {
@@ -116,11 +144,26 @@ pub struct ArmConfig {
     pub ram_mb: u32,
     pub cpus: u8,
     pub boot: ArmBoot,
+    pub devices: ArmDevices,
     pub disks: Vec<ArmDisk>,
     /// A network card behind the NAT, with this address.
     pub nat: Option<[u8; 6]>,
     /// A video card with a monitor of this size, a keyboard and a pointer.
     pub screen: Option<Resolution>,
+    /// A TPM 2.0, only with UEFI: the file that keeps its memory (created if
+    /// missing).
+    pub tpm: Option<PathBuf>,
+    /// A sound card.
+    pub audio: Option<ArmAudio>,
+    /// The clock shows the local time of the host rather than UTC.
+    pub local_clock: bool,
+}
+
+#[derive(Clone)]
+pub struct ArmAudio {
+    pub pipes: Arc<AudioPipes>,
+    /// The guest hears the microphone.
+    pub microphone: bool,
 }
 
 impl ArmConfig {
@@ -130,9 +173,13 @@ impl ArmConfig {
             ram_mb: 1024,
             cpus: 1,
             boot,
+            devices: ArmDevices::default(),
             disks: Vec::new(),
             nat: None,
             screen: None,
+            tpm: None,
+            audio: None,
+            local_clock: false,
         }
     }
 }
@@ -164,6 +211,7 @@ struct Shared {
     rtc: Mutex<Pl031>,
     vars: Option<Mutex<NorFlash>>,
     fw_cfg: Option<Mutex<FwCfgMmio>>,
+    tpm: Option<Mutex<ArmTpm>>,
     pci: PcieRoot,
     screen: Option<ArmScreen>,
     cpus: Vec<Cpu>,
@@ -233,6 +281,10 @@ impl ArmMachine {
                 "an ARM machine has 1 to {MAX_CPUS} processors and up to {MAX_DISKS} disks"
             )));
         }
+        let standard = config.devices == ArmDevices::Standard;
+        if standard && config.disks.iter().filter(|d| d.read_only).count() > 1 {
+            return Err(VmmError::Backend("there is only one CD drive".into()));
+        }
         let mem = ArmMemory::new(RAM_BASE, (config.ram_mb as u64) << 20)?;
         let (entry, initrd) = match &config.boot {
             ArmBoot::Linux { kernel, initrd, .. } => load_linux(&mem, kernel, initrd.as_deref())?,
@@ -264,12 +316,24 @@ impl ArmMachine {
             power: Mutex::new(Power::Off),
             changed: Condvar::new(),
         });
-        let (pci, screen) = pci_devices(config, vm.memory())?;
+        let tpm = match &config.tpm {
+            Some(file) => {
+                let tpm = Tpm::new(Some(file.clone()))
+                    .map_err(|e| VmmError::Backend(format!("{}: {e}", file.display())))?;
+                Some(ArmTpm::new(tpm, TPM_BASE as u32))
+            }
+            None => None,
+        };
+        // The firmware draws on the screen in memory until, if ever, the guest
+        // drives the video card.
+        let ramfb = (standard && config.screen.is_some()).then(|| RamFb::new(vm.memory().shared()));
+        let (pci, screen) = pci_devices(config, vm.memory(), ramfb.clone())?;
         let shared = Shared {
             uart: Mutex::new(uart),
-            rtc: Mutex::default(),
+            rtc: Mutex::new(Pl031::new(config.local_clock)),
             vars,
-            fw_cfg: fw_cfg(config).map(Mutex::new),
+            fw_cfg: fw_cfg(config, vm.memory(), gicr_size, ramfb).map(Mutex::new),
+            tpm: tpm.map(Mutex::new),
             pci,
             screen,
             cpus: cpus.collect(),
@@ -376,8 +440,13 @@ fn run_cpu(shared: &Shared, index: usize, mut cpu: ArmVcpu, origin: u64) -> Resu
     }
 }
 
-/// Disks and network card, the same virtio devices as in a PC.
-fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<(PcieRoot, Option<ArmScreen>)> {
+/// Disks and network card, the same devices as in a PC, then what goes with
+/// the screen.
+fn pci_devices(
+    config: &ArmConfig,
+    mem: &ArmMemory,
+    ramfb: Option<RamFb>,
+) -> Result<(PcieRoot, Option<ArmScreen>)> {
     let mut root = PcieRoot::new();
     let sink = pcie::message_sink(|intid| send_msi(MSI_BASE, intid));
     // The devices also want an interrupt pin, which leads nowhere: drivers
@@ -397,18 +466,12 @@ fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<(PcieRoot, Option<
     };
     let (io_size, mmio_size) = (virtio::IO_SIZE as u16, virtio::MMIO_SIZE as u64);
 
-    if let Some(mac) = config.nat {
-        let (bars, io, memory) = bars();
-        let (f, irq) = virtio::net_pci_function(bars, pin(NET_DEV), Some(sink.clone()));
-        root.add_function(NET_DEV, f);
+    let standard = config.devices == ArmDevices::Standard;
+    let network = |mac| {
         let (to_net, from_guest) = std::sync::mpsc::channel::<Vec<u8>>();
         let send = Box::new(move |f: &[u8]| {
             let _ = to_net.send(f.to_vec());
         });
-        let card = VirtioNet::new(mem.shared(), irq, mac, true, send);
-        let handle = card.handle();
-        root.add_memory(memory, mmio_size, Box::new(card.clone()));
-        root.add_io(io, io_size, Box::new(card));
         let nat = NatConfig {
             index: 0,
             guest_mac: mac,
@@ -416,12 +479,36 @@ fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<(PcieRoot, Option<
             guest_ip: None,
             subnet: None,
         };
+        (send, from_guest, nat)
+    };
+    if let Some(mac) = config.nat.filter(|_| !standard) {
+        let (bars, io, memory) = bars();
+        let (f, irq) = virtio::net_pci_function(bars, pin(NET_DEV), Some(sink.clone()));
+        root.add_function(NET_DEV, f);
+        let (send, from_guest, nat) = network(mac);
+        let card = VirtioNet::new(mem.shared(), irq, mac, true, send);
+        let handle = card.handle();
+        root.add_memory(memory, mmio_size, Box::new(card.clone()));
+        root.add_io(io, io_size, Box::new(card));
         nat::spawn(nat, from_guest, Box::new(move |f| handle.deliver(f)))?;
     }
 
+    let mut usb: Vec<(Speed, Box<dyn UsbDevice>)> = Vec::new();
     for (n, disk) in config.disks.iter().enumerate() {
         let dev = DISK_DEV + n as u8;
+        if standard && disk.read_only {
+            let drive = UsbCdrom::new(Cdrom::open(&disk.path)?);
+            usb.push((Speed::High, Box::new(drive)));
+            continue;
+        }
         let image = open_disk(&disk.path, disk.read_only)?;
+        if standard {
+            let (memory, bar) = pcie::memory_bar();
+            let (f, disk) = nvme(mem.shared(), bar, sink.clone(), image, &format!("CBVD{n}"));
+            root.add_function(dev, f);
+            root.add_memory(memory, nvme::MMIO_SIZE as u64, Box::new(disk));
+            continue;
+        }
         let (bars, io, memory) = bars();
         let (f, irq) = virtio::blk_pci_function(bars, pin(dev), Some(sink.clone()));
         root.add_function(dev, f);
@@ -430,39 +517,77 @@ fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<(PcieRoot, Option<
         root.add_io(io, io_size, Box::new(blk));
     }
 
-    let Some(size) = config.screen else {
-        return Ok((root, None));
-    };
-    let (memory, mmio) = pcie::memory_bar();
-    // The card is the virtio side of the PC's, without its VGA.
-    let mut f = PciFunction::new(0x1AF4, 0x1050, 1, 0x03_80_00, 0);
-    let irq = virtio::upgrade_vga(&mut f, mmio, pin(GPU_DEV), Some(sink.clone()));
-    let gpu = VirtioGpu::new(mem.shared(), irq, size);
-    let mut screen = ArmScreen {
-        gpu: gpu.handle(Arc::default()),
-        tablet: TabletHandle::default(),
-        keyboard: KeyboardHandle::default(),
-        usb: None,
-    };
-    root.add_function(GPU_DEV, f);
-    root.add_memory(memory, mmio_size, Box::new(gpu));
+    if let Some(a) = &config.audio {
+        let (memory, bar) = pcie::memory_bar();
+        let (f, card) = hda::hda(
+            mem.shared(),
+            AUDIO_DEV,
+            bar,
+            sink.clone(),
+            Box::new(|level| set_spi(SPI_BASE + AUDIO_SPI, level)),
+            a.pipes.clone(),
+            a.microphone,
+        );
+        root.add_function(AUDIO_DEV, f);
+        root.add_memory(memory, hda::MMIO_SIZE, Box::new(card));
+    }
 
-    let (memory, mmio) = pcie::memory_bar();
-    let devices: Vec<Box<dyn UsbDevice>> = vec![
-        Box::new(Keyboard::new(screen.keyboard.clone())),
-        Box::new(Tablet::new(screen.tablet.clone())),
-    ];
-    let (f, registers, handle) = xhci::xhci(mem.shared(), mmio, sink, devices);
-    screen.usb = Some(handle);
-    root.add_function(USB_DEV, f);
-    root.add_memory(memory, xhci::MMIO_SIZE as u64, Box::new(registers));
-    Ok((root, Some(screen)))
+    let mut screen = None;
+    if let Some(size) = config.screen {
+        let gpu = ramfb.is_none().then(|| {
+            let (memory, mmio) = pcie::memory_bar();
+            // The card is the virtio side of the PC's, without its VGA.
+            let mut f = PciFunction::new(0x1AF4, 0x1050, 1, 0x03_80_00, 0);
+            let irq = virtio::upgrade_vga(&mut f, mmio, pin(GPU_DEV), Some(sink.clone()));
+            let gpu = VirtioGpu::new(mem.shared(), irq, size);
+            let handle = gpu.handle(Arc::default());
+            root.add_function(GPU_DEV, f);
+            root.add_memory(memory, mmio_size, Box::new(gpu));
+            handle
+        });
+        let s = screen.insert(ArmScreen {
+            gpu,
+            ramfb,
+            tablet: TabletHandle::default(),
+            keyboard: KeyboardHandle::default(),
+            usb: None,
+        });
+        let keyboard = Keyboard::new(s.keyboard.clone());
+        usb.push((Speed::Full, Box::new(keyboard)));
+        usb.push((Speed::Full, Box::new(Tablet::new(s.tablet.clone()))));
+    }
+    let usb_network = config.nat.filter(|_| standard).map(|mac| {
+        let (send, from_guest, nat) = network(mac);
+        let card = UsbNet::new(mac, send);
+        let handle = card.handle();
+        usb.push((Speed::High, Box::new(card)));
+        (handle, from_guest, nat)
+    });
+    if !usb.is_empty() {
+        let (memory, bar) = pcie::memory_bar();
+        let (f, registers, handle) = xhci::xhci(mem.shared(), bar, sink, usb);
+        root.add_function(USB_DEV, f);
+        root.add_memory(memory, xhci::MMIO_SIZE as u64, Box::new(registers));
+        if let Some(s) = &mut screen {
+            s.usb = Some(handle.clone());
+        }
+        if let Some((card, from_guest, nat)) = usb_network {
+            let deliver = move |f: &[u8]| {
+                let there = card.deliver(f);
+                handle.poll();
+                there
+            };
+            nat::spawn(nat, from_guest, Box::new(deliver))?;
+        }
+    }
+    Ok((root, screen))
 }
 
 /// The screen, the keyboard and the pointer, from any thread.
 #[derive(Clone)]
 pub struct ArmScreen {
-    gpu: GpuHandle,
+    gpu: Option<GpuHandle>,
+    ramfb: Option<RamFb>,
     tablet: TabletHandle,
     keyboard: KeyboardHandle,
     usb: Option<XhciHandle>,
@@ -472,7 +597,11 @@ impl ArmScreen {
     /// Draws the screen as RGB; returns its width and height, or None while
     /// the guest shows nothing.
     pub fn render(&self, rgb: &mut Vec<u8>) -> Option<(usize, usize)> {
-        self.gpu.render(rgb).map(|mode| (mode.width, mode.height))
+        if let Some(ramfb) = &self.ramfb {
+            return ramfb.render(rgb);
+        }
+        let mode = self.gpu.as_ref()?.render(rgb)?;
+        Some((mode.width, mode.height))
     }
 
     /// PC scan codes, set 1.
@@ -526,6 +655,11 @@ impl ArmBus for Bus<'_> {
                     fw_cfg.mmio_read(addr - FW_CFG_BASE, data);
                 }
             }
+            TPM_BASE..TPM_END => {
+                if let Some(tpm) = &self.0.tpm {
+                    tpm.lock().unwrap().mmio_read(addr - TPM_BASE, data);
+                }
+            }
             PCI_MEMORY_BASE..PCI_IO_BASE => pci.memory_read(addr, data),
             PCI_IO_BASE..PCI_IO_END => pci.io_read((addr - PCI_IO_BASE) as u16, data),
             PCI_ECAM_BASE..PCI_ECAM_END => pci.config_read(addr - PCI_ECAM_BASE, data),
@@ -553,6 +687,11 @@ impl ArmBus for Bus<'_> {
                 if let Some(fw_cfg) = &self.0.fw_cfg {
                     let mut fw_cfg = fw_cfg.lock().unwrap();
                     fw_cfg.mmio_write(addr - FW_CFG_BASE, data);
+                }
+            }
+            TPM_BASE..TPM_END => {
+                if let Some(tpm) = &self.0.tpm {
+                    tpm.lock().unwrap().mmio_write(addr - TPM_BASE, data);
                 }
             }
             PCI_MEMORY_BASE..PCI_IO_BASE => pci.memory_write(addr, data),
@@ -672,8 +811,14 @@ fn load_uefi(vm: &mut ArmVm, code: &[u8], vars: &Path) -> Result<NorFlash> {
     Ok(NorFlash::new(pages, Box::new(show), Some(file)))
 }
 
-/// Tells the firmware which disks to try, and in what order.
-fn fw_cfg(config: &ArmConfig) -> Option<FwCfgMmio> {
+/// Tells the firmware which disks to try, in what order, and gives it the
+/// ACPI tables.
+fn fw_cfg(
+    config: &ArmConfig,
+    mem: &ArmMemory,
+    gicr_size: u64,
+    ramfb: Option<RamFb>,
+) -> Option<FwCfgMmio> {
     let ArmBoot::Uefi { order, .. } = &config.boot else {
         return None;
     };
@@ -681,11 +826,24 @@ fn fw_cfg(config: &ArmConfig) -> Option<FwCfgMmio> {
     // Open Firmware paths, as QEMU writes them.
     let mut list: String = order
         .iter()
-        .map(|n| format!("/pci@i0cf8/scsi@{:x}/disk@0,0\n", DISK_DEV as usize + n))
+        .map(|&n| {
+            let dev = DISK_DEV as usize + n;
+            match config.devices {
+                ArmDevices::Virtio => format!("/pci@i0cf8/scsi@{dev:x}/disk@0,0\n"),
+                // The CD drive is in the first port.
+                ArmDevices::Standard if config.disks[n].read_only => {
+                    format!("/pci@i0cf8/usb@{USB_DEV:x}/storage@1/channel@0/disk@0,0\n")
+                }
+                ArmDevices::Standard => {
+                    format!("/pci@i0cf8/pci1b36,0010@{dev:x}/namespace@1,0\n")
+                }
+            }
+        })
         .collect();
     list.push('\0');
     f.add_file("bootorder", list.into_bytes());
-    Some(FwCfgMmio(f))
+    acpi::install(&mut f, config, gicr_size);
+    Some(FwCfgMmio::new(f, mem.shared(), ramfb))
 }
 
 /// The load offset and the memory size (larger than the file) of a kernel.
@@ -839,6 +997,14 @@ fn device_tree(config: &ArmConfig, initrd: Option<(u64, u64)>, gicr_size: u64) -
     t.end();
 
     if matches!(config.boot, ArmBoot::Uefi { .. }) {
+        if config.tpm.is_some() {
+            // The name of another interface, the only one the firmware looks
+            // for: then it asks the TPM which one it has.
+            t.begin(&format!("tpm@{TPM_BASE:x}"));
+            t.strs("compatible", &["tcg,tpm-tis-mmio"]);
+            t.u64s("reg", &[TPM_BASE, tpm::SIZE]);
+            t.end();
+        }
         t.begin(&format!("fw-cfg@{FW_CFG_BASE:x}"));
         t.strs("compatible", &["qemu,fw-cfg-mmio"]);
         t.u64s("reg", &[FW_CFG_BASE, fwcfg::SIZE]);

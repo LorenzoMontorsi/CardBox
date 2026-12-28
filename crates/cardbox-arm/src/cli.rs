@@ -4,10 +4,11 @@ use crate::boot::{BootConfig, DEFAULT_CMDLINE};
 use crate::terminal::{ESCAPE, RawMode};
 use anyhow::{Context, Result, bail};
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{DiskAttachment, NetAttachment, Resolution, VmConfig, VmManager};
+use cardbox_core::{DiskAttachment, Firmware, NetAttachment, Resolution, VmConfig, VmManager};
 use cardbox_vmm::machine_arm::viewer::{ArmScreens, ArmViewer};
 use cardbox_vmm::machine_arm::{
-    ArmBoot, ArmConfig, ArmDisk, ArmMachine, ArmSerialInput, ArmStop, ArmStopHandle, MAX_CPUS,
+    ArmAudio, ArmBoot, ArmConfig, ArmDevices, ArmDisk, ArmMachine, ArmSerialInput, ArmStop,
+    ArmStopHandle, MAX_CPUS,
 };
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 
 /// Asks the process that runs a machine to power it off.
 const STOP_REQUEST: &str = ".arm-stop";
+/// The kind of system of the machines created with --windows.
+const WINDOWS: &str = "Windows ARM64";
 const POLL: Duration = Duration::from_millis(200);
 
 #[derive(Parser)]
@@ -54,6 +57,10 @@ enum Command {
         /// ISO image to insert, as with the cdrom command.
         #[arg(long)]
         iso: Option<PathBuf>,
+        /// The machine is for Windows: its disks and its screen are of kinds
+        /// that Windows has drivers for, and it has Secure Boot and a TPM.
+        #[arg(long, conflicts_with = "kernel")]
+        windows: bool,
         /// Folder with other UEFI firmware than the included one:
         /// AAVMF_CODE.fd and AAVMF_VARS.fd, as in Debian's package
         /// qemu-efi-aarch64. They are copied.
@@ -132,13 +139,18 @@ pub fn run() -> Result<()> {
             cpus,
             disk_size,
             iso,
+            windows,
             firmware,
             kernel,
             initrd,
             cmdline,
         } => {
             let mut vm = VmConfig::new(name);
-            vm.os_type = "Linux ARM64".into();
+            let os = if windows { WINDOWS } else { "Linux ARM64" };
+            vm.os_type = os.into();
+            vm.tpm = windows;
+            vm.secure_boot = windows;
+            vm.firmware = Firmware::Uefi;
             vm.memory_mb = memory;
             vm.cpus = cpus as u32;
             vm.cdrom = iso.as_deref().map(find_iso).transpose()?;
@@ -150,7 +162,7 @@ pub fn run() -> Result<()> {
                     boot.cmdline = cmdline;
                     boot.install(&dir, &kernel, initrd.as_deref())?;
                 } else {
-                    boot.install_uefi(&dir, firmware.as_deref())?;
+                    boot.install_uefi(&dir, firmware.as_deref(), windows)?;
                 }
                 boot.save(&dir)?;
                 if let Some(mb) = disk_size {
@@ -266,12 +278,24 @@ fn arm_config(m: &VmManager, vm: &VmConfig, boot: &BootConfig) -> Result<ArmConf
         .network
         .iter()
         .find(|n| n.enabled && n.attachment == NetAttachment::Nat);
+    let devices = if vm.os_type == WINDOWS {
+        ArmDevices::Standard
+    } else {
+        ArmDevices::Virtio
+    };
     Ok(ArmConfig {
+        devices,
         ram_mb: vm.memory_mb,
         cpus: vm.cpus.try_into().context("too many processors")?,
         boot: boot.load_images(&m.vm_dir(&vm.name), (0..disks.len()).collect())?,
         disks,
         nat: card.and_then(|n| n.mac_bytes()),
+        tpm: vm.tpm.then(|| m.tpm_path(&vm.name)),
+        audio: vm.audio.then(|| ArmAudio {
+            pipes: crate::host_audio::start(),
+            microphone: vm.audio_input,
+        }),
+        local_clock: vm.local_clock(),
         screen: Some(vm.display.resolution.unwrap_or(Resolution::DEFAULT)),
     })
 }

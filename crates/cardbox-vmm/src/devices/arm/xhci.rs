@@ -27,7 +27,13 @@ const MAX_SLOTS: usize = 16;
 /// Ports 1 to 4 are USB 2, where the devices are; 5 to 8 are USB 3, empty.
 const USB2_PORTS: usize = 4;
 const ALL_PORTS: usize = 8;
-const FULL_SPEED: u32 = 1;
+
+/// How a device is connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    Full = 1,
+    High = 3,
+}
 
 // USBCMD
 const RUN: u32 = 1;
@@ -43,6 +49,7 @@ const ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
 const LINK: u32 = 0xF << 5;
 const LINK_SUSPENDED: u32 = 3 << 5;
+const LINK_DETECT: u32 = 5 << 5;
 const LINK_POLLING: u32 = 7 << 5;
 const LINK_RESUME: u32 = 15 << 5;
 const POWER: u32 = 1 << 9;
@@ -186,6 +193,7 @@ struct Slot {
 struct Port {
     status: u32,
     device: Option<Box<dyn UsbDevice>>,
+    speed: Speed,
 }
 
 #[derive(Default)]
@@ -266,10 +274,13 @@ impl Xhci {
         };
         self.slots = (0..=MAX_SLOTS).map(|_| Slot::default()).collect();
         for port in &mut self.ports {
-            port.status = POWER;
+            // An empty port waits for a device; Windows resets the controller
+            // forever if its link looks active.
+            port.status = POWER | LINK_DETECT;
             if let Some(device) = &mut port.device {
                 device.reset();
-                port.status |= CONNECTED | CONNECT_CHANGE | LINK_POLLING | FULL_SPEED << 10;
+                port.status = POWER | CONNECTED | CONNECT_CHANGE | LINK_POLLING;
+                port.status |= (port.speed as u32) << 10;
             }
         }
     }
@@ -556,7 +567,10 @@ impl Xhci {
                 break;
             };
             let left = trb.length().saturating_sub(e.moved) as u32;
-            e.total = e.total.wrapping_add(e.moved as u32);
+            // The setup packet does not count as data.
+            if trb.kind() != SETUP {
+                e.total = e.total.wrapping_add(e.moved as u32);
+            }
             if code == STALL {
                 e.state = EP_HALTED;
             } else {
@@ -573,6 +587,7 @@ impl Xhci {
             let result = if e.short { SHORT_PACKET } else { SUCCESS };
             if !trb.has(CHAIN) {
                 e.short = false;
+                e.total = 0;
             }
             self.slots[slot].endpoints[ep] = e;
             if is_event {
@@ -749,6 +764,12 @@ impl Xhci {
         if e.state == RUNNING {
             self.run_endpoint(slot, target);
         }
+        // What a device was told may be what its other endpoints waited for.
+        for ep in (2..32).filter(|&ep| ep != target) {
+            if self.slots[slot].endpoints[ep].state == RUNNING {
+                self.run_endpoint(slot, ep);
+            }
+        }
     }
 
     fn read_register(&self, offset: u64) -> u32 {
@@ -908,7 +929,7 @@ pub fn xhci(
     mem: Arc<GuestMemory>,
     bar: BarSink,
     sink: ApicSink,
-    devices: Vec<Box<dyn UsbDevice>>,
+    devices: Vec<(Speed, Box<dyn UsbDevice>)>,
 ) -> (PciFunction, XhciMmio, XhciHandle) {
     assert!(devices.len() <= USB2_PORTS);
     // The identifiers of QEMU's controller, and the class of all xHCI ones.
@@ -941,9 +962,13 @@ pub fn xhci(
         imod: 0,
         events: EventRing::default(),
         ports: (0..ALL_PORTS)
-            .map(|_| Port {
-                status: 0,
-                device: devices.next(),
+            .map(|_| {
+                let (speed, device) = devices.next().unzip();
+                Port {
+                    status: 0,
+                    device,
+                    speed: speed.unwrap_or(Speed::Full),
+                }
             })
             .collect(),
         slots: Vec::new(),
@@ -1061,7 +1086,7 @@ mod tests {
             mem.clone(),
             Arc::new(|_| {}),
             interrupts.clone(),
-            vec![Box::new(Keyboard::new(keys.clone()))],
+            vec![(Speed::Full, Box::new(Keyboard::new(keys.clone())))],
         );
         // Enable MSI-X through the configuration space.
         let mut bus = PciBus::new(vec![(0, 0, f)], Arc::default());
@@ -1097,7 +1122,7 @@ mod tests {
         assert_eq!(g.event().unwrap().0, PORT_EVENT);
         let status = g.read(PORTS);
         assert_eq!(status & (ENABLED | CONNECT_CHANGE), ENABLED);
-        assert_eq!(g.read(PORTS + 16) & CONNECTED, 0);
+        assert_eq!(g.read(PORTS + 16) & (CONNECTED | LINK), LINK_DETECT);
 
         // Slot, address, configuration of endpoint 1 IN (index 3).
         assert_eq!(g.command(0, 9 << 10), (SUCCESS, 1));
@@ -1122,10 +1147,19 @@ mod tests {
         assert_eq!(g.event(), Some((TRANSFER_EVENT, SHORT_PACKET, 46, 1)));
         assert_eq!(g.event(), Some((TRANSFER_EVENT, SUCCESS, 0, 1)));
         assert_eq!(read32(&g.mem, BUFFER), 0x0110_0112);
+        // The same as Windows asks: the length comes in an event of its own,
+        // without the setup packet.
+        g.trb(CONTROL + 48, setup, 8, SETUP << 10 | IMMEDIATE | 3 << 16);
+        g.trb(CONTROL + 64, BUFFER, 64, DATA << 10 | 1 << 16 | CHAIN);
+        g.trb(CONTROL + 80, 0x1234, 0, EVENT_DATA << 10 | ON_COMPLETION);
+        g.trb(CONTROL + 96, 0, 0, STATUS << 10);
+        g.write(DOORBELLS + 4, 1);
+        assert_eq!(g.event(), Some((TRANSFER_EVENT, SHORT_PACKET, 18, 1)));
+        assert_eq!(g.event(), None);
         // SET_CONFIGURATION, then a request nobody knows.
         let setup = u64::from_le_bytes([0, 9, 1, 0, 0, 0, 0, 0]);
-        g.trb(CONTROL + 48, setup, 8, SETUP << 10 | IMMEDIATE);
-        g.trb(CONTROL + 64, 0, 0, STATUS << 10 | ON_COMPLETION | 1 << 16);
+        g.trb(CONTROL + 112, setup, 8, SETUP << 10 | IMMEDIATE);
+        g.trb(CONTROL + 128, 0, 0, STATUS << 10 | ON_COMPLETION | 1 << 16);
         g.write(DOORBELLS + 4, 1);
         assert_eq!(g.event(), Some((TRANSFER_EVENT, SUCCESS, 0, 1)));
 
@@ -1145,8 +1179,8 @@ mod tests {
 
         // A stall halts the endpoint until it is reset.
         let setup = u64::from_le_bytes([0xC0, 0x77, 0, 0, 0, 0, 0, 0]);
-        g.trb(CONTROL + 80, setup, 8, SETUP << 10 | IMMEDIATE);
-        g.trb(CONTROL + 96, 0, 0, STATUS << 10 | ON_COMPLETION | 1 << 16);
+        g.trb(CONTROL + 144, setup, 8, SETUP << 10 | IMMEDIATE);
+        g.trb(CONTROL + 160, 0, 0, STATUS << 10 | ON_COMPLETION | 1 << 16);
         g.write(DOORBELLS + 4, 1);
         assert_eq!(g.event(), Some((TRANSFER_EVENT, STALL, 0, 1)));
         assert_eq!(read32(&g.mem, DEVICE + 32) & 7, EP_HALTED);

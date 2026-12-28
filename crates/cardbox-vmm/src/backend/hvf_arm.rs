@@ -12,8 +12,11 @@
 //! The framework allows one VM per process, and a vCPU can only be used by the
 //! thread that created it (hence [`ArmVcpu`] is not `Send`).
 
+mod access;
+
 use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
+use access::{Access, Translation};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
@@ -43,6 +46,13 @@ const HV_EXIT_REASON_VTIMER_ACTIVATED: u32 = 2;
 const HV_REG_PC: u32 = 31;
 const HV_REG_CPSR: u32 = 34;
 const HV_SYS_REG_MPIDR_EL1: u16 = 0xC005;
+const HV_SYS_REG_ID_AA64DFR0_EL1: u16 = 0xC028;
+const HV_SYS_REG_SCTLR_EL1: u16 = 0xC080;
+const HV_SYS_REG_TTBR0_EL1: u16 = 0xC100;
+const HV_SYS_REG_TTBR1_EL1: u16 = 0xC101;
+const HV_SYS_REG_TCR_EL1: u16 = 0xC102;
+const HV_SYS_REG_SP_EL0: u16 = 0xC208;
+const HV_SYS_REG_SP_EL1: u16 = 0xE208;
 
 /// `hv_vcpu_exit_t`, with the nested `hv_vcpu_exit_exception_t`.
 #[repr(C)]
@@ -75,7 +85,11 @@ unsafe extern "C" {
     fn hv_vcpus_exit(vcpus: *const HvVcpu, count: u32) -> HvReturn;
     fn hv_vcpu_get_reg(vcpu: HvVcpu, reg: u32, value: *mut u64) -> HvReturn;
     fn hv_vcpu_set_reg(vcpu: HvVcpu, reg: u32, value: u64) -> HvReturn;
+    fn hv_vcpu_get_sys_reg(vcpu: HvVcpu, reg: u16, value: *mut u64) -> HvReturn;
     fn hv_vcpu_set_sys_reg(vcpu: HvVcpu, reg: u16, value: u64) -> HvReturn;
+    fn hv_vcpu_get_simd_fp_reg(vcpu: HvVcpu, reg: u32, value: *mut [u8; 16]) -> HvReturn;
+    /// Its last argument is in a SIMD register: see `set_simd`.
+    fn hv_vcpu_set_simd_fp_reg();
     fn hv_vcpu_set_vtimer_offset(vcpu: HvVcpu, offset: u64) -> HvReturn;
 }
 
@@ -496,12 +510,27 @@ impl ArmVm {
                 vcpu: Mutex::new(Some(id)),
                 requested: AtomicBool::new(false),
             }),
-            _vm: PhantomData,
+            vm: self,
+            _owner: PhantomData,
         };
         // Bit 31 is RES1.
         // SAFETY: called by the owning thread.
         check("hv_vcpu_set_sys_reg(MPIDR_EL1)", unsafe {
             hv_vcpu_set_sys_reg(id, HV_SYS_REG_MPIDR_EL1, 1 << 31 | index as u64)
+        })?;
+        // Performance counters, version 3. With a GIC the framework emulates
+        // them, but only for a processor that says it has them; otherwise
+        // they are undefined instructions, and Windows cannot do without.
+        const PMU_VERSION: u64 = 0xF << 8;
+        let mut features = 0;
+        // SAFETY: called by the owning thread, valid out pointer.
+        check("hv_vcpu_get_sys_reg(ID_AA64DFR0_EL1)", unsafe {
+            hv_vcpu_get_sys_reg(id, HV_SYS_REG_ID_AA64DFR0_EL1, &mut features)
+        })?;
+        features = features & !PMU_VERSION | 1 << 8;
+        // SAFETY: as above.
+        check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1)", unsafe {
+            hv_vcpu_set_sys_reg(id, HV_SYS_REG_ID_AA64DFR0_EL1, features)
         })?;
         Ok(vcpu)
     }
@@ -581,7 +610,8 @@ pub struct ArmVcpu<'vm> {
     /// type `!Send`, as the framework requires.
     exit: *const HvVcpuExit,
     kick: Arc<KickState>,
-    _vm: PhantomData<&'vm ArmVm>,
+    vm: &'vm ArmVm,
+    _owner: PhantomData<*const ()>,
 }
 
 impl ArmVcpu<'_> {
@@ -702,7 +732,9 @@ impl ArmVcpu<'_> {
             }
             EC_DATA_ABORT_LOWER => {
                 let Some(access) = DataAbort::decode(ex.syndrome) else {
-                    return Err(self.unhandled("data abort without syndrome", ex));
+                    self.undescribed_access(ex, bus)?;
+                    self.skip_instruction()?;
+                    return Ok(None);
                 };
                 let addr = ex.physical_address;
                 if access.write {
@@ -717,6 +749,119 @@ impl ArmVcpu<'_> {
             }
             _ => Err(self.unhandled("unhandled exception", ex)),
         }
+    }
+
+    /// A device access that only the instruction tells about.
+    fn undescribed_access(&mut self, ex: &HvException, bus: &mut dyn ArmBus) -> Result<()> {
+        let tables = Translation {
+            enabled: self.sys_reg(HV_SYS_REG_SCTLR_EL1)? & 1 != 0,
+            tcr: self.sys_reg(HV_SYS_REG_TCR_EL1)?,
+            tables: [
+                self.sys_reg(HV_SYS_REG_TTBR0_EL1)?,
+                self.sys_reg(HV_SYS_REG_TTBR1_EL1)?,
+            ],
+        };
+        let mem = &self.vm.mem;
+        let mut instruction = [0; 4];
+        let access = tables
+            .walk(mem, self.pc()?)
+            .filter(|&at| mem.read(at, &mut instruction))
+            .and_then(|_| Access::decode(u32::from_le_bytes(instruction)));
+        let Some(access) = access else {
+            let i = u32::from_le_bytes(instruction);
+            return Err(self.unhandled(&format!("device access by instruction {i:#010x}"), ex));
+        };
+        let mut addr = ex.physical_address;
+        for reg in access.registers.into_iter().flatten() {
+            // Devices see 8 bytes at most at once.
+            let mut value = [0; 16];
+            if access.write {
+                value = if access.simd {
+                    self.simd(reg)?
+                } else {
+                    (self.x(reg)? as u128).to_le_bytes()
+                };
+            }
+            for part in value[..access.size as usize].chunks_mut(8) {
+                let n = part.len();
+                if access.write {
+                    let mut v = [0; 8];
+                    v[..n].copy_from_slice(part);
+                    bus.mmio_write(addr, n as u8, u64::from_le_bytes(v));
+                } else {
+                    let v = bus.mmio_read(addr, n as u8);
+                    part.copy_from_slice(&v.to_le_bytes()[..n]);
+                }
+                addr += n as u64;
+            }
+            if !access.write {
+                if access.simd {
+                    self.set_simd(reg, value)?;
+                } else {
+                    let v = u128::from_le_bytes(value) as u64;
+                    self.set_x(reg, access.extend(v))?;
+                }
+            }
+        }
+        if let Some(w) = access.writeback {
+            let stack = if self.reg(HV_REG_CPSR)? & 1 != 0 {
+                HV_SYS_REG_SP_EL1
+            } else {
+                HV_SYS_REG_SP_EL0
+            };
+            if w.base == 31 {
+                let v = self.sys_reg(stack)?.wrapping_add_signed(w.offset);
+                self.set_sys_reg(stack, v)?;
+            } else {
+                let v = self.x(w.base)?.wrapping_add_signed(w.offset);
+                self.set_x(w.base, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sys_reg(&self, reg: u16) -> Result<u64> {
+        let mut v = 0;
+        // SAFETY: called by the owning thread, valid out pointer.
+        check("hv_vcpu_get_sys_reg", unsafe {
+            hv_vcpu_get_sys_reg(self.id, reg, &mut v)
+        })?;
+        Ok(v)
+    }
+
+    fn set_sys_reg(&mut self, reg: u16, value: u64) -> Result<()> {
+        // SAFETY: called by the owning thread.
+        check("hv_vcpu_set_sys_reg", unsafe {
+            hv_vcpu_set_sys_reg(self.id, reg, value)
+        })
+    }
+
+    fn simd(&self, reg: u8) -> Result<[u8; 16]> {
+        #[repr(align(16))]
+        struct Aligned([u8; 16]);
+        let mut v = Aligned([0; 16]);
+        // SAFETY: called by the owning thread, valid and aligned out pointer.
+        check("hv_vcpu_get_simd_fp_reg", unsafe {
+            hv_vcpu_get_simd_fp_reg(self.id, reg as u32, &mut v.0)
+        })?;
+        Ok(v.0)
+    }
+
+    fn set_simd(&mut self, reg: u8, value: [u8; 16]) -> Result<()> {
+        let r: u64;
+        // SAFETY: called by the owning thread, with the C calling convention;
+        // Rust has no stable way to declare a function that takes a vector.
+        unsafe {
+            std::arch::asm!(
+                "blr {f}",
+                f = in(reg) hv_vcpu_set_simd_fp_reg as *const () as usize,
+                inlateout("x0") self.id => r,
+                in("x1") reg as u64,
+                in("v0") std::mem::transmute::<[u8; 16], std::arch::aarch64::uint8x16_t>(value),
+                clobber_abi("C"),
+            );
+        }
+        check("hv_vcpu_set_simd_fp_reg", r as HvReturn)
     }
 
     fn unhandled(&self, what: &str, ex: &HvException) -> VmmError {

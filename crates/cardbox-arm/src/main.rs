@@ -6,6 +6,10 @@
 mod boot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cli;
+/// The same as in the x86 front end.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "../../cardbox-gui/src/host_audio.rs"]
+mod host_audio;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod terminal;
 

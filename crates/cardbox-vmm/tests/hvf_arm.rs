@@ -281,3 +281,58 @@ fn kicks_during_interrupts_and_device_accesses() {
     cpu.set_counter_origin(host_counter()).unwrap();
     assert_eq!(lost_kicks(&mut cpu), 0);
 }
+
+/// Bytes that a device keeps.
+struct Bytes([u8; 256]);
+
+impl ArmBus for Bytes {
+    fn mmio_read(&mut self, addr: u64, size: u8) -> u64 {
+        let mut b = [0; 8];
+        let at = (addr - UART) as usize;
+        b[..size as usize].copy_from_slice(&self.0[at..at + size as usize]);
+        u64::from_le_bytes(b)
+    }
+
+    fn mmio_write(&mut self, addr: u64, size: u8, value: u64) {
+        let at = (addr - UART) as usize;
+        self.0[at..at + size as usize].copy_from_slice(&value.to_le_bytes()[..size as usize]);
+    }
+}
+
+/// Accesses the processor does not describe: pairs, vectors, writeback.
+#[test]
+fn undescribed_device_accesses() {
+    let code = guest!(
+        cardbox_test_pairs,
+        "mov x10, #(3 << 20)",
+        "msr cpacr_el1, x10",
+        "isb",
+        "ldp x1, x2, [x0], #16",
+        "stp w1, w2, [x0, #48]!",
+        "ldr q0, [x0, #-64]",
+        "add v0.16b, v0.16b, v0.16b",
+        "str q0, [x0, #64]",
+        "ldrsb w3, [x0, #-16]!",
+        "mov sp, x0",
+        "ldr x4, [sp], #-8",
+        "mov x5, sp",
+        "hvc #0",
+    );
+    let Some((vm, _guard)) = vm(code) else {
+        return;
+    };
+    let mut bus = Bytes(std::array::from_fn(|n| n as u8));
+    bus.0[48] = 0x80;
+    let mut cpu = vm.create_vcpu(0).unwrap();
+    cpu.set_boot_state(RAM, UART).unwrap();
+    let r = cpu.run(&mut bus).unwrap();
+    assert!(matches!(r, ArmExit::Hypercall { .. }), "{r:?}");
+    let word = |at: u64| u64::from_le_bytes(std::array::from_fn(|n| at as u8 + n as u8));
+    assert_eq!((cpu.x(1).unwrap(), cpu.x(2).unwrap()), (word(0), word(8)));
+    assert_eq!(bus.0[64..72], [0, 1, 2, 3, 8, 9, 10, 11]);
+    let doubled: [u8; 16] = std::array::from_fn(|n| 2 * n as u8);
+    assert_eq!(bus.0[128..144], doubled);
+    assert_eq!(cpu.x(3).unwrap(), 0xFFFF_FF80);
+    assert_eq!(cpu.x(4).unwrap(), word(48) & !0xFF | 0x80);
+    assert_eq!(cpu.x(5).unwrap(), UART + 48 - 8);
+}
