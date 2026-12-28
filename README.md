@@ -30,7 +30,7 @@ Windows, Linux and other systems in a window on your computer.
 - **Unsigned by design / Non firmato per scelta** — no paid certificate. On Windows, SmartScreen may warn: *More info → Run anyway* / *Ulteriori informazioni → Esegui comunque*.
 - **Linux `/dev/kvm`** — for hardware acceleration: `sudo usermod -aG kvm "$USER"`, then log back in / poi rifai il login.
 - **Mac with Apple Silicon (M1, M2, …) / Mac con CPU Apple Silicon** — use [**CardBoxARM**](https://github.com/LorenzoMontorsi/CardBoxARM), which already has its own [release](https://github.com/LorenzoMontorsi/CardBoxARM/releases/latest) / usa [**CardBoxARM**](https://github.com/LorenzoMontorsi/CardBoxARM), che ha già la sua [release](https://github.com/LorenzoMontorsi/CardBoxARM/releases/latest).
-- **Mac with Intel CPU / Mac con CPU Intel** — coming in a later release / in arrivo in una release successiva.
+- **Mac with Intel CPU / Mac con CPU Intel** — download `CardBox-0.1.0-macOS-x86_64.dmg` from the [**macOS Intel release**](https://github.com/LorenzoMontorsi/CardBox/releases/tag/macos-intel-v0.1.0) / scarica `CardBox-0.1.0-macOS-x86_64.dmg` dalla [**release macOS Intel**](https://github.com/LorenzoMontorsi/CardBox/releases/tag/macos-intel-v0.1.0).
 
 ---
 
@@ -101,7 +101,7 @@ After the Guest Additions Setup: on Windows under drive `Z:`, on Linux under `/m
 |---|---|:---:|
 | Windows 64-bit | WHP | ✅ |
 | Linux 64-bit | KVM | ✅ |
-| Mac with Intel CPU | Hypervisor.framework (experimental) | 🚧 |
+| Mac with Intel CPU | Hypervisor.framework (experimental) | ✅ |
 | Mac with Apple Silicon | see [CardBoxARM](https://github.com/LorenzoMontorsi/CardBoxARM) | ✅ |
 | 32-bit systems | interpreter | 🚧 |
 
@@ -226,7 +226,7 @@ Dopo il Setup delle Guest Additions, in Windows nell'unità `Z:`, in Linux in `/
 |---|---|:---:|
 | Windows a 64 bit | WHP | ✅ |
 | Linux a 64 bit | KVM | ✅ |
-| Mac con CPU Intel | Hypervisor.framework (sperimentale) | 🚧 |
+| Mac con CPU Intel | Hypervisor.framework (sperimentale) | ✅ |
 | Mac con Apple Silicon | vedi [CardBoxARM](https://github.com/LorenzoMontorsi/CardBoxARM) | ✅ |
 | Sistemi a 32 bit | interprete | 🚧 |
 
