@@ -11,19 +11,22 @@
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use cardbox_vmm::machine_arm::{ArmConfig, ArmDisk, ArmMachine, ArmStop};
+    use cardbox_vmm::machine_arm::{ArmBoot, ArmConfig, ArmDisk, ArmMachine, ArmStop};
     use std::io::Read;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: usize| args.get(n).map(String::as_str);
-    let config = ArmConfig {
-        ram_mb: arg(2).unwrap_or("1024").parse()?,
+    let boot = ArmBoot::Linux {
         kernel: std::fs::read(arg(0).ok_or("usage: arm_linux <Image> [initrd] [MB] [cmdline]")?)?,
         initrd: match arg(1) {
             None | Some("-") => None,
             Some(path) => Some(std::fs::read(path)?),
         },
         cmdline: arg(3).unwrap_or("console=ttyAMA0 earlycon").into(),
+    };
+    let config = ArmConfig {
+        ram_mb: arg(2).unwrap_or("1024").parse()?,
+        boot,
         cpus: std::env::var("ARM_CPUS").map_or(Ok(1), |v| v.parse())?,
         disks: std::env::var("ARM_DISKS")
             .iter()

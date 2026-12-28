@@ -6,12 +6,12 @@ use anyhow::{Context, Result, bail};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{DiskAttachment, NetAttachment, VmConfig, VmManager};
 use cardbox_vmm::machine_arm::{
-    ArmConfig, ArmDisk, ArmMachine, ArmSerialInput, ArmStop, ArmStopHandle, MAX_CPUS,
+    ArmBoot, ArmConfig, ArmDisk, ArmMachine, ArmSerialInput, ArmStop, ArmStopHandle, MAX_CPUS,
 };
 use clap::{Parser, Subcommand};
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,8 @@ struct Cli {
 enum Command {
     /// List the machines.
     List,
-    /// Create a machine that boots a Linux kernel.
+    /// Create a machine. It boots from its disks through UEFI, or directly a
+    /// Linux kernel with --kernel.
     Create {
         name: String,
         /// Memory in MB.
@@ -49,15 +50,23 @@ enum Command {
         /// Also create an empty disk of this many MB.
         #[arg(long)]
         disk_size: Option<u64>,
+        /// ISO image to insert, as with the cdrom command.
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Folder with other UEFI firmware than the included one:
+        /// AAVMF_CODE.fd and AAVMF_VARS.fd, as in Debian's package
+        /// qemu-efi-aarch64. They are copied.
+        #[arg(long, env = "CARDBOX_ARM_FIRMWARE", conflicts_with = "kernel")]
+        firmware: Option<PathBuf>,
         /// An uncompressed ARM64 Linux Image; it is copied.
         #[arg(long)]
-        kernel: PathBuf,
-        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long, requires = "kernel")]
         initrd: Option<PathBuf>,
-        #[arg(long, default_value = DEFAULT_CMDLINE)]
+        #[arg(long, requires = "kernel", default_value = DEFAULT_CMDLINE)]
         cmdline: String,
     },
-    /// Change what a machine boots.
+    /// Change the kernel a machine boots (not through UEFI).
     Boot {
         vm: String,
         /// New kernel; without --initrd it has none.
@@ -78,7 +87,13 @@ enum Command {
     },
     /// Run a machine with its serial console on this terminal (Ctrl-] powers
     /// it off).
-    Start { vm: String },
+    Start {
+        vm: String,
+        /// Boot the inserted ISO even if a disk has a system (once: when the
+        /// machine restarts, the disks come first again).
+        #[arg(long)]
+        from_cdrom: bool,
+    },
     /// Power a running machine off at once, as by pulling the plug.
     Stop { vm: String },
     /// Delete a machine and the disks in its folder.
@@ -113,6 +128,8 @@ pub fn run() -> Result<()> {
             memory,
             cpus,
             disk_size,
+            iso,
+            firmware,
             kernel,
             initrd,
             cmdline,
@@ -121,14 +138,17 @@ pub fn run() -> Result<()> {
             vm.os_type = "Linux ARM64".into();
             vm.memory_mb = memory;
             vm.cpus = cpus as u32;
+            vm.cdrom = iso.as_deref().map(find_iso).transpose()?;
             let mut vm = m.create(vm)?;
             let dir = m.vm_dir(&vm.name);
             let filled = (|| {
-                let mut boot = BootConfig {
-                    cmdline,
-                    initrd: false,
-                };
-                boot.install(&dir, &kernel, initrd.as_deref())?;
+                let mut boot = BootConfig::default();
+                if let Some(kernel) = kernel {
+                    boot.cmdline = cmdline;
+                    boot.install(&dir, &kernel, initrd.as_deref())?;
+                } else {
+                    boot.install_uefi(&dir, firmware.as_deref())?;
+                }
                 boot.save(&dir)?;
                 if let Some(mb) = disk_size {
                     let size = mb.checked_mul(1 << 20).context("the disk is too large")?;
@@ -159,6 +179,9 @@ pub fn run() -> Result<()> {
             cmdline,
         } => {
             let (vm, mut boot) = find(&m, &vm)?;
+            if boot.uefi {
+                bail!("'{}' boots through UEFI, from its disks", vm.name);
+            }
             let _lock = m.lock(&vm.name)?;
             let dir = m.vm_dir(&vm.name);
             if let Some(kernel) = kernel {
@@ -172,14 +195,10 @@ pub fn run() -> Result<()> {
         Command::Cdrom { vm, iso, .. } => {
             let (mut vm, _) = find(&m, &vm)?;
             let _lock = m.lock(&vm.name)?;
-            vm.cdrom = iso
-                .map(|p| {
-                    fs::canonicalize(&p).with_context(|| format!("cannot open {}", p.display()))
-                })
-                .transpose()?;
+            vm.cdrom = iso.as_deref().map(find_iso).transpose()?;
             Ok(m.save(&vm)?)
         }
-        Command::Start { vm } => start(&m, &vm),
+        Command::Start { vm, from_cdrom } => start(&m, &vm, from_cdrom),
         Command::Stop { vm } => {
             let (vm, _) = find(&m, &vm)?;
             if !m.is_running(&vm.name) {
@@ -202,6 +221,10 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn find_iso(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))
+}
+
 fn find(m: &VmManager, name: &str) -> Result<(VmConfig, BootConfig)> {
     let vm = m.get(name)?;
     let boot = BootConfig::load(&m.vm_dir(&vm.name))?
@@ -210,7 +233,6 @@ fn find(m: &VmManager, name: &str) -> Result<(VmConfig, BootConfig)> {
 }
 
 fn arm_config(m: &VmManager, vm: &VmConfig, boot: &BootConfig) -> Result<ArmConfig> {
-    let (kernel, initrd) = boot.read_images(&m.vm_dir(&vm.name))?;
     let mut disks: Vec<_> = vm
         .disks
         .iter()
@@ -230,9 +252,7 @@ fn arm_config(m: &VmManager, vm: &VmConfig, boot: &BootConfig) -> Result<ArmConf
     Ok(ArmConfig {
         ram_mb: vm.memory_mb,
         cpus: vm.cpus.try_into().context("too many processors")?,
-        kernel,
-        initrd,
-        cmdline: boot.cmdline.clone(),
+        boot: boot.load_images(&m.vm_dir(&vm.name), (0..disks.len()).collect())?,
         disks,
         nat: card.and_then(|n| n.mac_bytes()),
     })
@@ -241,13 +261,19 @@ fn arm_config(m: &VmManager, vm: &VmConfig, boot: &BootConfig) -> Result<ArmConf
 /// The machine now running; another one takes its place at each reset.
 type Current = Arc<Mutex<Option<(ArmSerialInput, ArmStopHandle)>>>;
 
-fn start(m: &VmManager, name: &str) -> Result<()> {
+fn start(m: &VmManager, name: &str, from_cdrom: bool) -> Result<()> {
     let (vm, boot) = find(m, name)?;
+    if from_cdrom && !(boot.uefi && vm.cdrom.is_some()) {
+        bail!("'{}' has no ISO to boot through UEFI", vm.name);
+    }
     let _lock = m.lock(&vm.name)?;
     let request = m.vm_dir(&vm.name).join(STOP_REQUEST);
     // Left by a request that came too late.
     let _ = fs::remove_file(&request);
-    let config = arm_config(m, &vm, &boot)?;
+    let mut config = arm_config(m, &vm, &boot)?;
+    if from_cdrom && let ArmBoot::Uefi { order, .. } = &mut config.boot {
+        order.rotate_right(1);
+    }
 
     let current: Current = Arc::default();
     let stop = {
@@ -287,7 +313,11 @@ fn start(m: &VmManager, name: &str) -> Result<()> {
             });
         }
         match machine.run() {
-            Ok(ArmStop::Reset) => {}
+            Ok(ArmStop::Reset) => {
+                if let ArmBoot::Uefi { order, .. } = &mut config.boot {
+                    order.sort();
+                }
+            }
             r => break r,
         }
     };

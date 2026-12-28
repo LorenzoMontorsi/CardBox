@@ -89,3 +89,37 @@ fn a_failed_creation_leaves_nothing() {
     );
     assert!(!tmp.path().join("X").exists());
 }
+
+#[test]
+fn uefi_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("vms");
+    let firmware = tmp.path().join("firmware");
+    std::fs::create_dir(&firmware).unwrap();
+    let from = firmware.to_str().unwrap();
+    // With the included firmware.
+    ok(&home, &["create", "Default"]);
+    for name in ["uefi-code.fd", "nvram.fd"] {
+        let copy = std::fs::read(home.join("Default").join(name)).unwrap();
+        assert!(copy.windows(4).take(8192).any(|w| w == b"_FVH"), "{name}");
+    }
+    fails(&home, &["create", "U", "--firmware", from], "AAVMF_CODE.fd");
+    assert!(!home.join("U").exists());
+
+    // A volume of 128 KiB, padded.
+    let mut image = vec![0; 1 << 20];
+    image[32..40].copy_from_slice(&(128u64 << 10).to_le_bytes());
+    image[40..44].copy_from_slice(b"_FVH");
+    image[70_000] = 1;
+    let mut code = vec![0; 4096];
+    code.extend(&image[..(1 << 20) - 4096]);
+    std::fs::write(firmware.join("AAVMF_CODE.fd"), &code).unwrap();
+    std::fs::write(firmware.join("AAVMF_VARS.fd"), &image).unwrap();
+    ok(&home, &["create", "U", "--firmware", from]);
+    for (name, image) in [("uefi-code.fd", &code), ("nvram.fd", &image)] {
+        let copy = std::fs::read(home.join("U").join(name)).unwrap();
+        assert_eq!(copy, image[..128 << 10], "{name}");
+    }
+    fails(&home, &["boot", "U", "--cmdline", "x"], "UEFI");
+    fails(&home, &["start", "U", "--from-cdrom"], "no ISO");
+}

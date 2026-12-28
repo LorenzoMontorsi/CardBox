@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use cardbox_vmm::VmmError;
-use cardbox_vmm::machine_arm::{ArmConfig, ArmMachine, ArmStop};
+use cardbox_vmm::machine_arm::{ArmBoot, ArmConfig, ArmMachine, ArmStop};
 use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -131,19 +131,77 @@ _cardbox_arm_kernel_end:
 "#
 );
 
+// Firmware that programs a word of the variables, checks the status and the
+// contents, prints the first letter that the firmware configuration has, and
+// powers off.
+std::arch::global_asm!(
+    r#"
+    .text
+    .p2align 3
+    .globl _cardbox_arm_firmware_start
+_cardbox_arm_firmware_start:
+    mov x20, #0x09000000
+    mov x1, #0x04000000     // variables
+    ldr w3, [x1, #0x100]    // plain memory: still erased
+    cmn w3, #1
+    b.ne 9f
+    movz w2, #0x40          // program, in both chips
+    movk w2, #0x40, lsl #16
+    str w2, [x1, #0x100]
+    movz w3, #0x5678
+    movk w3, #0x1234, lsl #16
+    str w3, [x1, #0x100]
+    ldr w4, [x1]            // the status: ready
+    movz w5, #0x80
+    movk w5, #0x80, lsl #16
+    cmp w4, w5
+    b.ne 9f
+    movz w2, #0xFF          // back to the contents
+    movk w2, #0xFF, lsl #16
+    str w2, [x1]
+    ldr w4, [x1, #0x100]
+    cmp w4, w3
+    b.ne 9f
+    mov w0, #'V'
+    strb w0, [x20]
+    mov x1, #0x09020000     // firmware configuration: "QEMU"
+    strh wzr, [x1, #8]
+    ldrb w0, [x1]
+    strb w0, [x20]
+    movz x0, #0x0008
+    movk x0, #0x8400, lsl #16 // PSCI SYSTEM_OFF
+    hvc #0
+9:  mov w0, #'!'
+    strb w0, [x20]
+    movz x0, #0x0008
+    movk x0, #0x8400, lsl #16
+    hvc #0
+    b 9b
+    .globl _cardbox_arm_firmware_end
+_cardbox_arm_firmware_end:
+"#
+);
+
+macro_rules! code_between {
+    ($start:ident, $end:ident) => {{
+        unsafe extern "C" {
+            static $start: u8;
+            static $end: u8;
+        }
+        // SAFETY: both labels are in one of the blocks above.
+        unsafe {
+            let (start, end) = (&raw const $start, &raw const $end);
+            std::slice::from_raw_parts(start, end.offset_from(start) as usize).to_vec()
+        }
+    }};
+}
+
 fn kernel() -> Vec<u8> {
-    unsafe extern "C" {
-        static cardbox_arm_kernel_start: u8;
-        static cardbox_arm_kernel_end: u8;
-    }
-    // SAFETY: both labels are in the block above.
-    unsafe {
-        let (start, end) = (
-            &raw const cardbox_arm_kernel_start,
-            &raw const cardbox_arm_kernel_end,
-        );
-        std::slice::from_raw_parts(start, end.offset_from(start) as usize).to_vec()
-    }
+    code_between!(cardbox_arm_kernel_start, cardbox_arm_kernel_end)
+}
+
+fn firmware() -> Vec<u8> {
+    code_between!(cardbox_arm_firmware_start, cardbox_arm_firmware_end)
 }
 
 #[derive(Clone, Default)]
@@ -159,18 +217,31 @@ impl Write for Capture {
     }
 }
 
+fn config(kernel: Vec<u8>) -> ArmConfig {
+    ArmConfig {
+        ram_mb: 16,
+        cpus: 2,
+        ..ArmConfig::new(ArmBoot::Linux {
+            kernel,
+            initrd: None,
+            cmdline: String::new(),
+        })
+    }
+}
+
 static HW_LOCK: Mutex<()> = Mutex::new(());
 
 /// None (test skipped) when the program is not allowed to create VMs.
 fn machine(out: &Capture) -> Option<(ArmMachine, MutexGuard<'static, ()>)> {
+    machine_with(&config(kernel()), out)
+}
+
+fn machine_with(
+    config: &ArmConfig,
+    out: &Capture,
+) -> Option<(ArmMachine, MutexGuard<'static, ()>)> {
     let guard = HW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let config = ArmConfig {
-        ram_mb: 16,
-        cpus: 2,
-        kernel: kernel(),
-        ..ArmConfig::default()
-    };
-    match ArmMachine::new(&config, Box::new(out.clone())) {
+    match ArmMachine::new(config, Box::new(out.clone())) {
         Ok(m) => Some((m, guard)),
         Err(VmmError::HwUnavailable(e)) if std::env::var_os("CARDBOX_HVF").is_none() => {
             eprintln!("skipped: {e}");
@@ -263,13 +334,45 @@ fn stopped_during_interrupts() {
     }
 }
 
+/// Flash changes reach the file, and are there at the next start.
 #[test]
-fn rejects_other_files_as_kernel() {
+fn firmware_keeps_its_variables() {
+    let vars = tempfile::NamedTempFile::new().unwrap();
+    let mut image = vec![0xFF; 512 << 10];
+    image[40..44].copy_from_slice(b"_FVH");
+    std::fs::write(vars.path(), &image).unwrap();
     let config = ArmConfig {
         ram_mb: 16,
-        kernel: vec![0x1F, 0x8B, 8, 0],
-        ..ArmConfig::default()
+        ..ArmConfig::new(ArmBoot::Uefi {
+            code: firmware(),
+            vars: vars.path().into(),
+            order: Vec::new(),
+        })
     };
+    // The second time the word is no longer erased, which the guest reports.
+    for expected in [b"VQ".as_slice(), b"!"] {
+        let out = Capture::default();
+        let Some((m, _guard)) = machine_with(&config, &out) else {
+            return;
+        };
+        let (stop, (ended, end)) = (m.stop_handle(), std::sync::mpsc::channel::<()>());
+        std::thread::spawn(move || {
+            if end.recv_timeout(Duration::from_secs(5)).is_err() {
+                stop.stop();
+            }
+        });
+        let r = m.run().unwrap();
+        let _ = ended.send(());
+        assert_eq!(out.0.lock().unwrap().as_slice(), expected);
+        assert_eq!(r, ArmStop::PowerOff);
+        image[0x100..0x104].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(std::fs::read(vars.path()).unwrap() == image);
+    }
+}
+
+#[test]
+fn rejects_other_files_as_kernel() {
+    let config = config(vec![0x1F, 0x8B, 8, 0]);
     let e = ArmMachine::new(&config, Box::new(std::io::sink())).err();
     assert!(matches!(e, Some(VmmError::NotBootable(_))));
 }

@@ -9,13 +9,17 @@
 mod fdt;
 
 use crate::backend::hvf_arm::{
-    ArmBus, ArmExit, ArmKicker, ArmMemory, ArmVcpu, ArmVm, GicLayout, host_counter, send_msi,
-    set_spi,
+    ArmBus, ArmExit, ArmKicker, ArmMemory, ArmVcpu, ArmVm, GicLayout, HostPages, host_counter,
+    send_msi, set_spi,
 };
 use crate::devices::MmioDevice;
+use crate::devices::arm::fwcfg::{self, FwCfgMmio};
+use crate::devices::arm::nor::NorFlash;
 use crate::devices::arm::pcie::{self, PcieRoot};
 use crate::devices::arm::pl011::Pl011;
+use crate::devices::arm::pl031::Pl031;
 use crate::devices::chipset::ChipsetHandle;
+use crate::devices::fwcfg::FwCfg;
 use crate::devices::pci::{PciIrq, PirqRouting};
 use crate::devices::virtio::{self, VirtioBlk, VirtioNet};
 use crate::net::nat::{self, NatConfig};
@@ -23,10 +27,17 @@ use crate::{Result, VmmError};
 use cardbox_core::disk::open_disk;
 use fdt::FdtWriter;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, Weak};
 
+/// The flash chips of the firmware: its code, where the processor starts,
+/// and its variables.
+const CODE_BASE: u64 = 0;
+const VARS_BASE: u64 = 0x0400_0000;
+const VARS_END: u64 = VARS_BASE + FLASH_SIZE;
+/// What the device tree says; the images fill only the beginning.
+const FLASH_SIZE: u64 = 0x0400_0000;
 const GICD_BASE: u64 = 0x0800_0000;
 const GICD_SIZE: u64 = 0x1_0000;
 const MSI_BASE: u64 = 0x0802_0000;
@@ -34,12 +45,20 @@ const MSI_SIZE: u64 = 0x1_0000;
 const UART_BASE: u64 = 0x0900_0000;
 const UART_END: u64 = UART_BASE + UART_SIZE;
 const UART_SIZE: u64 = 0x1000;
+const RTC_BASE: u64 = 0x0901_0000;
+const RTC_END: u64 = RTC_BASE + RTC_SIZE;
+const RTC_SIZE: u64 = 0x1000;
+const FW_CFG_BASE: u64 = 0x0902_0000;
+const FW_CFG_END: u64 = FW_CFG_BASE + fwcfg::SIZE;
 /// Apple's redistributor region is 32 MiB, too large for its place on the
 /// `virt` board (it would cover the serial port).
 const GICR_BASE: u64 = 0x1000_0000;
 const PCI_MEMORY_BASE: u64 = 0x2000_0000;
 const PCI_IO_BASE: u64 = 0x3EFF_0000;
 const PCI_IO_END: u64 = PCI_IO_BASE + pcie::IO_WINDOW_SIZE;
+/// The first port the guest may assign: an I/O BAR at 0 counts as unassigned.
+/// It is a multiple of all the page sizes a guest may use on Apple Silicon.
+const PCI_FIRST_PORT: u32 = 0x4000;
 const PCI_ECAM_BASE: u64 = 0x3F00_0000;
 const PCI_ECAM_END: u64 = PCI_ECAM_BASE + pcie::ECAM_SIZE;
 pub const RAM_BASE: u64 = 0x4000_0000;
@@ -47,6 +66,7 @@ pub const RAM_BASE: u64 = 0x4000_0000;
 /// Shared interrupts are numbered from 32 in the GIC, from 0 in the tree.
 const SPI_BASE: u32 = 32;
 const UART_SPI: u32 = 1;
+const RTC_SPI: u32 = 2;
 /// Interrupt numbers for the messages of PCI devices.
 const FIRST_MESSAGE: u32 = 64;
 const MESSAGE_COUNT: u32 = 128;
@@ -67,26 +87,39 @@ pub struct ArmDisk {
     pub read_only: bool,
 }
 
+pub enum ArmBoot {
+    Linux {
+        /// An uncompressed ARM64 `Image`.
+        kernel: Vec<u8>,
+        initrd: Option<Vec<u8>>,
+        cmdline: String,
+    },
+    /// Firmware that finds a boot loader on the disks.
+    Uefi {
+        code: Vec<u8>,
+        /// The variables: read, then updated as the guest changes them.
+        vars: PathBuf,
+        /// The disks (their positions in `disks`) in the order to try.
+        order: Vec<usize>,
+    },
+}
+
 pub struct ArmConfig {
     pub ram_mb: u32,
     pub cpus: u8,
-    /// An uncompressed ARM64 Linux `Image`.
-    pub kernel: Vec<u8>,
-    pub initrd: Option<Vec<u8>>,
-    pub cmdline: String,
+    pub boot: ArmBoot,
     pub disks: Vec<ArmDisk>,
     /// A network card behind the NAT, with this address.
     pub nat: Option<[u8; 6]>,
 }
 
-impl Default for ArmConfig {
-    fn default() -> Self {
+impl ArmConfig {
+    /// One processor, 1 GiB of RAM, no disks and no network.
+    pub fn new(boot: ArmBoot) -> Self {
         ArmConfig {
             ram_mb: 1024,
             cpus: 1,
-            kernel: Vec::new(),
-            initrd: None,
-            cmdline: String::new(),
+            boot,
             disks: Vec::new(),
             nat: None,
         }
@@ -117,6 +150,9 @@ struct Cpu {
 
 struct Shared {
     uart: Mutex<Pl011>,
+    rtc: Mutex<Pl031>,
+    vars: Option<Mutex<NorFlash>>,
+    fw_cfg: Option<Mutex<FwCfgMmio>>,
     pci: PcieRoot,
     cpus: Vec<Cpu>,
     stop: AtomicBool,
@@ -186,16 +222,9 @@ impl ArmMachine {
             )));
         }
         let mem = ArmMemory::new(RAM_BASE, (config.ram_mb as u64) << 20)?;
-        let (text_offset, image_size) = parse_kernel(&config.kernel)?;
-        let entry = KERNEL_BASE + text_offset;
-        mem.load_image(entry, &config.kernel)?;
-        let initrd = match &config.initrd {
-            Some(data) => {
-                let start = (entry + image_size).next_multiple_of(ALIGN_2M);
-                mem.load_image(start, data)?;
-                Some((start, start + data.len() as u64))
-            }
-            None => None,
+        let (entry, initrd) = match &config.boot {
+            ArmBoot::Linux { kernel, initrd, .. } => load_linux(&mem, kernel, initrd.as_deref())?,
+            ArmBoot::Uefi { .. } => (CODE_BASE, None),
         };
         let mut vm = ArmVm::new(mem)?;
         let gicr_size = vm.create_gic(&GicLayout {
@@ -205,6 +234,10 @@ impl ArmMachine {
             first_message: FIRST_MESSAGE,
             message_count: MESSAGE_COUNT,
         })?;
+        let vars = match &config.boot {
+            ArmBoot::Uefi { code, vars, .. } => Some(Mutex::new(load_uefi(&mut vm, code, vars)?)),
+            ArmBoot::Linux { .. } => None,
+        };
         let tree = device_tree(config, initrd, gicr_size)?;
         if tree.len() as u64 > ALIGN_2M {
             return Err(VmmError::Backend("the device tree is too large".into()));
@@ -221,6 +254,9 @@ impl ArmMachine {
         });
         let shared = Shared {
             uart: Mutex::new(uart),
+            rtc: Mutex::default(),
+            vars,
+            fw_cfg: fw_cfg(config).map(Mutex::new),
             pci: pci_devices(config, vm.memory())?,
             cpus: cpus.collect(),
             stop: AtomicBool::new(false),
@@ -332,7 +368,14 @@ fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<PcieRoot> {
     let bars = || {
         let io = Arc::new(AtomicU32::new(0));
         let (memory, mmio) = pcie::memory_bar();
-        (virtio::Bars { io: io.clone(), mmio }, io, memory)
+        (
+            virtio::Bars {
+                io: io.clone(),
+                mmio,
+            },
+            io,
+            memory,
+        )
     };
     let (io_size, mmio_size) = (virtio::IO_SIZE as u16, virtio::MMIO_SIZE as u64);
 
@@ -379,7 +422,22 @@ impl ArmBus for Bus<'_> {
         let data = &mut bytes[..size as usize];
         let pci = &self.0.pci;
         match addr {
+            VARS_BASE..VARS_END => {
+                if let Some(vars) = &self.0.vars {
+                    vars.lock().unwrap().mmio_read(addr - VARS_BASE, data);
+                }
+            }
             UART_BASE..UART_END => self.0.uart().mmio_read(addr - UART_BASE, data),
+            RTC_BASE..RTC_END => {
+                let mut rtc = self.0.rtc.lock().unwrap();
+                rtc.mmio_read(addr - RTC_BASE, data);
+            }
+            FW_CFG_BASE..FW_CFG_END => {
+                if let Some(fw_cfg) = &self.0.fw_cfg {
+                    let mut fw_cfg = fw_cfg.lock().unwrap();
+                    fw_cfg.mmio_read(addr - FW_CFG_BASE, data);
+                }
+            }
             PCI_MEMORY_BASE..PCI_IO_BASE => pci.memory_read(addr, data),
             PCI_IO_BASE..PCI_IO_END => pci.io_read((addr - PCI_IO_BASE) as u16, data),
             PCI_ECAM_BASE..PCI_ECAM_END => pci.config_read(addr - PCI_ECAM_BASE, data),
@@ -393,7 +451,22 @@ impl ArmBus for Bus<'_> {
         let data = &bytes[..size as usize];
         let pci = &self.0.pci;
         match addr {
+            VARS_BASE..VARS_END => {
+                if let Some(vars) = &self.0.vars {
+                    vars.lock().unwrap().mmio_write(addr - VARS_BASE, data);
+                }
+            }
             UART_BASE..UART_END => self.0.uart().mmio_write(addr - UART_BASE, data),
+            RTC_BASE..RTC_END => {
+                let mut rtc = self.0.rtc.lock().unwrap();
+                rtc.mmio_write(addr - RTC_BASE, data);
+            }
+            FW_CFG_BASE..FW_CFG_END => {
+                if let Some(fw_cfg) = &self.0.fw_cfg {
+                    let mut fw_cfg = fw_cfg.lock().unwrap();
+                    fw_cfg.mmio_write(addr - FW_CFG_BASE, data);
+                }
+            }
             PCI_MEMORY_BASE..PCI_IO_BASE => pci.memory_write(addr, data),
             PCI_IO_BASE..PCI_IO_END => pci.io_write((addr - PCI_IO_BASE) as u16, data),
             PCI_ECAM_BASE..PCI_ECAM_END => pci.config_write(addr - PCI_ECAM_BASE, data),
@@ -464,6 +537,69 @@ fn psci(shared: &Shared, cpu: &mut ArmVcpu) -> Result<Psci> {
     Ok(Psci::Return)
 }
 
+/// Puts a kernel in memory; returns its entry point and where the initrd is.
+fn load_linux(
+    mem: &ArmMemory,
+    kernel: &[u8],
+    initrd: Option<&[u8]>,
+) -> Result<(u64, Option<(u64, u64)>)> {
+    let (text_offset, image_size) = parse_kernel(kernel)?;
+    let entry = KERNEL_BASE + text_offset;
+    mem.load_image(entry, kernel)?;
+    let Some(data) = initrd else {
+        return Ok((entry, None));
+    };
+    let start = (entry + image_size).next_multiple_of(ALIGN_2M);
+    mem.load_image(start, data)?;
+    Ok((entry, Some((start, start + data.len() as u64))))
+}
+
+/// Maps the two flash chips; returns the one with the variables.
+fn load_uefi(vm: &mut ArmVm, code: &[u8], vars: &Path) -> Result<NorFlash> {
+    let fail = |e: std::io::Error| VmmError::Backend(format!("{}: {e}", vars.display()));
+    let image = std::fs::read(vars).map_err(fail)?;
+    // "_FVH", the signature of an edk2 firmware volume.
+    let is_volume = |b: &[u8]| b.get(40..44) == Some(b"_FVH");
+    if code.is_empty() || code.len() as u64 > FLASH_SIZE {
+        return Err(VmmError::NotBootable("invalid UEFI firmware".into()));
+    }
+    if !is_volume(&image) || image.len() as u64 > FLASH_SIZE {
+        return Err(VmmError::NotBootable(format!(
+            "{} does not hold UEFI variables",
+            vars.display()
+        )));
+    }
+    vm.add_rom(CODE_BASE, Arc::new(HostPages::new(code)?))?;
+    let pages = Arc::new(HostPages::new(&image)?);
+    let view = vm.add_rom(VARS_BASE, pages.clone())?;
+    let file = std::fs::File::options()
+        .write(true)
+        .open(vars)
+        .map_err(fail)?;
+    let show = move |visible| {
+        if let Err(e) = view.show(visible) {
+            log::error!("UEFI variables: {e}");
+        }
+    };
+    Ok(NorFlash::new(pages, Box::new(show), Some(file)))
+}
+
+/// Tells the firmware which disks to try, and in what order.
+fn fw_cfg(config: &ArmConfig) -> Option<FwCfgMmio> {
+    let ArmBoot::Uefi { order, .. } = &config.boot else {
+        return None;
+    };
+    let mut f = FwCfg::new((config.ram_mb as u64) << 20, config.cpus as u16);
+    // Open Firmware paths, as QEMU writes them.
+    let mut list: String = order
+        .iter()
+        .map(|n| format!("/pci@i0cf8/scsi@{:x}/disk@0,0\n", DISK_DEV as usize + n))
+        .collect();
+    list.push('\0');
+    f.add_file("bootorder", list.into_bytes());
+    Some(FwCfgMmio(f))
+}
+
 /// The load offset and the memory size (larger than the file) of a kernel.
 fn parse_kernel(image: &[u8]) -> Result<(u64, u64)> {
     let field = |at: usize| {
@@ -506,7 +642,9 @@ fn device_tree(config: &ArmConfig, initrd: Option<(u64, u64)>, gicr_size: u64) -
 
     let uart = format!("/pl011@{UART_BASE:x}");
     t.begin("chosen");
-    t.strs("bootargs", &[&config.cmdline]);
+    if let ArmBoot::Linux { cmdline, .. } = &config.boot {
+        t.strs("bootargs", &[cmdline]);
+    }
     t.strs("stdout-path", &[&uart]);
     // Randomness for the first moments of the guest.
     let mut seed = [0; 40];
@@ -578,8 +716,10 @@ fn device_tree(config: &ArmConfig, initrd: Option<(u64, u64)>, gicr_size: u64) -
     t.u64s("reg", &[PCI_ECAM_BASE, pcie::ECAM_SIZE]);
     // Kind and PCI address (three cells), address here, size.
     let (io, memory) = (PCI_IO_BASE as u32, PCI_MEMORY_BASE as u32);
+    let first = PCI_FIRST_PORT;
+    let ports = pcie::IO_WINDOW_SIZE as u32 - first;
     let ranges = [
-        [0x0100_0000, 0, 0, 0, io, 0, pcie::IO_WINDOW_SIZE as u32],
+        [0x0100_0000, 0, first, 0, io + first, 0, ports],
         [0x0200_0000, 0, memory, 0, memory, 0, io - memory],
     ];
     t.u32s("ranges", ranges.as_flattened());
@@ -601,5 +741,27 @@ fn device_tree(config: &ArmConfig, initrd: Option<(u64, u64)>, gicr_size: u64) -
     t.u32s("clocks", &[CLOCK, CLOCK]);
     t.strs("clock-names", &["uartclk", "apb_pclk"]);
     t.end();
+
+    t.begin(&format!("pl031@{RTC_BASE:x}"));
+    t.strs("compatible", &["arm,pl031", "arm,primecell"]);
+    t.u64s("reg", &[RTC_BASE, RTC_SIZE]);
+    t.u32s("interrupts", &[SPI, RTC_SPI, LEVEL_HIGH]);
+    t.u32s("clocks", &[CLOCK]);
+    t.strs("clock-names", &["apb_pclk"]);
+    t.end();
+
+    if matches!(config.boot, ArmBoot::Uefi { .. }) {
+        t.begin(&format!("fw-cfg@{FW_CFG_BASE:x}"));
+        t.strs("compatible", &["qemu,fw-cfg-mmio"]);
+        t.u64s("reg", &[FW_CFG_BASE, fwcfg::SIZE]);
+        t.flag("dma-coherent");
+        t.end();
+
+        t.begin(&format!("flash@{CODE_BASE:x}"));
+        t.strs("compatible", &["cfi-flash"]);
+        t.u64s("reg", &[CODE_BASE, FLASH_SIZE, VARS_BASE, FLASH_SIZE]);
+        t.u32s("bank-width", &[4]);
+        t.end();
+    }
     Ok(t.finish())
 }

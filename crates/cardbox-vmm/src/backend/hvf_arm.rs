@@ -14,6 +14,7 @@
 
 use crate::memory::GuestMemory;
 use crate::{Result, VmmError};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -63,6 +64,7 @@ unsafe extern "C" {
     fn hv_vm_create(config: *mut c_void) -> HvReturn;
     fn hv_vm_destroy() -> HvReturn;
     fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> HvReturn;
+    fn hv_vm_unmap(ipa: u64, size: usize) -> HvReturn;
     fn hv_vcpu_create(
         vcpu: *mut HvVcpu,
         exit: *mut *const HvVcpuExit,
@@ -270,6 +272,96 @@ impl Deref for ArmMemory {
     }
 }
 
+/// Host memory that can be shown to the guest outside its RAM, such as the
+/// contents of a flash chip. The guest may read it at any time.
+pub struct HostPages {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: plain bytes, only accessed by copying through the pointer.
+unsafe impl Send for HostPages {}
+unsafe impl Sync for HostPages {}
+
+impl HostPages {
+    /// A copy of `data`, filled with zeros up to a whole number of pages.
+    pub fn new(data: &[u8]) -> Result<Self> {
+        let size = data.len().max(1).next_multiple_of(HOST_PAGE as usize);
+        let layout = Layout::from_size_align(size, HOST_PAGE as usize)
+            .map_err(|_| VmmError::OutOfMemory((size >> 20) as u32))?;
+        // SAFETY: the size is not zero.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(VmmError::OutOfMemory((size >> 20) as u32));
+        }
+        let pages = HostPages { ptr, layout };
+        pages.write(0, data);
+        // SAFETY: the whole allocation.
+        unsafe { sys_icache_invalidate(ptr.cast(), size) };
+        Ok(pages)
+    }
+
+    pub fn size(&self) -> usize {
+        self.layout.size()
+    }
+
+    fn contains(&self, at: usize, len: usize) -> bool {
+        at.checked_add(len).is_some_and(|end| end <= self.size())
+    }
+
+    /// False, with nothing copied, if the range is not inside.
+    pub fn read(&self, at: usize, data: &mut [u8]) -> bool {
+        let ok = self.contains(at, data.len());
+        if ok {
+            // SAFETY: range checked.
+            unsafe { self.ptr.add(at).copy_to(data.as_mut_ptr(), data.len()) };
+        }
+        ok
+    }
+
+    /// False, with nothing copied, if the range is not inside.
+    pub fn write(&self, at: usize, data: &[u8]) -> bool {
+        let ok = self.contains(at, data.len());
+        if ok {
+            // SAFETY: range checked.
+            unsafe { self.ptr.add(at).copy_from(data.as_ptr(), data.len()) };
+        }
+        ok
+    }
+}
+
+impl Drop for HostPages {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout.
+        unsafe { dealloc(self.ptr, self.layout) }
+    }
+}
+
+/// Read-only memory of the VM of this process, which can be hidden.
+pub struct RomView {
+    address: u64,
+    pages: Arc<HostPages>,
+}
+
+impl RomView {
+    /// While hidden, reads are device accesses; writes always are.
+    pub fn show(&self, visible: bool) -> Result<()> {
+        let size = self.pages.size();
+        // SAFETY: the VM keeps the pages alive; without a VM the calls fail.
+        unsafe {
+            if visible {
+                let flags = HV_MEMORY_READ | HV_MEMORY_EXEC;
+                check(
+                    "hv_vm_map",
+                    hv_vm_map(self.pages.ptr.cast(), self.address, size, flags),
+                )
+            } else {
+                check("hv_vm_unmap", hv_vm_unmap(self.address, size))
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // VM.
 // ---------------------------------------------------------------------------
@@ -302,6 +394,8 @@ pub fn send_msi(frame: u64, intid: u32) {
 /// The virtual machine of this process, with its RAM mapped.
 pub struct ArmVm {
     mem: ArmMemory,
+    /// Kept until the VM, which may have them mapped, is destroyed.
+    roms: Vec<Arc<HostPages>>,
 }
 
 impl ArmVm {
@@ -312,7 +406,10 @@ impl ArmVm {
             hv_vm_create(std::ptr::null_mut())
         })?;
         // From here on, dropping `vm` destroys the VM.
-        let vm = ArmVm { mem };
+        let vm = ArmVm {
+            mem,
+            roms: Vec::new(),
+        };
         // SAFETY: the buffer has this size and outlives the VM (see `Drop`).
         check("hv_vm_map", unsafe {
             hv_vm_map(
@@ -327,6 +424,14 @@ impl ArmVm {
 
     pub fn memory(&self) -> &ArmMemory {
         &self.mem
+    }
+
+    /// Shows `pages` to the guest as read-only memory at `address`.
+    pub fn add_rom(&mut self, address: u64, pages: Arc<HostPages>) -> Result<RomView> {
+        self.roms.push(pages.clone());
+        let view = RomView { address, pages };
+        view.show(true)?;
+        Ok(view)
     }
 
     /// Adds the GICv3 built into macOS, which serves its registers, the
