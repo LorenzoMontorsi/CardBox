@@ -8,11 +8,17 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod arm_vms;
 mod settings;
 
 use anyhow::{bail, Context, Result};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use arm_vms::VmManager;
 use cardbox_core::disk::{self, DiskFormat};
-use cardbox_core::{Accel, DiskAttachment, NetAttachment, NicModel, VmConfig, VmManager};
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use cardbox_core::VmManager;
+use cardbox_core::{Accel, DiskAttachment, NetAttachment, NicModel, VmConfig};
 use slint::{
     ComponentHandle, ModelRc, SharedString, StandardListViewItem, Timer, TimerMode, VecModel,
 };
@@ -343,6 +349,10 @@ impl State {
         }
         let mut cmd = Command::new(vm_path()?);
         cmd.arg("--home").arg(self.manager.home()).arg(&cfg.name);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(arm) = self.manager.arm_command(&cfg.name, vm_path()?)? {
+            cmd = arm;
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -900,6 +910,8 @@ fn main() -> Result<()> {
         }
         let weak = ui.as_weak();
         let (name, home) = (cfg.name.clone(), st.manager.home().to_path_buf());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (name, home) = st.manager.arm_place(&name).unwrap_or((name, home));
         slint::Timer::single_shot(Duration::from_millis(800), move || {
             // Not taken: no window shows this machine (started from the
             // command line, without one), so open one connected to it.

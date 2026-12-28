@@ -1,14 +1,14 @@
 //! The settings page: a draft copy of the selected machine's configuration
 //! that the page edits and "Salva" writes back.
 
-use crate::{AppWindow, BootItem, DiskSlot, FolderItem, NetItem, Settings};
+use crate::{AppWindow, BootItem, DiskSlot, FolderItem, NetItem, Settings, VmManager};
 use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
 use cardbox_core::disk::{self, DiskFormat};
 use cardbox_core::{
     Accel, BootDevice, ClipboardMode, ClockMode, DiskAttachment, Firmware, GraphicsCard,
     NetAdapter, NetAttachment, NicModel, PortForward, Protocol, Resolution, SerialMode,
-    SharedFolder, StorageController, VmConfig, VmManager,
+    SharedFolder, StorageController, VmConfig,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::path::{Path, PathBuf};
