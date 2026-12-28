@@ -6,7 +6,7 @@
 //! COM1 goes to stdout and stdin feeds it, so the manager's console tab
 //! keeps working when it starts machines through this program.
 //!
-//! Usage: `cardbox-vm [--home DIR] [--firmware-log FILE] [--type SECONDS:TEXT]... <machine>`
+//! Usage: `cardbox-vm [--home DIR] [--firmware-log FILE] [--type SECONDS:TEXT]... [--attach] <machine>`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -17,6 +17,7 @@ use cardbox_vmm::{
     AfterSave, AgentHandle, AgentLink, CdDrive, Display, GpuHandle, Machine, MachineOptions,
     PausedHook, Pointer, SerialInput, StopHandle, StopReason,
 };
+use cardbox_vmm::remote::ViewerClient;
 use physical_keys::PhysicalKeys;
 use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -61,11 +62,46 @@ struct Current {
     busy: bool,
     /// Shown in the status bar for a few seconds.
     notice: Option<(String, Instant)>,
+    /// With --attach: the machine runs in another process (started without
+    /// a window) and this window only shows it.
+    remote: Option<Arc<ViewerClient>>,
 }
 
 impl Current {
     fn notify(&mut self, text: String) {
         self.notice = Some((text, Instant::now()));
+    }
+
+    fn push_keys(&self, codes: &[u8]) {
+        if let Some(k) = &self.keyboard {
+            k.push_scancodes(codes);
+        } else if let Some(r) = &self.remote {
+            r.push_scancodes(codes);
+        }
+    }
+
+    fn point(&self, x: f64, y: f64, buttons: u8, wheel: i32) {
+        if let Some(p) = &self.pointer {
+            p.update(x, y, buttons, wheel);
+        } else if let Some(r) = &self.remote {
+            r.pointer(x, y, buttons, wheel);
+        }
+    }
+
+    fn warp_to(&self, x: f64, y: f64) {
+        if let Some(p) = &self.pointer {
+            p.warp_to(x, y);
+        } else if let Some(r) = &self.remote {
+            r.warp_to(x, y);
+        }
+    }
+
+    fn absolute(&self) -> bool {
+        match (&self.pointer, &self.remote) {
+            (Some(p), _) => p.absolute(),
+            (None, Some(r)) => r.absolute(),
+            _ => false,
+        }
     }
 }
 
@@ -77,6 +113,8 @@ struct Args {
     /// Keys to type after a delay in seconds.
     typed: Vec<(f64, Vec<Vec<u8>>)>,
     vm: String,
+    /// Show a machine already running without a window.
+    attach: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -84,9 +122,11 @@ fn parse_args() -> Result<Args> {
     let mut firmware_log = None;
     let mut typed = Vec::new();
     let mut vm = None;
+    let mut attach = false;
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
         match a.to_str() {
+            Some("--attach") => attach = true,
             Some("--home") => home = Some(it.next().context("--home needs a folder")?.into()),
             Some("--firmware-log") => {
                 firmware_log = Some(it.next().context("--firmware-log needs a file")?.into())
@@ -105,7 +145,7 @@ fn parse_args() -> Result<Args> {
             }
             Some("-h" | "--help") => {
                 println!(
-                    "usage: cardbox-vm [--home DIR] [--firmware-log FILE] [--type SECONDS:TEXT]... <machine>"
+                    "usage: cardbox-vm [--home DIR] [--firmware-log FILE] [--type SECONDS:TEXT]... [--attach] <machine>"
                 );
                 std::process::exit(0);
             }
@@ -117,6 +157,7 @@ fn parse_args() -> Result<Args> {
         home,
         firmware_log,
         typed,
+        attach,
         vm: vm.context("give the name of the machine to start")?,
     })
 }
@@ -325,9 +366,7 @@ struct MouseState {
 impl MouseState {
     fn send(&self, shared: &Shared, wheel: i32) {
         let Some((x, y)) = self.pos else { return };
-        if let Some(p) = shared.lock().unwrap().pointer.as_ref() {
-            p.update(x, y, self.buttons, wheel);
-        }
+        shared.lock().unwrap().point(x, y, self.buttons, wheel);
     }
 }
 
@@ -845,13 +884,22 @@ fn main() -> Result<()> {
     ui.set_vm_name(cfg.name.clone().into());
     ui.set_message("Avvio in corso...".into());
 
-    let thread = {
+    let thread = if args.attach {
+        let client = ViewerClient::connect(&manager.vm_dir(&cfg.name), Duration::from_millis(40))
+            .with_context(|| format!("'{}' non è in esecuzione senza finestra", cfg.name))?;
+        let mut c = shared.lock().unwrap();
+        c.remote = Some(client);
+        c.backend = "senza finestra";
+        None
+    } else {
         let shared = shared.clone();
         let name = cfg.name.clone();
         let log = args.firmware_log.clone();
-        std::thread::Builder::new()
-            .name("cardbox-vcpu".into())
-            .spawn(move || machine_thread(manager, name, log, shared, input))?
+        Some(
+            std::thread::Builder::new()
+                .name("cardbox-vcpu".into())
+                .spawn(move || machine_thread(manager, name, log, shared, input))?,
+        )
     };
 
     for (delay, keys) in args.typed {
@@ -859,9 +907,7 @@ fn main() -> Result<()> {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs_f64(delay));
             for k in keys {
-                if let Some(kb) = shared.lock().unwrap().keyboard.as_ref() {
-                    kb.push_scancodes(&k);
-                }
+                shared.lock().unwrap().push_keys(&k);
                 std::thread::sleep(Duration::from_millis(40));
             }
         });
@@ -921,9 +967,10 @@ fn main() -> Result<()> {
                     // Host key + Delete sends Ctrl+Alt+Del to the guest, which
                     // the host would otherwise keep for itself.
                     if key == KeyCode::Delete && pressed && keys.is_down(KeyCode::ControlRight) {
-                        if let Some(k) = shared.lock().unwrap().keyboard.as_ref() {
-                            k.push_scancodes(&[0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
-                        }
+                        shared
+                            .lock()
+                            .unwrap()
+                            .push_keys(&[0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
                         sent.set(true);
                         return EventResult::Propagate;
                     }
@@ -946,8 +993,8 @@ fn main() -> Result<()> {
                 }
                 _ => return EventResult::Propagate,
             };
-            if let (false, Some(k)) = (codes.is_empty(), shared.lock().unwrap().keyboard.as_ref()) {
-                k.push_scancodes(&codes);
+            if !codes.is_empty() {
+                shared.lock().unwrap().push_keys(&codes);
             }
             EventResult::Propagate
         });
@@ -960,8 +1007,8 @@ fn main() -> Result<()> {
                 return;
             }
             let codes = keyboard.lock().unwrap().event(&text, pressed);
-            if let (false, Some(k)) = (codes.is_empty(), shared.lock().unwrap().keyboard.as_ref()) {
-                k.push_scancodes(&codes);
+            if !codes.is_empty() {
+                shared.lock().unwrap().push_keys(&codes);
             }
         });
     }
@@ -975,9 +1022,7 @@ fn main() -> Result<()> {
                 3 => &[0xE0, 0x5B, 0xE0, 0xDB],                         // Windows
                 _ => &[0xE0, 0x2A, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xAA], // Print Screen
             };
-            if let Some(k) = shared.lock().unwrap().keyboard.as_ref() {
-                k.push_scancodes(codes);
-            }
+            shared.lock().unwrap().push_keys(codes);
         });
     }
     // Mouse: positions are mapped onto the guest screen as drawn (the
@@ -1005,9 +1050,7 @@ fn main() -> Result<()> {
                     if let Some((fx, fy)) =
                         image_position((cx * k, cy * k), (w * k, h * k), size, exact)
                     {
-                        if let Some(p) = shared.lock().unwrap().pointer.as_ref() {
-                            p.warp_to(fx, fy);
-                        }
+                        shared.lock().unwrap().warp_to(fx, fy);
                     }
                     let header = ui.window().size().height as f32 - ui.get_screen_height() * k;
                     let (px, py) = ((cx * k) as f64, (header + cy * k) as f64);
@@ -1031,12 +1074,7 @@ fn main() -> Result<()> {
             // The first click captures the pointer when the guest uses the
             // relative mouse (no USB tablet active); it is not sent on.
             if pressed && !captured.get() {
-                let absolute = shared
-                    .lock()
-                    .unwrap()
-                    .pointer
-                    .as_ref()
-                    .is_some_and(Pointer::absolute);
+                let absolute = shared.lock().unwrap().absolute();
                 if !absolute {
                     if let Some(ui) = weak.upgrade() {
                         set_capture(&ui, true);
@@ -1223,8 +1261,22 @@ fn main() -> Result<()> {
         let follows = cfg.display.card == GraphicsCard::Virtio && cfg.display.auto_resize;
         let first = cfg.display.resolution.unwrap_or(Resolution::DEFAULT);
         let mut placed = false;
+        // The manager's "Visualizza": come to the front when asked.
+        let show_request = manager_home.show_request_path(&cfg.name);
+        let _ = std::fs::remove_file(&show_request);
+        let mut ticks = 0u32;
+        let mut remote_seq = 0u64;
         timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
             let Some(ui) = weak.upgrade() else { return };
+            ticks = ticks.wrapping_add(1);
+            if ticks % 8 == 0 && std::fs::remove_file(&show_request).is_ok() {
+                let _ = ui.window().show();
+                ui.window().with_winit_window(|w| {
+                    w.set_minimized(false);
+                    w.set_visible(true);
+                    w.focus_window();
+                });
+            }
             let (display, finished, info, notice) = {
                 let c = shared.lock().unwrap();
                 ui.set_busy(c.busy);
@@ -1236,10 +1288,21 @@ fn main() -> Result<()> {
                 let info = if c.backend.is_empty() {
                     String::new()
                 } else {
-                    format!("{} · {}", c.backend, c.firmware).to_uppercase()
+                    [c.backend, &c.firmware]
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                        .to_uppercase()
                 };
                 (c.display.clone(), c.finished.clone(), info, notice)
             };
+            let remote = shared.lock().unwrap().remote.clone();
+            let finished = finished.or_else(|| {
+                let closed = remote.as_ref()?.screen.lock().unwrap().closed;
+                closed.then(|| "La macchina si è spenta.".to_string())
+            });
             let (link, agent, disc) = {
                 let c = shared.lock().unwrap();
                 (c.link.clone(), c.agent.clone(), c.disc.clone())
@@ -1262,7 +1325,7 @@ fn main() -> Result<()> {
             );
             ui.set_info(info.into());
             ui.set_notice(notice.into());
-            let absolute = shared.lock().unwrap().pointer.as_ref().is_some_and(Pointer::absolute);
+            let absolute = shared.lock().unwrap().absolute();
             ui.set_hide_pointer(absolute);
             // The guest turned on the USB tablet: free the captured pointer.
             if absolute && captured.get() {
@@ -1307,14 +1370,31 @@ fn main() -> Result<()> {
                 }
                 let (w, h) = *screen_size.lock().unwrap();
                 ui.set_exact(fills((w as u32, h as u32), area));
+            } else if let Some(r) = remote {
+                let s = r.screen.lock().unwrap();
+                if s.seq != remote_seq && s.width > 0 {
+                    remote_seq = s.seq;
+                    let mut buf =
+                        SharedPixelBuffer::<Rgb8Pixel>::new(s.width as u32, s.height as u32);
+                    buf.make_mut_bytes().copy_from_slice(&s.rgb);
+                    *screen_size.lock().unwrap() = (s.width, s.height);
+                    ui.set_screen(Image::from_rgb8(buf));
+                    ui.set_message("".into());
+                }
+                drop(s);
+                let (w, h) = *screen_size.lock().unwrap();
+                ui.set_exact(fills((w as u32, h as u32), area));
             }
         });
     }
 
     ui.run()?;
-    // Window closed: power off and wait for the machine thread.
-    power_off();
-    let _ = thread.join();
+    // Window closed: power off and wait for the machine thread. A machine
+    // only shown here goes on running.
+    if let Some(thread) = thread {
+        power_off();
+        let _ = thread.join();
+    }
     Ok(())
 }
 

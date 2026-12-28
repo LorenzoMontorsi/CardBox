@@ -144,6 +144,7 @@ export component AppWindow inherits Window {
     callback delete-snapshot(int, int);
     callback send-input(int, string);
     callback open-folder(int);
+    callback show-vm(int);
 
     property <bool> has-selection: selected >= 0 && selected < vms.length;
     property <VmItem> current: has-selection ? vms[selected] : { name: "", state: "" };
@@ -167,6 +168,14 @@ export component AppWindow inherits Window {
                     tint: #2e9d4f;
                     enabled: has-selection && !current.running;
                     clicked => { root.start-vm(root.selected); }
+                }
+                ToolButton {
+                    icon: "M3 5h18v14H3z M3 9h18";
+                    outline: true;
+                    label: "Visualizza";
+                    tint: #2b6cb0;
+                    enabled: has-selection && current.running;
+                    clicked => { root.show-vm(root.selected); }
                 }
                 ToolButton {
                     icon: "M6 6h12v12H6z";

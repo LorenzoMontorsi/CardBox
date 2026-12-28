@@ -116,14 +116,46 @@ pub fn vga_font() -> Option<&'static [u8]> {
     VGABIOS.get(start..start + 256 * 16)
 }
 
+/// The PCI identities of the video card, taken from the devices themselves.
+const VGA_IDS: [(u16, u16); 2] = [
+    crate::devices::pci::STD_VGA_ID,
+    crate::devices::virtio::VIRTIO_VGA_ID,
+];
+
+/// The VGA BIOS with the vendor/device of its PCI data structure set to
+/// those of the card it runs on. SeaVGABIOS takes the card's PCI address
+/// (and with it BAR0, the linear framebuffer of the VBE modes) only when the
+/// card matches the ROM's own ids; otherwise it reports the framebuffer at
+/// the fixed 0xE0000000, where there is no video RAM, and systems that draw
+/// through VBE (the Windows boot manager) write into nothing. QEMU ships a
+/// separate build of the same BIOS for virtio-vga for this reason.
+fn vgabios_for(vendor: u16, device: u16) -> Vec<u8> {
+    let mut rom = VGABIOS.to_vec();
+    let pcir = u16::from_le_bytes([rom[0x18], rom[0x19]]) as usize;
+    if rom.get(pcir..pcir + 4) != Some(&b"PCIR"[..]) {
+        return rom;
+    }
+    rom[pcir + 4..pcir + 6].copy_from_slice(&vendor.to_le_bytes());
+    rom[pcir + 6..pcir + 8].copy_from_slice(&device.to_le_bytes());
+    // The bytes of the ROM must add up to zero; byte 6 holds the checksum.
+    let len = (rom[2] as usize * 512).min(rom.len());
+    rom[6] = 0;
+    let sum = rom[..len].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    rom[6] = sum.wrapping_neg();
+    rom
+}
+
 /// fw_cfg contents for SeaBIOS.
 pub fn fw_cfg(ram_bytes: u64, boot_cd_first: bool, acpi: &AcpiConfig) -> FwCfg {
     let mut f = FwCfg::new(ram_bytes, acpi.cpus.max(1) as u16);
     crate::acpi::install(&mut f, acpi);
-    // The option ROM of the PCI VGA, found by SeaBIOS by vendor/device.
-    // The same card, plain and with virtio-gpu.
-    f.add_file("pci1234,1111.rom", VGABIOS.to_vec());
-    f.add_file("pci1af4,1050.rom", VGABIOS.to_vec());
+    // The option ROM of the PCI VGA, found by SeaBIOS by vendor/device:
+    // one copy for each identity the card can take (plain, or upgraded to
+    // virtio-gpu), named after and patched with the ids the devices define.
+    for (vendor, device) in VGA_IDS {
+        let name = format!("pci{vendor:04x},{device:04x}.rom");
+        f.add_file(&name, vgabios_for(vendor, device));
+    }
     // Shorter boot menu prompt (milliseconds).
     f.add_file("etc/boot-menu-wait", 1500u16.to_le_bytes().to_vec());
     let _ = boot_cd_first;
@@ -147,6 +179,29 @@ pub fn fw_cfg_uefi(ram_bytes: u64, boot_order: &[String], acpi: &AcpiConfig) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtio_vga_rom_carries_its_ids() {
+        for (vendor, device) in VGA_IDS {
+            let rom = vgabios_for(vendor, device);
+            let pcir = u16::from_le_bytes([rom[0x18], rom[0x19]]) as usize;
+            assert_eq!(&rom[pcir..pcir + 4], b"PCIR");
+            assert_eq!(rom[pcir + 4..pcir + 6], vendor.to_le_bytes());
+            assert_eq!(rom[pcir + 6..pcir + 8], device.to_le_bytes());
+            let len = rom[2] as usize * 512;
+            assert_eq!(rom[..len].iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+            let name = format!("pci{vendor:04x},{device:04x}.rom");
+            let acpi = AcpiConfig {
+                low_ram_end: 64 << 20,
+                apic: false,
+                cpus: 1,
+                tpm: false,
+                battery: false,
+            };
+            let cfg = fw_cfg(64 << 20, false, &acpi);
+            assert_eq!(cfg.file(&name), Some(&rom[..]));
+        }
+    }
 
     #[test]
     fn uefi_layout_and_nvram_file() {

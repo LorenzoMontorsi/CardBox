@@ -104,6 +104,8 @@ const VMCS_SEC_PROC_BASED_CTLS: u32 = 0x401E;
 
 const VMCS_EXIT_REASON: u32 = 0x4402;
 const VMCS_EXIT_INSTRUCTION_LENGTH: u32 = 0x440C;
+const VMCS_IDT_VECTORING_INFO: u32 = 0x4408;
+const VMCS_IDT_VECTORING_ERROR: u32 = 0x440A;
 const VMCS_EXIT_QUALIFICATION: u32 = 0x6400;
 const VMCS_GUEST_PHYSICAL_ADDRESS: u32 = 0x2400;
 
@@ -204,6 +206,9 @@ const EXIT_XSETBV: u64 = 55;
 // Interruptibility-state blocking bits.
 const INT_BLOCK_STI: u64 = 1 << 0;
 const INT_BLOCK_MOVSS: u64 = 1 << 1;
+const INT_BLOCK_NMI: u64 = 1 << 3;
+/// VM-entry interruption information: valid NMI (type 2, vector 2).
+const NMI_ENTRY: u64 = (1 << 31) | (2 << 8) | 2;
 
 const RFLAGS_IF: u64 = 1 << 9;
 const RFLAGS_DF: u64 = 1 << 10;
@@ -294,9 +299,13 @@ static VM_LIVE: AtomicBool = AtomicBool::new(false);
 
 impl Vm {
     fn map_region(r: &Region, gpa: u64) -> Result<()> {
-        // TODO: honour r.read_only once the EPT-mapping quirk is understood;
-        // for now map read/write/execute so the mapping takes effect.
-        let flags = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        // Read-only regions (the UEFI flash) fault on writes, which then go
+        // to their device, as with KVM_MEM_READONLY.
+        let flags = if r.read_only {
+            HV_MEMORY_READ | HV_MEMORY_EXEC
+        } else {
+            HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC
+        };
         let rc = unsafe { hv_vm_map(r.host_ptr() as *mut _, gpa, r.size as usize, flags) };
         if rc != HV_SUCCESS {
             return Err(VmmError::Backend(format!(
@@ -370,6 +379,26 @@ pub struct HvfVcpu {
     stats: Stats,
     /// Diagnostic port-I/O histogram, filled only when CB_HVF_IOHIST is set.
     io_hist: std::collections::HashMap<u16, u64>,
+    /// Diagnostic sampling (CB_HVF_SAMPLE): when the next sample is due.
+    sample_at: Option<std::time::Instant>,
+    /// The local APIC, emulated here (see `lapic`); None runs PIC-only
+    /// (CARDBOX_HVF_APIC=0).
+    lapic: Option<Arc<lapic::Lapic>>,
+}
+
+/// Seconds since the first call, for the diagnostic I/O trace.
+fn trace_clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
+/// Diagnostics (CB_HVF_IOTRACE=SECONDS): log every port access and injected
+/// interrupt, with a timestamp, for a quarter of a second from SECONDS after
+/// the start.
+fn io_trace_on() -> bool {
+    static AT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| std::env::var("CB_HVF_IOTRACE").ok()?.parse().ok());
+    at.is_some_and(|at| (at..at + 0.25).contains(&trace_clock()))
 }
 
 // SAFETY: the vCPU id is only used from its owning run thread; the kick slot
@@ -430,18 +459,22 @@ impl HvfVcpu {
             mem_generation: AtomicU64::new(mem.generation()),
             mem: mem.clone(),
         });
+        let kick = Arc::new(KickSlot {
+            id: AtomicU32::new(0),
+            live: AtomicBool::new(false),
+        });
+        let apic = std::env::var("CARDBOX_HVF_APIC").map_or(true, |v| v != "0");
         Ok(vec![HvfVcpu {
             vm,
             mem,
             index: 0,
             id: None,
-            kick: Arc::new(KickSlot {
-                id: AtomicU32::new(0),
-                live: AtomicBool::new(false),
-            }),
+            lapic: apic.then(|| Arc::new(lapic::Lapic::new(kick.clone()))),
+            kick,
             boot: None,
             stats: Stats::default(),
             io_hist: std::collections::HashMap::new(),
+            sample_at: None,
         }])
     }
 
@@ -706,6 +739,20 @@ impl HvfVcpu {
         let cr = q & 0xF;
         let access = (q >> 4) & 0x3;
         let rip = self.reg(HV_X86_RIP)?;
+        if let (8, 0 | 1) = (cr, access) {
+            // CR8, the task priority in 64-bit mode (Windows x64 keeps its
+            // IRQL there): it lives in the emulated local APIC.
+            let reg = Self::gp_hv(((q >> 8) & 0xF) as u8);
+            let apic = self.lapic.as_ref();
+            if access == 0 {
+                if let Some(a) = apic {
+                    a.set_cr8(self.reg(reg)?);
+                }
+            } else {
+                self.set_reg(reg, apic.map_or(0, |a| a.cr8()))?;
+            }
+            return self.advance_rip();
+        }
         if access != 0 {
             return Err(VmmError::Backend(format!(
                 "HVF: unsupported CR access (cr{cr}, type {access}) at rip {rip:#x}"
@@ -729,6 +776,55 @@ impl HvfVcpu {
         }
         self.sync_entry_long_mode()?;
         self.advance_rip()
+    }
+
+    /// Diagnostics (CB_HVF_SAMPLE): every two seconds, log where the guest
+    /// is running, to find a guest that spins or stalls without a failing
+    /// exit (for example one writing to unmapped memory page by page).
+    fn sample(&mut self, reason: u64) {
+        let now = std::time::Instant::now();
+        if self.sample_at.is_some_and(|t| now < t) {
+            return;
+        }
+        self.sample_at = Some(now + std::time::Duration::from_secs(2));
+        let g = |f: u32| self.vmread(f).unwrap_or(0);
+        let r = |x: u32| self.reg(x).unwrap_or(0);
+        let gpa = g(VMCS_GUEST_PHYSICAL_ADDRESS);
+        log::warn!(
+            "sample: reason={reason} qual={:#x} gpa={gpa:#x} mapped={} rip={:#x} cs={:#x} cr0={:#x} \
+             cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} rax={:#x} rcx={:#x} {:?}",
+            g(VMCS_EXIT_QUALIFICATION),
+            self.mem.is_mapped(gpa, 1),
+            r(HV_X86_RIP),
+            g(VMCS_GUEST_CS),
+            g(VMCS_GUEST_CR0),
+            g(VMCS_GUEST_CR3),
+            g(VMCS_GUEST_CR4),
+            g(VMCS_GUEST_IA32_EFER),
+            r(HV_X86_RFLAGS),
+            r(HV_X86_RAX),
+            r(HV_X86_RCX),
+            self.stats
+        );
+        if !self.io_hist.is_empty() {
+            let mut top: Vec<_> = self.io_hist.iter().map(|(p, n)| (*n, *p)).collect();
+            top.sort_unstable_by(|a, b| b.cmp(a));
+            let top: Vec<String> = top.iter().take(12).map(|(n, p)| format!("{p:#x}:{n}")).collect();
+            log::warn!("sample: ports {}", top.join(" "));
+        }
+        let rip = r(HV_X86_RIP).wrapping_add(g(VMCS_GUEST_CS_BASE));
+        let mut code = [0u8; 48];
+        if self.read_linear(rip.wrapping_sub(32), &mut code).is_ok() {
+            log::warn!("sample: code at rip-32: {code:02x?}");
+        }
+        let sp = r(HV_X86_RSP).wrapping_add(g(VMCS_GUEST_SS_BASE));
+        let mut stack = [0u8; 32];
+        if self.read_linear(sp, &mut stack).is_ok() {
+            let ret = u32::from_le_bytes([stack[0], stack[1], stack[2], stack[3]]) as u64;
+            let mut caller = [0u8; 96];
+            let _ = self.read_linear(ret.wrapping_sub(64), &mut caller);
+            log::warn!("sample: stack {stack:02x?} code at ret-64: {caller:02x?}");
+        }
     }
 
     fn advance_rip(&self) -> Result<()> {
@@ -1046,6 +1142,11 @@ impl HvfVcpu {
         enum Op {
             Load { reg: u8, mem_sz: u8, dst_sz: u8, signed: bool },
             Store { mem_sz: u8, value: u64 },
+            /// Arithmetic/logic with a memory operand (`kind` as in the
+            /// 0x00-0x3F opcodes: ADD OR ADC SBB AND SUB XOR CMP; 8 = TEST),
+            /// the result in memory or in register `reg`.
+            Alu { kind: u8, mem_sz: u8, src: u64, to_mem: bool, reg: u8 },
+            Xchg { reg: u8, mem_sz: u8 },
         }
 
         let access = if !two && (0xA0..=0xA3).contains(&op) {
@@ -1111,7 +1212,40 @@ impl HvfVcpu {
                     }
                 }
             } else {
+                let imm = |i: &mut usize, n: usize| -> u64 {
+                    let mut v = [0u8; 8];
+                    v[..n].copy_from_slice(&b[*i..*i + n]);
+                    *i += n;
+                    let x = u64::from_le_bytes(v);
+                    let bits = n as u32 * 8;
+                    // Sign-extend to 64 bits; `alu` truncates to the size.
+                    ((x << (64 - bits)) as i64 >> (64 - bits)) as u64
+                };
+                let width = |op: u8| if op & 1 == 0 { 1 } else { opsize };
                 match op {
+                    0x00..=0x3F if op & 7 <= 3 => {
+                        let mem_sz = width(op);
+                        let to_mem = op & 2 == 0;
+                        let src = if to_mem { self.gp_read(reg, mem_sz, has_rex)? } else { 0 };
+                        Op::Alu { kind: op >> 3, mem_sz, src, to_mem, reg }
+                    }
+                    0x80 | 0x81 | 0x83 => {
+                        let mem_sz = width(op);
+                        let n = if op == 0x81 { opsize.min(4) as usize } else { 1 };
+                        let src = imm(&mut i, n);
+                        Op::Alu { kind: reg & 7, mem_sz, src, to_mem: true, reg }
+                    }
+                    0x84 | 0x85 => {
+                        let mem_sz = width(op);
+                        let src = self.gp_read(reg, mem_sz, has_rex)?;
+                        Op::Alu { kind: 8, mem_sz, src, to_mem: true, reg }
+                    }
+                    0xF6 | 0xF7 if reg & 7 == 0 => {
+                        let mem_sz = width(op);
+                        let src = imm(&mut i, mem_sz.min(4) as usize);
+                        Op::Alu { kind: 8, mem_sz, src, to_mem: true, reg }
+                    }
+                    0x86 | 0x87 => Op::Xchg { reg, mem_sz: width(op) },
                     0x88 => Op::Store { mem_sz: 1, value: self.gp_read(reg, 1, has_rex)? },
                     0x89 => Op::Store { mem_sz: opsize, value: self.gp_read(reg, opsize, has_rex)? },
                     0x8A => Op::Load { reg, mem_sz: 1, dst_sz: 1, signed: false },
@@ -1158,6 +1292,32 @@ impl HvfVcpu {
                 let data = value.to_le_bytes();
                 io.mmio_write(gpa, &data[..mem_sz as usize]);
             }
+            Op::Alu { kind, mem_sz, src, to_mem, reg } => {
+                let n = mem_sz as usize;
+                let mut data = [0u8; 8];
+                io.mmio_read(gpa, &mut data[..n]);
+                let m = u64::from_le_bytes(data);
+                let rflags = self.reg(HV_X86_RFLAGS)?;
+                let (a, b) = if to_mem { (m, src) } else { (self.gp_read(reg, mem_sz, has_rex)?, m) };
+                let (result, flags) = alu(kind, a, b, mem_sz, rflags & 1 != 0);
+                // CMP (7) and TEST (8) only set the flags.
+                if kind < 7 {
+                    if to_mem {
+                        io.mmio_write(gpa, &result.to_le_bytes()[..n]);
+                    } else {
+                        self.gp_write(reg, mem_sz, has_rex, result)?;
+                    }
+                }
+                self.set_reg(HV_X86_RFLAGS, (rflags & !ALU_FLAGS) | flags)?;
+            }
+            Op::Xchg { reg, mem_sz } => {
+                let n = mem_sz as usize;
+                let mut data = [0u8; 8];
+                io.mmio_read(gpa, &mut data[..n]);
+                let v = self.gp_read(reg, mem_sz, has_rex)?;
+                io.mmio_write(gpa, &v.to_le_bytes()[..n]);
+                self.gp_write(reg, mem_sz, has_rex, u64::from_le_bytes(data))?;
+            }
         }
         self.stats.mmio += 1;
 
@@ -1174,17 +1334,79 @@ impl HvfVcpu {
 
     /// Injects a pending PIC vector, or asks for an interrupt-window exit.
     fn inject_interrupt(&mut self, io: &mut dyn IoHandler) -> Result<()> {
-        if !io.interrupt_pending() {
+        let apic = self.lapic.clone();
+        // An event left over from an exit in the middle of its delivery
+        // (see `requeue_vectoring`) goes first; nothing else fits this entry.
+        let busy = self.vmread(VMCS_ENTRY_INTR_INFO)? & (1 << 31) != 0;
+        if let Some(a) = &apic {
+            let nmi_ok = self.vmread(VMCS_GUEST_INTERRUPTIBILITY)?
+                & (INT_BLOCK_NMI | INT_BLOCK_STI | INT_BLOCK_MOVSS)
+                == 0;
+            if !busy && nmi_ok && a.take_nmi() {
+                return self.vmwrite(VMCS_ENTRY_INTR_INFO, NMI_ENTRY);
+            }
+        }
+        let pic_ok = apic.as_ref().is_none_or(|a| a.pic_passes());
+        let wanted = |io: &mut dyn IoHandler| {
+            apic.as_ref().is_some_and(|a| a.pending(false).is_some())
+                || (pic_ok && io.interrupt_pending())
+        };
+        if !wanted(io) {
             return Ok(());
         }
-        if self.interruptible()? {
-            if let Some(vector) = io.acknowledge_interrupt() {
-                self.vmwrite(VMCS_ENTRY_INTR_INFO, ext_int_entry(vector))?;
-                self.stats.injected += 1;
+        if busy || !self.interruptible()? {
+            return self.set_intr_window(true);
+        }
+        // Local APIC vectors (I/O APIC, timer, IPIs) before the PIC's.
+        let vector = match apic.as_ref().and_then(|a| a.pending(true)) {
+            Some(v) => Some(v),
+            None if pic_ok => io.acknowledge_interrupt(),
+            None => None,
+        };
+        if let Some(vector) = vector {
+            self.vmwrite(VMCS_ENTRY_INTR_INFO, ext_int_entry(vector))?;
+            self.stats.injected += 1;
+            if io_trace_on() {
+                log::warn!("{:.6} inject vector {vector:#x}", trace_clock());
             }
-            self.set_intr_window(false)
-        } else {
-            self.set_intr_window(true)
+        }
+        // Another one waiting comes back at the next interrupt window.
+        let more = wanted(io);
+        self.set_intr_window(more)
+    }
+
+    /// An exit that interrupted the delivery of an event (an interrupt, an
+    /// exception, a software INT) — a host interrupt or a not-yet-built EPT
+    /// page for the stack or the IDT — leaves it in the IDT-vectoring
+    /// information: inject it again on the next entry, or it is lost.
+    fn requeue_vectoring(&self) -> Result<()> {
+        let info = self.vmread(VMCS_IDT_VECTORING_INFO)?;
+        if info & (1 << 31) == 0 {
+            return Ok(());
+        }
+        if info & (1 << 11) != 0 {
+            let err = self.vmread(VMCS_IDT_VECTORING_ERROR)?;
+            self.vmwrite(VMCS_ENTRY_EXCEPTION_ERROR, err)?;
+        }
+        // Software interrupts and exceptions need their instruction length.
+        if matches!(info >> 8 & 7, 4..=6) {
+            let len = self.vmread(VMCS_EXIT_INSTRUCTION_LENGTH)?;
+            self.vmwrite(VMCS_ENTRY_INST_LENGTH, len)?;
+        }
+        self.vmwrite(VMCS_ENTRY_INTR_INFO, info & !(1 << 12))
+    }
+
+    /// HLT with interrupts on: sleep until something can be delivered.
+    fn halt(&mut self, io: &mut dyn IoHandler) {
+        let Some(apic) = self.lapic.clone().filter(|a| !a.pic_only()) else {
+            return io.wait_for_interrupt();
+        };
+        let start = std::time::Instant::now();
+        while !io.should_stop() && start.elapsed() < std::time::Duration::from_millis(100) {
+            if apic.pending(false).is_some() || (apic.pic_passes() && io.interrupt_pending()) {
+                return;
+            }
+            apic.wait(std::time::Duration::from_millis(2));
         }
     }
 
@@ -1215,7 +1437,11 @@ impl HvfVcpu {
             // Hide x2APIC, TSC deadline, MONITOR/MWAIT and the local APIC
             // (PIC only).
             r[2] &= !(1 << 3 | 1 << 21 | 1 << 24);
-            r[3] &= !(1 << 9);
+            if self.lapic.is_none() {
+                r[3] &= !(1 << 9);
+            }
+            // Initial APIC ID 0, the only processor (not the host's ID).
+            r[1] &= 0x00FF_FFFF;
             // Advertise that a hypervisor is present (ECX bit 31). Linux then
             // takes its virtualization-aware paths and skips probing host
             // model-specific hardware it would otherwise assume is wired up —
@@ -1262,6 +1488,13 @@ impl HvfVcpu {
             self.set_reg(HV_X86_RDX, efer >> 32)?;
             return self.advance_rip();
         }
+        if let (0x1B, Some(apic)) = (msr, &self.lapic) {
+            // IA32_APIC_BASE.
+            let v = apic.base_msr();
+            self.set_reg(HV_X86_RAX, v & 0xFFFF_FFFF)?;
+            self.set_reg(HV_X86_RDX, v >> 32)?;
+            return self.advance_rip();
+        }
         // Unknown MSRs read as zero rather than faulting: injecting a #GP
         // during early firmware, before its handler is ready, triples the
         // fault. MTRRs and the like are reported absent, which guests accept.
@@ -1282,6 +1515,10 @@ impl HvfVcpu {
             // control) from the guest's real mode.
             self.vmwrite(VMCS_GUEST_IA32_EFER, value & !EFER_LMA)?;
             self.sync_entry_long_mode()?;
+            return self.advance_rip();
+        }
+        if let (0x1B, Some(apic)) = (msr, &self.lapic) {
+            apic.set_base_msr(value);
             return self.advance_rip();
         }
         // Unknown MSR writes are ignored (see handle_rdmsr).
@@ -1310,12 +1547,11 @@ impl HvfVcpu {
             return self.handle_string_io(io, size, is_in, rep, port);
         }
         let mask = crate::devices::size_mask(size) as u64;
-        let trace = std::env::var_os("CB_HVF_IOTRACE").is_some()
-            && (300_000..300_400).contains(&self.stats.io);
+        let trace = io_trace_on();
         if is_in {
             let v = io.io_in(port, size) as u64 & mask;
             if trace {
-                log::debug!("IO in  {port:#06x}/{size} = {v:#x}");
+                log::warn!("{:.6} IO in  {port:#06x}/{size} = {v:#x}", trace_clock());
             }
             let rax = self.reg(HV_X86_RAX)?;
             self.set_reg(HV_X86_RAX, (rax & !mask) | v)?;
@@ -1323,7 +1559,7 @@ impl HvfVcpu {
             let rax = self.reg(HV_X86_RAX)?;
             let v = rax & mask;
             if trace {
-                log::debug!("IO out {port:#06x}/{size} = {v:#x}");
+                log::warn!("{:.6} IO out {port:#06x}/{size} = {v:#x}", trace_clock());
             }
             io.io_out(port, size, v as u32);
         }
@@ -1417,11 +1653,36 @@ impl HvfVcpu {
         let mut index = full_index & amask;
         let mut buf = [0u8; 4];
         let n = size as usize;
+        let mut chunk = Vec::new();
         while count > 0 {
             // `base + index` is the linear address; translate it through the
             // guest page tables (identity when paging is off) so the transfer
             // lands at the right guest-physical page.
             let addr = base.wrapping_add(index);
+            // Fast path, upwards: every element left in this page at once,
+            // with one translation, one bulk transfer and one copy. A CD
+            // read in PIO mode moves 62 KB with one REP INSW; element by
+            // element (a page walk and a device call for each 2 bytes) that
+            // took ~70 ms, and the Windows installer, which reads its CD
+            // this way, crawled.
+            let off = addr & 0xFFF;
+            let fit = (0x1000 - off) / n as u64;
+            let k = fit.min(count);
+            if !down && k > 1 && index + k * n as u64 - 1 <= amask {
+                let pa = self.translate(addr)?;
+                let bytes = k as usize * n;
+                chunk.resize(bytes, 0);
+                if is_in {
+                    io.io_in_bulk(port, size, &mut chunk);
+                    self.mem.write(pa, &chunk);
+                } else {
+                    self.mem.read(pa, &mut chunk);
+                    io.io_out_bulk(port, size, &chunk);
+                }
+                index = (index + k * n as u64) & amask;
+                count -= k;
+                continue;
+            }
             if is_in {
                 let v = io.io_in(port, size);
                 buf[..n].copy_from_slice(&v.to_le_bytes()[..n]);
@@ -1482,6 +1743,10 @@ impl Vcpu for HvfVcpu {
             }
             self.stats.exits += 1;
             let reason = self.vmread(VMCS_EXIT_REASON)? & 0xFFFF;
+            self.requeue_vectoring()?;
+            if std::env::var_os("CB_HVF_SAMPLE").is_some() {
+                self.sample(reason);
+            }
             match reason {
                 EXIT_IO => self.handle_io(io)?,
                 EXIT_HLT => {
@@ -1490,7 +1755,7 @@ impl Vcpu for HvfVcpu {
                         return Ok(CpuExit::Halted);
                     }
                     self.advance_rip()?;
-                    io.wait_for_interrupt();
+                    self.halt(io);
                 }
                 EXIT_CPUID => self.handle_cpuid()?,
                 EXIT_RDMSR => self.handle_rdmsr()?,
@@ -1501,7 +1766,14 @@ impl Vcpu for HvfVcpu {
                 EXIT_EPT_VIOLATION | EXIT_EPT_MISCONFIG => {
                     let gpa = self.vmread(VMCS_GUEST_PHYSICAL_ADDRESS)?;
                     let rip = self.reg(HV_X86_RIP).unwrap_or(0);
-                    if self.mem.is_mapped(gpa, 1) {
+                    // A write to a read-only region: the device takes it.
+                    let qual = self.vmread(VMCS_EXIT_QUALIFICATION)?;
+                    let rom_write = qual & 2 != 0
+                        && self.mem.regions().iter().any(|r| {
+                            r.read_only
+                                && r.gpa().is_some_and(|g| (g..g + r.size).contains(&gpa))
+                        });
+                    if self.mem.is_mapped(gpa, 1) && !rom_write {
                         // A mapped page: let Hypervisor.framework fault it in.
                         let key = (rip, gpa);
                         if last_ept == Some(key) {
@@ -1528,7 +1800,13 @@ impl Vcpu for HvfVcpu {
                             .collect();
                         log::debug!("MMIO unmapped gpa {gpa:#x} rip {rip:#x}; regions: {regs:?}");
                     }
-                    self.emulate_mmio(gpa, io)?;
+                    match self.lapic.clone() {
+                        Some(apic) if apic.page() == Some(gpa & !0xFFF) => {
+                            let mut aio = ApicIo { io, apic: &apic };
+                            self.emulate_mmio(gpa, &mut aio)?;
+                        }
+                        _ => self.emulate_mmio(gpa, io)?,
+                    }
                 }
                 EXIT_EXCEPTION => {
                     return Err(VmmError::Backend(format!(
@@ -1623,6 +1901,12 @@ impl Vcpu for HvfVcpu {
         })
     }
 
+    fn apic_sink(&self) -> Option<crate::devices::ioapic::ApicSink> {
+        self.lapic
+            .clone()
+            .map(|a| a as crate::devices::ioapic::ApicSink)
+    }
+
     fn kicker(&self) -> Kicker {
         let slot = self.kick.clone();
         Arc::new(move || {
@@ -1656,6 +1940,578 @@ impl Drop for HvfVcpu {
             unsafe {
                 let _ = hv_vcpu_destroy(id);
             }
+        }
+    }
+}
+
+/// The arithmetic flags: CF PF AF ZF SF OF.
+const ALU_FLAGS: u64 = 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 11;
+
+/// An ALU operation of the 0x00-0x3F family (`kind` 0 ADD, 1 OR, 2 ADC,
+/// 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP; 8 TEST) on `size` bytes: the result and
+/// the flags it sets, as the processor computes them.
+fn alu(kind: u8, a: u64, b: u64, size: u8, carry: bool) -> (u64, u64) {
+    let bits = size as u32 * 8;
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let sign = 1u64 << (bits - 1);
+    let (a, b) = (a & mask, b & mask);
+    let c = carry as u64;
+    let (r, cf, of) = match kind {
+        0 | 2 => {
+            let c = if kind == 2 { c } else { 0 };
+            let full = a as u128 + b as u128 + c as u128;
+            let r = full as u64 & mask;
+            (r, full > mask as u128, (a ^ r) & (b ^ r) & sign != 0)
+        }
+        3 | 5 | 7 => {
+            let c = if kind == 3 { c } else { 0 };
+            let r = a.wrapping_sub(b).wrapping_sub(c) & mask;
+            let borrow = (a as u128) < b as u128 + c as u128;
+            (r, borrow, (a ^ b) & (a ^ r) & sign != 0)
+        }
+        1 => (a | b, false, false),
+        6 => (a ^ b, false, false),
+        _ => (a & b, false, false), // AND, TEST
+    };
+    let mut f = 0u64;
+    if cf {
+        f |= 1;
+    }
+    if (r as u8).count_ones() % 2 == 0 {
+        f |= 1 << 2;
+    }
+    if matches!(kind, 0 | 2 | 3 | 5 | 7) && (a ^ b ^ r) & 0x10 != 0 {
+        f |= 1 << 4;
+    }
+    if r == 0 {
+        f |= 1 << 6;
+    }
+    if r & sign != 0 {
+        f |= 1 << 7;
+    }
+    if of {
+        f |= 1 << 11;
+    }
+    (r, f)
+}
+
+/// Routes the accesses to the local APIC's page to the emulated APIC and
+/// everything else to the machine.
+struct ApicIo<'a> {
+    io: &'a mut dyn IoHandler,
+    apic: &'a lapic::Lapic,
+}
+
+impl ApicIo<'_> {
+    fn apic_offset(&self, addr: u64) -> Option<u64> {
+        self.apic
+            .page()
+            .filter(|p| addr & !0xFFF == *p)
+            .map(|_| addr & 0xFFF)
+    }
+}
+
+impl IoHandler for ApicIo<'_> {
+    fn io_in(&mut self, port: u16, size: u8) -> u32 {
+        self.io.io_in(port, size)
+    }
+    fn io_out(&mut self, port: u16, size: u8, value: u32) {
+        self.io.io_out(port, size, value)
+    }
+    fn mmio_read(&mut self, addr: u64, data: &mut [u8]) {
+        match self.apic_offset(addr) {
+            Some(off) => self.apic.mmio_read(off, data),
+            None => self.io.mmio_read(addr, data),
+        }
+    }
+    fn mmio_write(&mut self, addr: u64, data: &[u8]) {
+        match self.apic_offset(addr) {
+            Some(off) => {
+                if let Some(vector) = self.apic.mmio_write(off, data) {
+                    self.io.apic_eoi(vector);
+                }
+            }
+            None => self.io.mmio_write(addr, data),
+        }
+    }
+    fn should_stop(&self) -> bool {
+        self.io.should_stop()
+    }
+    fn interrupt_pending(&mut self) -> bool {
+        self.io.interrupt_pending()
+    }
+    fn acknowledge_interrupt(&mut self) -> Option<u8> {
+        self.io.acknowledge_interrupt()
+    }
+    fn wait_for_interrupt(&mut self) {
+        self.io.wait_for_interrupt()
+    }
+    fn apic_eoi(&mut self, vector: u8) {
+        self.io.apic_eoi(vector)
+    }
+}
+
+/// A local APIC in software. Hypervisor.framework on Intel emulates none,
+/// and Windows 8 and later (whose only HAL is the APIC one) stop at boot
+/// without it. One processor: APIC ID 0, physical and logical destination
+/// match it, IPIs reach only itself.
+mod lapic {
+    use super::KickSlot;
+    use crate::devices::ioapic::{ApicMessage, LocalApic};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    /// Default base of the APIC page (IA32_APIC_BASE).
+    pub const BASE: u64 = 0xFEE0_0000;
+    /// IA32_APIC_BASE: bootstrap processor, globally enabled.
+    const BASE_MSR_RESET: u64 = BASE | 1 << 8 | 1 << 11;
+    /// The timer counts at this rate before the divider (a 100 MHz bus).
+    const TIMER_HZ: u64 = 100_000_000;
+    const MASKED: u32 = 1 << 16;
+
+    const LVT_TIMER: usize = 0;
+    const LVT_THERMAL: usize = 1;
+    const LVT_PERF: usize = 2;
+    const LVT_LINT0: usize = 3;
+    const LVT_LINT1: usize = 4;
+    const LVT_ERROR: usize = 5;
+    const LVT_CMCI: usize = 6;
+
+    struct State {
+        base_msr: u64,
+        tpr: u32,
+        svr: u32,
+        ldr: u32,
+        dfr: u32,
+        irr: [u32; 8],
+        isr: [u32; 8],
+        tmr: [u32; 8],
+        lvt: [u32; 7],
+        esr: u32,
+        icr: [u32; 2],
+        divide: u32,
+        initial: u32,
+        /// When the current count started from `initial` (armed timer).
+        start: Option<Instant>,
+        nmi: bool,
+    }
+
+    impl State {
+        fn reset() -> Self {
+            State {
+                base_msr: BASE_MSR_RESET,
+                tpr: 0,
+                svr: 0xFF,
+                ldr: 0,
+                dfr: 0xFFFF_FFFF,
+                irr: [0; 8],
+                isr: [0; 8],
+                tmr: [0; 8],
+                lvt: [MASKED; 7],
+                esr: 0,
+                icr: [0; 2],
+                divide: 0,
+                initial: 0,
+                start: None,
+                nmi: false,
+            }
+        }
+
+        fn hw_enabled(&self) -> bool {
+            self.base_msr & 1 << 11 != 0
+        }
+
+        fn sw_enabled(&self) -> bool {
+            self.hw_enabled() && self.svr & 0x100 != 0
+        }
+
+        fn highest(bits: &[u32; 8]) -> Option<u8> {
+            (0..8).rev().find_map(|i| {
+                let w = bits[i];
+                (w != 0).then(|| (i as u32 * 32 + 31 - w.leading_zeros()) as u8)
+            })
+        }
+
+        fn set(bits: &mut [u32; 8], v: u8) {
+            bits[v as usize / 32] |= 1 << (v % 32);
+        }
+
+        fn clear(bits: &mut [u32; 8], v: u8) {
+            bits[v as usize / 32] &= !(1 << (v % 32));
+        }
+
+        fn test(bits: &[u32; 8], v: u8) -> bool {
+            bits[v as usize / 32] & 1 << (v % 32) != 0
+        }
+
+        /// Processor priority: the task priority or the class in service.
+        fn ppr(&self) -> u32 {
+            let isr = Self::highest(&self.isr).map_or(0, |v| v as u32 & 0xF0);
+            if self.tpr & 0xF0 >= isr { self.tpr & 0xFF } else { isr }
+        }
+
+        fn accept(&mut self, vector: u8, level: bool) {
+            if vector < 16 {
+                self.esr |= 1 << 6; // illegal vector received
+                return;
+            }
+            Self::set(&mut self.irr, vector);
+            if level {
+                Self::set(&mut self.tmr, vector);
+            } else {
+                Self::clear(&mut self.tmr, vector);
+            }
+        }
+
+        fn divisor(&self) -> u64 {
+            let v = (self.divide & 3) | (self.divide >> 1 & 4);
+            if v == 7 { 1 } else { 2 << v }
+        }
+
+        fn period(&self) -> Duration {
+            // Up to 2^32 counts times 128 in nanoseconds: wider than u64.
+            let ticks = self.initial as u128 * self.divisor() as u128;
+            Duration::from_nanos((ticks * 1_000_000_000 / TIMER_HZ as u128).max(1) as u64)
+        }
+
+        /// Raises the timer interrupt when the count has run out.
+        fn poll_timer(&mut self, now: Instant) {
+            let Some(start) = self.start else { return };
+            let period = self.period();
+            if now < start + period {
+                return;
+            }
+            let lvt = self.lvt[LVT_TIMER];
+            if lvt & MASKED == 0 && self.sw_enabled() {
+                self.accept(lvt as u8, false);
+            }
+            self.start = if lvt >> 17 & 3 == 1 {
+                // Periodic: reload; drop a backlog the guest cannot take.
+                let mut next = start + period;
+                if now.saturating_duration_since(next) > period * 4 {
+                    next = now;
+                }
+                Some(next)
+            } else {
+                None
+            };
+        }
+
+        fn deadline(&self) -> Option<Instant> {
+            self.start.map(|s| s + self.period())
+        }
+
+        fn current_count(&self, now: Instant) -> u32 {
+            let Some(start) = self.start else { return 0 };
+            let ns = now.saturating_duration_since(start).as_nanos();
+            let ticks = ns * TIMER_HZ as u128 / 1_000_000_000 / self.divisor() as u128;
+            (self.initial as u128).saturating_sub(ticks) as u32
+        }
+
+        fn read(&self, off: u64, now: Instant) -> u32 {
+            match off {
+                0x20 => 0,                    // APIC ID 0
+                0x30 => 0x0005_0014,          // version 0x14, 6 LVT entries
+                0x80 => self.tpr,
+                0x90 => 0,                    // arbitration priority
+                0xA0 => self.ppr(),
+                0xD0 => self.ldr,
+                0xE0 => self.dfr,
+                0xF0 => self.svr,
+                0x100..=0x170 => self.isr[(off as usize - 0x100) / 16],
+                0x180..=0x1F0 => self.tmr[(off as usize - 0x180) / 16],
+                0x200..=0x270 => self.irr[(off as usize - 0x200) / 16],
+                0x280 => self.esr,
+                0x2F0 => self.lvt[LVT_CMCI],
+                0x300 => self.icr[0],
+                0x310 => self.icr[1],
+                0x320 => self.lvt[LVT_TIMER],
+                0x330 => self.lvt[LVT_THERMAL],
+                0x340 => self.lvt[LVT_PERF],
+                0x350 => self.lvt[LVT_LINT0],
+                0x360 => self.lvt[LVT_LINT1],
+                0x370 => self.lvt[LVT_ERROR],
+                0x380 => self.initial,
+                0x390 => self.current_count(now),
+                0x3E0 => self.divide,
+                _ => 0,
+            }
+        }
+
+        /// Returns the vector of a level-triggered interrupt that took an
+        /// EOI, which the I/O APIC must hear about.
+        fn write(&mut self, off: u64, v: u32, now: Instant) -> Option<u8> {
+            let lvt_mask = |s: &Self, v: u32| if s.sw_enabled() { v } else { v | MASKED };
+            match off {
+                0x80 => self.tpr = v & 0xFF,
+                0xB0 => {
+                    let vector = Self::highest(&self.isr)?;
+                    Self::clear(&mut self.isr, vector);
+                    if Self::test(&self.tmr, vector) {
+                        Self::clear(&mut self.tmr, vector);
+                        return Some(vector);
+                    }
+                }
+                0xD0 => self.ldr = v & 0xFF00_0000,
+                0xE0 => self.dfr = v | 0x0FFF_FFFF,
+                0xF0 => {
+                    self.svr = v & 0x13FF;
+                    if v & 0x100 == 0 {
+                        for l in &mut self.lvt {
+                            *l |= MASKED;
+                        }
+                    }
+                }
+                0x280 => self.esr = 0,
+                0x2F0 => self.lvt[LVT_CMCI] = lvt_mask(self, v & 0x1_07FF),
+                0x300 => {
+                    self.icr[0] = v & !(1 << 12); // delivered at once
+                    self.send_ipi();
+                }
+                0x310 => self.icr[1] = v & 0xFF00_0000,
+                0x320 => self.lvt[LVT_TIMER] = lvt_mask(self, v & 0x7_00FF),
+                0x330 => self.lvt[LVT_THERMAL] = lvt_mask(self, v & 0x1_07FF),
+                0x340 => self.lvt[LVT_PERF] = lvt_mask(self, v & 0x1_07FF),
+                0x350 => self.lvt[LVT_LINT0] = lvt_mask(self, v & 0x1_A7FF),
+                0x360 => self.lvt[LVT_LINT1] = lvt_mask(self, v & 0x1_A7FF),
+                0x370 => self.lvt[LVT_ERROR] = lvt_mask(self, v & 0x1_00FF),
+                0x380 => {
+                    self.initial = v;
+                    self.start = (v != 0).then_some(now);
+                }
+                0x3E0 => {
+                    // Keep the elapsed count across a divider change.
+                    let left = self.current_count(now);
+                    self.divide = v & 0xB;
+                    if self.start.is_some() {
+                        let done = self.initial.saturating_sub(left) as u128 * self.divisor() as u128;
+                        self.start = now.checked_sub(Duration::from_nanos(
+                            (done * 1_000_000_000 / TIMER_HZ as u128) as u64,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            None
+        }
+
+        /// An interrupt command: only this processor exists, so a fixed IPI
+        /// to itself (or to all) is the one that matters; INIT and startup
+        /// IPIs to absent processors go nowhere.
+        fn send_ipi(&mut self) {
+            let lo = self.icr[0];
+            let mode = lo >> 8 & 7;
+            let to_self = match lo >> 18 & 3 {
+                1 | 2 => true, // self, all including self
+                3 => false,    // all excluding self
+                _ => {
+                    let dest = self.icr[1] >> 24;
+                    if lo & 1 << 11 != 0 {
+                        dest & (self.ldr >> 24) != 0 || dest == 0xFF
+                    } else {
+                        dest == 0 || dest == 0xFF
+                    }
+                }
+            };
+            if !to_self {
+                return;
+            }
+            match mode {
+                0 | 1 => self.accept(lo as u8, false),
+                4 => self.nmi = true,
+                _ => {}
+            }
+        }
+    }
+
+    pub struct Lapic {
+        state: Mutex<State>,
+        /// Signalled when an interrupt arrives, for a halted processor.
+        wake: Condvar,
+        kick: Arc<KickSlot>,
+    }
+
+    impl Lapic {
+        pub fn new(kick: Arc<KickSlot>) -> Self {
+            Lapic {
+                state: Mutex::new(State::reset()),
+                wake: Condvar::new(),
+                kick,
+            }
+        }
+
+        fn lock(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn reset(&self) {
+            *self.lock() = State::reset();
+        }
+
+        pub fn base_msr(&self) -> u64 {
+            self.lock().base_msr
+        }
+
+        pub fn set_base_msr(&self, v: u64) {
+            let mut s = self.lock();
+            // Only the bootstrap flag, the global enable and the base.
+            s.base_msr = v & (0xF_FFFF_F000 | 1 << 11) | 1 << 8;
+        }
+
+        /// The page of the APIC registers, while the APIC is enabled.
+        pub fn page(&self) -> Option<u64> {
+            let s = self.lock();
+            s.hw_enabled().then_some(s.base_msr & 0xF_FFFF_F000)
+        }
+
+        /// The APIC is off (as at reset): only the PIC delivers.
+        pub fn pic_only(&self) -> bool {
+            !self.lock().sw_enabled()
+        }
+
+        /// Whether interrupts of the 8259 PIC reach the processor: with the
+        /// APIC off (as at reset), or through LINT0 in ExtINT mode (the
+        /// "virtual wire" of the firmware and of PIC-only systems).
+        pub fn pic_passes(&self) -> bool {
+            let s = self.lock();
+            if !s.sw_enabled() {
+                return true;
+            }
+            let l = s.lvt[LVT_LINT0];
+            l & MASKED == 0 && l >> 8 & 7 == 7
+        }
+
+        pub fn mmio_read(&self, off: u64, data: &mut [u8]) {
+            let v = self.lock().read(off & 0xFF0, Instant::now());
+            let b = (v >> ((off & 3) * 8)).to_le_bytes();
+            let n = data.len().min(4);
+            data[..n].copy_from_slice(&b[..n]);
+        }
+
+        /// Returns the vector of a level-triggered EOI, as `State::write`.
+        pub fn mmio_write(&self, off: u64, data: &[u8]) -> Option<u8> {
+            let mut b = [0u8; 4];
+            let n = data.len().min(4);
+            b[..n].copy_from_slice(&data[..n]);
+            self.lock().write(off & 0xFF0, u32::from_le_bytes(b), Instant::now())
+        }
+
+        /// CR8 (64-bit mode) is the task priority's class.
+        pub fn set_cr8(&self, v: u64) {
+            self.lock().tpr = (v as u32 & 0xF) << 4;
+        }
+
+        pub fn cr8(&self) -> u64 {
+            (self.lock().tpr >> 4) as u64
+        }
+
+        /// A pending NMI, taken.
+        pub fn take_nmi(&self) -> bool {
+            std::mem::take(&mut self.lock().nmi)
+        }
+
+        /// The vector to deliver now, if any; `take` moves it in service.
+        pub fn pending(&self, take: bool) -> Option<u8> {
+            let mut s = self.lock();
+            s.poll_timer(Instant::now());
+            if !s.sw_enabled() {
+                return None;
+            }
+            let v = State::highest(&s.irr)?;
+            if v as u32 & 0xF0 <= s.ppr() & 0xF0 {
+                return None;
+            }
+            if take {
+                State::clear(&mut s.irr, v);
+                State::set(&mut s.isr, v);
+            }
+            Some(v)
+        }
+
+        /// Blocks a halted processor until an interrupt is requested, the
+        /// timer runs out, or `max` passes.
+        pub fn wait(&self, max: Duration) {
+            let s = self.lock();
+            let now = Instant::now();
+            let until = s.deadline().map_or(now + max, |d| d.min(now + max));
+            let has = State::highest(&s.irr).is_some() || s.nmi;
+            if has || until <= now {
+                return;
+            }
+            let _ = self.wake.wait_timeout(s, until - now);
+        }
+
+        fn kick(&self) {
+            self.wake.notify_all();
+            if self.kick.live.load(Ordering::SeqCst) {
+                let id = self.kick.id.load(Ordering::SeqCst);
+                unsafe {
+                    let _ = super::hv_vcpu_interrupt(&id, 1);
+                }
+            }
+        }
+    }
+
+    impl LocalApic for Lapic {
+        fn deliver(&self, msg: ApicMessage) {
+            {
+                let mut s = self.lock();
+                let mine = if msg.logical {
+                    msg.destination & (s.ldr >> 24) as u8 != 0 || msg.destination == 0xFF
+                } else {
+                    msg.destination == 0 || msg.destination == 0xFF
+                };
+                // Lowest priority goes to the only processor there is.
+                if !mine && msg.delivery_mode != 1 {
+                    return;
+                }
+                match msg.delivery_mode {
+                    0 | 1 => s.accept(msg.vector, msg.level_triggered),
+                    4 => s.nmi = true,
+                    _ => return, // ExtINT arrives through the PIC path
+                }
+            }
+            self.kick();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn priorities_eoi_and_timer() {
+            let mut s = State::reset();
+            let t0 = Instant::now();
+            s.write(0xF0, 0x1FF, t0); // software enable
+            s.accept(0x41, false);
+            s.accept(0x93, true);
+            assert_eq!(State::highest(&s.irr), Some(0x93));
+            s.write(0x80, 0xA0, t0); // TPR above class 9
+            assert!(0x93 & 0xF0 <= s.ppr() & 0xF0);
+            s.write(0x80, 0, t0);
+            State::clear(&mut s.irr, 0x93);
+            State::set(&mut s.isr, 0x93);
+            assert_eq!(s.ppr(), 0x90, "in service sets the priority");
+            assert_eq!(s.write(0xB0, 0, t0), Some(0x93), "level EOI reported");
+            assert_eq!(s.ppr(), 0);
+            // One-shot timer, divide by 1: 1000 ticks = 10 us.
+            s.write(0x3E0, 0xB, t0);
+            s.write(0x320, 0x30, t0);
+            s.write(0x380, 1000, t0);
+            assert!(s.current_count(t0) == 1000);
+            s.poll_timer(t0 + Duration::from_micros(20));
+            assert!(State::test(&s.irr, 0x30));
+            assert!(s.start.is_none(), "one-shot");
+            // Self IPI.
+            s.write(0x300, 0x4_0055, t0);
+            assert!(State::test(&s.irr, 0x55));
+            // The longest count, divided by 128, does not overflow.
+            s.write(0x3E0, 0xA, t0);
+            s.write(0x380, u32::MAX, t0);
+            assert!(s.period() > Duration::from_secs(5000));
+            assert_eq!(s.current_count(t0), u32::MAX);
         }
     }
 }

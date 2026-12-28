@@ -28,6 +28,7 @@ pub mod machine;
 pub mod machine_macos;
 pub mod memory;
 pub mod net;
+pub mod remote;
 mod share;
 pub mod smbios;
 pub mod state;

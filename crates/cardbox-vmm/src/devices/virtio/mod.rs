@@ -41,7 +41,7 @@ mod queue;
 pub use blk::{VirtioBlk, VirtioBlkMmio, pci_function as blk_pci_function};
 pub use console::{AgentHandle, VirtioConsole, pci_function as console_pci_function};
 pub use fs::{TAG as FS_TAG, VirtioFs, pci_function as fs_pci_function};
-pub use gpu::{GpuHandle, VirtioGpu, upgrade_vga};
+pub use gpu::{GpuHandle, VIRTIO_VGA_ID, VirtioGpu, upgrade_vga};
 use msix::Msix;
 pub use msix::NO_VECTOR;
 pub use net::{FrameSink, VirtioNet, VirtioNetHandle, pci_function as net_pci_function};

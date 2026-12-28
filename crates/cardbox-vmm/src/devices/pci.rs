@@ -367,8 +367,12 @@ pub fn piix4_pm(pm_base: u16) -> PciFunction {
 
 /// Bochs/QEMU standard VGA (1234:1111): BAR0 is the linear framebuffer,
 /// BAR2 the registers (`devices::monitor`).
+/// PCI vendor and device of the standard VGA.
+pub const STD_VGA_ID: (u16, u16) = (0x1234, 0x1111);
+
 pub fn std_vga(vram_size: u32, framebuffer: BarSink, registers: BarSink) -> PciFunction {
-    let mut f = PciFunction::new(0x1234, 0x1111, 0x02, 0x03_00_00, 0x00);
+    let (vendor, device) = STD_VGA_ID;
+    let mut f = PciFunction::new(vendor, device, 0x02, 0x03_00_00, 0x00);
     f.set16(0x2C, 0x1AF4); // subsystem vendor (as QEMU)
     f.set16(0x2E, 0x1100);
     f.add_mem_bar(0, vram_size, true, framebuffer);

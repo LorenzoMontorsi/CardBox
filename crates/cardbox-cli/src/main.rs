@@ -1392,6 +1392,18 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
     if let Some(path) = o.control.clone() {
         spawn_control(path, control.clone())?;
     }
+    // Without a window of its own the machine can still be shown: the
+    // manager's "Visualizza" opens one connected here.
+    let font = cardbox_vmm::firmware::vga_font()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| vec![0; 4096]);
+    let _viewer = cardbox_vmm::remote::ViewerServer::start(
+        &manager.vm_dir(&cfg.name),
+        control.clone(),
+        font,
+    )
+    .map_err(|e| eprintln!("[cardbox] the machine cannot be shown in a window: {e}"))
+    .ok();
     let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let power_off = {
         let current = current.clone();

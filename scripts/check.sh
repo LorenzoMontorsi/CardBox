@@ -49,4 +49,27 @@ if command -v wsl.exe >/dev/null 2>&1 && [ "${CHECK_WSL:-1}" = 1 ]; then
            else echo 'pkg-config missing: GUI not checked'; fi"
 fi
 
+# On a Mac the Linux tests run in a VMware Fusion VM with nested KVM, if
+# there is one: Ubuntu with Rust, user "cardbox", an SSH key
+# named id_ed25519 next to the .vmx. CHECK_LINUX_VM=0 skips it.
+vmrun="/Applications/VMware Fusion.app/Contents/Library/vmrun"
+vmx="${CHECK_FUSION_VMX:-$HOME/Virtual Machines.localized/CardBoxLinux.vmwarevm/CardBoxLinux.vmx}"
+if [ "$(uname -s)" = Darwin ] && [ -x "$vmrun" ] && [ -f "$vmx" ] && [ "${CHECK_LINUX_VM:-1}" = 1 ]; then
+    step "Linux (VMware Fusion VM): tests with KVM"
+    vmdir="$(dirname "$vmx")"
+    "$vmrun" -T fusion start "$vmx" nogui || true  # already running is fine
+    trap '"$vmrun" -T fusion stop "$vmx" soft >/dev/null 2>&1 || true' EXIT
+    ip="$("$vmrun" -T fusion getGuestIPAddress "$vmx" -wait)"
+    vmssh() {
+        ssh -i "$vmdir/id_ed25519" -o UserKnownHostsFile="$vmdir/known_hosts" \
+            -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "cardbox@$ip" "$@"
+    }
+    for _ in $(seq 60); do vmssh true 2>/dev/null && break; sleep 5; done
+    rsync -az --delete --exclude target --exclude .git \
+        -e "ssh -i '$vmdir/id_ed25519' -o UserKnownHostsFile='$vmdir/known_hosts' -o StrictHostKeyChecking=accept-new" \
+        ./ "cardbox@$ip:CardBox/"
+    vmssh "cd CardBox && ~/.cargo/bin/cargo test -q -p cardbox-core -p cardbox-tpm -p cardbox-vmm -p cardbox -p cardbox-additions --locked \
+        && ~/.cargo/bin/cargo check -q -p cardbox-gui -p cardbox-additions-setup --locked"
+fi
+
 step "all checks passed"

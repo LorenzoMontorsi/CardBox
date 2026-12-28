@@ -1,0 +1,4 @@
+# macOS (Intel) only: programs run by cargo (tests, `cargo run`) are signed
+# for Hypervisor.framework first. Other platforms are not affected.
+[target.x86_64-apple-darwin]
+runner = "scripts/macos-runner.sh"

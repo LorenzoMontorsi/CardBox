@@ -85,7 +85,11 @@ Espelli il CD prima di riavviare: `./target/debug/cardbox cdrom MintHvf --eject`
 
 ## 8. Stato
 - Mint installato su `disk0.cbd` e verificato (utente/password `cardbox`, auto-login). CD espulso.
-- `check.sh` sul Mac: i 2 test hardware di `demo_boot` falliscono perché il probe vede HVF ma il backend richiede `CARDBOX_HVF=1` (noto, pre-esistente).
+- Windows 7 Starter x86 installato su HVF (`Win7x86`, utente/password `cardbox`), collaudato e spento. Prossimi: Win10 x86, Win7 x64, Win11, Debian. Una VM alla volta (Mac vecchio); usare la build **release**.
+- HVF ha ora un LAPIC software (serve a Windows 8+; `CARDBOX_HVF_APIC=0` lo spegne) e la flash UEFI in sola lettura (variabili/Secure Boot salvati).
+- Manager: pulsante "Visualizza" → porta in primo piano la finestra della VM, o per una VM headless apre `cardbox-vm --attach` (canale locale 127.0.0.1 + token in `<vm>/.viewer`).
+- `check.sh` sul Mac passa tutto: `scripts/macos-runner.sh` (via `.cargo/config.toml`) firma i test per HVF; i test Linux con KVM girano nella VM Ubuntu di VMware Fusion (`~/Virtual Machines.localized/CardBoxLinux.vmwarevm`, avviata/spenta dallo script). Con Fusion acceso, CardBox spento.
+- Mac mini M1: niente HVF (VT-x solo su Intel) → solo interprete.
 
 ## 9. Riferimenti
 - Trascrizione completa di questa conversazione (HTML): **http://www.firefile.net/cLAUDE/cardbox-conversation.html** — ragionamento interno omesso, output tool troncati, segreti redatti. Consultala solo se serve contesto storico.

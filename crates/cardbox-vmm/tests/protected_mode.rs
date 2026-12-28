@@ -188,7 +188,8 @@ fn uefi(firmware: Firmware, secure: bool) {
     let text = move || String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
     let seen = text.clone();
     let watchdog = std::thread::spawn(move || {
-        for _ in 0..600 {
+        // Up to 2 minutes: nested virtualization (a Linux VM on a Mac) is slow.
+        for _ in 0..2400 {
             std::thread::sleep(std::time::Duration::from_millis(50));
             if seen().contains("[Bds]") {
                 break;

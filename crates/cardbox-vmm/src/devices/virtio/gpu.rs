@@ -54,14 +54,17 @@ const MAX_BYTES: usize = 256 << 20;
 const MAX_IMAGES: usize = 4096;
 
 /// Adds the virtio side to the PCI function of the VGA.
+/// PCI vendor and device of the VGA once upgraded to virtio-gpu.
+pub const VIRTIO_VGA_ID: (u16, u16) = (0x1AF4, 0x1050);
+
 pub fn upgrade_vga(
     f: &mut PciFunction,
     mmio: BarSink,
     pin: PciIrq,
     sink: Option<ApicSink>,
 ) -> Interrupts {
-    f.set16(0x00, 0x1AF4);
-    f.set16(0x02, 0x1050);
+    f.set16(0x00, VIRTIO_VGA_ID.0);
+    f.set16(0x02, VIRTIO_VGA_ID.1);
     f.set8(0x08, 1); // revision: modern interface only
     f.set8(0x3D, 1); // INTA#
     super::add_interface(f, QUEUES as u16, None, mmio, pin, sink)

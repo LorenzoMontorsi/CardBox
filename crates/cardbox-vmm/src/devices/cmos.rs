@@ -56,6 +56,15 @@ fn now(local: bool) -> (u32, u32, u32, u32, u32, u32, u32) {
     civil(utc.saturating_add_signed(offset))
 }
 
+/// Register A's UIP bit at `subsec` nanoseconds into the second: the chip
+/// raises it 244 us before the once-a-second update and keeps it up through
+/// the update (1984 us). Guests time themselves on its edges: the Windows HAL
+/// waits for UIP to fall and then rise again, so an RTC that never shows an
+/// update in progress hangs it at "Starting Windows".
+fn update_in_progress(subsec: u32) -> bool {
+    subsec >= 1_000_000_000 - 244_000 || subsec < 1_984_000
+}
+
 /// Calendar date and time of `secs` seconds after 1970.
 fn civil(secs: u64) -> (u32, u32, u32, u32, u32, u32, u32) {
     let days = (secs / 86400) as i64;
@@ -153,7 +162,14 @@ impl Cmos {
             0x08 => self.encode(mo),
             0x09 => self.encode(y % 100),
             0x32 => self.encode(y / 100),
-            REG_A => self.nvram[REG_A] & 0x7F, // update never in progress
+            REG_A => {
+                let running = self.nvram[REG_A] & 0x70 == 0x20 && self.nvram[REG_B] & 0x80 == 0;
+                let subsec = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos());
+                let uip = running && update_in_progress(subsec);
+                (self.nvram[REG_A] & 0x7F) | if uip { 0x80 } else { 0 }
+            }
             REG_C => self.chipset.rtc_read_c(),
             _ => self.nvram[i],
         }
@@ -202,6 +218,16 @@ impl PortDevice for Cmos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_in_progress_window() {
+        assert!(update_in_progress(999_900_000), "244 us before the update");
+        assert!(update_in_progress(0) && update_in_progress(1_900_000), "during it");
+        assert!(!update_in_progress(2_000_000) && !update_in_progress(500_000_000));
+        let mut c = Cmos::new(ChipsetHandle::new());
+        c.nvram[REG_B] |= 0x80; // SET: updates stopped
+        assert_eq!(c.read_reg(REG_A), 0x26, "no update while SET");
+    }
 
     #[test]
     fn memory_and_clock() {

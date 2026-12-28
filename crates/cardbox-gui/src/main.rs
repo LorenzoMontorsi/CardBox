@@ -69,6 +69,10 @@ struct State {
     shown_console: Option<String>,
     /// The settings page's copy of the selected machine.
     draft: Option<settings::Draft>,
+    /// The machines and whether each runs, as last shown, and when the
+    /// folder is next checked for changes made outside the manager.
+    seen: Vec<(String, bool)>,
+    next_check: std::time::Instant,
 }
 
 /// The VM window program, next to this executable.
@@ -237,6 +241,32 @@ impl State {
             .context("nessuna macchina selezionata")
     }
 
+    /// The machines in the folder and whether each runs.
+    fn snapshot(&self) -> Vec<(String, bool)> {
+        let names = self.manager.list().unwrap_or_default();
+        names
+            .into_iter()
+            .map(|c| {
+                let running = self.is_running(&c.name);
+                (c.name, running)
+            })
+            .collect()
+    }
+
+    /// Machines created, deleted, started or stopped outside this manager
+    /// (from the command line, or a VM window opened on its own) show up
+    /// within a couple of seconds: reloads when the folder has changed.
+    fn check_outside(&mut self, ui: &AppWindow) {
+        let now = std::time::Instant::now();
+        if now < self.next_check {
+            return;
+        }
+        self.next_check = now + Duration::from_secs(2);
+        if self.snapshot() != self.seen {
+            self.reload(ui, None);
+        }
+    }
+
     /// Reloads the machine list, keeping the selection on the same name.
     fn reload(&mut self, ui: &AppWindow, select: Option<&str>) {
         let keep = select
@@ -246,6 +276,7 @@ impl State {
             Ok(v) => self.vms = v,
             Err(e) => status(ui, &format!("Impossibile leggere le macchine: {e}"), true),
         }
+        self.seen = self.vms.iter().map(|c| (c.name.clone(), self.is_running(&c.name))).collect();
         let items: Vec<VmItem> = self.vms.iter().map(|c| self.item(c)).collect();
         ui.set_vms(ModelRc::new(VecModel::from(items)));
         let idx = keep
@@ -490,6 +521,8 @@ fn main() -> Result<()> {
         consoles: HashMap::new(),
         shown_console: None,
         draft: None,
+        seen: Vec::new(),
+        next_check: std::time::Instant::now(),
     }));
     state.borrow_mut().reload(&ui, None);
     status(
@@ -856,6 +889,43 @@ fn main() -> Result<()> {
         }
     });
 
+    // Brings the window of a running machine to the front: the request is a
+    // file in the machine's folder, so any window answers, whoever opened it.
+    handler!(on_show_vm, |st, ui, i: i32| {
+        let Ok(cfg) = st.selected_index(i) else { return };
+        let request = st.manager.show_request_path(&cfg.name);
+        if let Err(e) = std::fs::write(&request, b"") {
+            status(&ui, &format!("Impossibile mostrare la finestra: {e}"), true);
+            return;
+        }
+        let weak = ui.as_weak();
+        let (name, home) = (cfg.name.clone(), st.manager.home().to_path_buf());
+        slint::Timer::single_shot(Duration::from_millis(800), move || {
+            // Not taken: no window shows this machine (started from the
+            // command line, without one), so open one connected to it.
+            if std::fs::remove_file(&request).is_err() {
+                return;
+            }
+            let opened = vm_path().and_then(|exe| {
+                let mut cmd = Command::new(exe);
+                cmd.arg("--home").arg(&home).arg("--attach").arg(&name);
+                cmd.stdin(Stdio::null()).stdout(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let mut child = cmd.spawn()?;
+                std::thread::spawn(move || child.wait());
+                Ok(())
+            });
+            if let (Err(e), Some(ui)) = (opened, weak.upgrade()) {
+                status(&ui, &format!("Impossibile mostrare '{name}': {e:#}"), true);
+            }
+        });
+    });
+
     handler!(on_open_folder, |st, ui, i: i32| {
         let r = st.selected_index(i).and_then(|cfg| {
             let dir = st.manager.vm_dir(&cfg.name);
@@ -901,6 +971,9 @@ fn main() -> Result<()> {
             }
             if let Some(msg) = ended.last() {
                 status(&ui, msg, false);
+            }
+            if !ui.global::<Settings>().get_dirty() {
+                st.check_outside(&ui);
             }
         });
     }

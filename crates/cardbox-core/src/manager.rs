@@ -141,6 +141,12 @@ impl VmManager {
         self.home.join(name)
     }
 
+    /// A file the manager creates to ask the window of a running machine to
+    /// come to the front; the window removes it when it does.
+    pub fn show_request_path(&self, name: &str) -> PathBuf {
+        self.vm_dir(name).join(".show-window")
+    }
+
     pub fn config_path(&self, name: &str) -> PathBuf {
         self.vm_dir(name).join(format!("{name}.{CONFIG_EXT}"))
     }
