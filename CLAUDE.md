@@ -60,7 +60,7 @@ Linux Mint 27 Cinnamon **avvia il desktop completo accelerato** via HVF (1280x80
 Obiettivo dell'utente: **installare Linux Mint sul disco, riavviare, e verificare che il sistema installato parta e sia tutto ok.**
 
 ### VM `MintHvf` (`~/CardBox VMs/MintHvf/`)
-- RAM **4096 MB**, 1 CPU (SMP non ancora supportato su HVF: NON mettere >1 CPU).
+- RAM **4096 MB**, 2 CPU (SMP su HVF supportato dal LAPIC software).
 - Disco destinazione: `disk0.cbd` (25 GB) su **slot 0** (già creato e collegato).
 - CD/DVD: `~/Downloads/linuxmint-27-cinnamon-64bit.iso`. Boot order: cdrom, disk.
 - Avvio: `CARDBOX_HVF=1 ./target/debug/cardbox start MintHvf --accel hw ...`
@@ -85,6 +85,7 @@ Espelli il CD prima di riavviare: `./target/debug/cardbox cdrom MintHvf --eject`
 
 ## 8. Stato
 - Mint installato su `disk0.cbd` e verificato (utente/password `cardbox`, auto-login). CD espulso.
+- Windows 11 Pro 26300 installato su HVF (`Win11`: 2 CPU, 6 GB, UEFI+Secure Boot+TPM, account locale `cardbox`/`cardbox`), senza bypass dei requisiti. Prestazioni Win x64: TPR shadow per CR8 (`CARDBOX_HVF_TPR=0` lo spegne) e orologio Hyper-V/reference TSC (`CARDBOX_HVF_HYPERV=0`). Con 8 GB di RAM guest il Mac va in swap: usare 6 GB.
 - Windows 7 Starter x86 installato su HVF (`Win7x86`, utente/password `cardbox`), collaudato e spento. Prossimi: Win10 x86, Win7 x64, Win11, Debian. Una VM alla volta (Mac vecchio); usare la build **release**.
 - HVF ha ora un LAPIC software (serve a Windows 8+; `CARDBOX_HVF_APIC=0` lo spegne) e la flash UEFI in sola lettura (variabili/Secure Boot salvati).
 - Manager: pulsante "Visualizza" → porta in primo piano la finestra della VM, o per una VM headless apre `cardbox-vm --attach` (canale locale 127.0.0.1 + token in `<vm>/.viewer`).

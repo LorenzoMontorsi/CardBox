@@ -134,8 +134,21 @@ pub fn type_text(text: &str) -> Result<Vec<Vec<u8>>, String> {
                 continue;
             }
             let name: String = chars.by_ref().take_while(|&c| c != '}').collect();
-            let (code, ext) = named_key(&name).ok_or_else(|| format!("unknown key {{{name}}}"))?;
-            out.push(stroke(code, ext, false));
+            // {shift+NAME}: the named key with Shift held, such as {shift+f10}.
+            let (key, shift) = match name.strip_prefix("shift+") {
+                Some(k) => (k, true),
+                None => (name.as_str(), false),
+            };
+            let (code, ext) = named_key(key).ok_or_else(|| format!("unknown key {{{name}}}"))?;
+            if shift {
+                // Shift pressed and released in strokes of their own, so the
+                // guest sees it held, as a hotkey needs.
+                out.push(vec![0x2A]);
+                out.push(stroke(code, ext, false));
+                out.push(vec![0xAA]);
+            } else {
+                out.push(stroke(code, ext, false));
+            }
         } else if c == '\n' {
             out.push(stroke(0x1C, false, false));
         } else {
@@ -162,5 +175,6 @@ mod tests {
         assert_eq!(k[5], [0x0D, 0x8D]);
         assert_eq!(named_key("F12"), Some((0x58, false)));
         assert!(type_text("{nope}").is_err());
+        assert_eq!(type_text("{shift+F10}").unwrap(), vec![vec![0x2A], vec![0x44, 0xC4], vec![0xAA]]);
     }
 }

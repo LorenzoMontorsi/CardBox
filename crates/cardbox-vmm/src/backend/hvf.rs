@@ -81,6 +81,7 @@ const HV_X86_RDI: u32 = 7;
 const HV_X86_RSP: u32 = 8;
 const HV_X86_RBP: u32 = 9;
 const HV_X86_R8: u32 = 10; // R8..R15 = 10..17
+const HV_X86_TPR: u32 = 49; // the TPR shadow (virtual-APIC page)
 const HV_X86_XCR0: u32 = 50; // last of hv_x86_reg_t, after CR/DR/TPR
 
 // hv_vmx_capability_t.
@@ -103,7 +104,9 @@ const VMCS_ENTRY_INTR_INFO: u32 = 0x4016;
 const VMCS_ENTRY_EXCEPTION_ERROR: u32 = 0x4018;
 const VMCS_ENTRY_INST_LENGTH: u32 = 0x401A;
 const VMCS_SEC_PROC_BASED_CTLS: u32 = 0x401E;
+const VMCS_TPR_THRESHOLD: u32 = 0x401C;
 
+const VMCS_TSC_OFFSET: u32 = 0x2010;
 const VMCS_EXIT_REASON: u32 = 0x4402;
 const VMCS_EXIT_INSTRUCTION_LENGTH: u32 = 0x440C;
 const VMCS_EXIT_INTR_INFO: u32 = 0x4404;
@@ -174,6 +177,9 @@ const PIN_NMI_EXITING: u32 = 1 << 3;
 // Primary processor-based controls.
 const CPU_INTR_WINDOW_EXITING: u32 = 1 << 2;
 const CPU_HLT_EXITING: u32 = 1 << 7;
+const CPU_CR8_LOAD_EXITING: u32 = 1 << 19;
+const CPU_CR8_STORE_EXITING: u32 = 1 << 20;
+const CPU_TPR_SHADOW: u32 = 1 << 21;
 const CPU_UNCOND_IO_EXITING: u32 = 1 << 24;
 const CPU_ACTIVATE_SECONDARY: u32 = 1 << 31;
 
@@ -200,6 +206,7 @@ const EXIT_CPUID: u64 = 10;
 const EXIT_HLT: u64 = 12;
 const EXIT_CR_ACCESS: u64 = 28;
 const EXIT_IO: u64 = 30;
+const EXIT_TPR_BELOW_THRESHOLD: u64 = 43;
 const EXIT_RDMSR: u64 = 31;
 const EXIT_WRMSR: u64 = 32;
 const EXIT_EPT_VIOLATION: u64 = 48;
@@ -294,9 +301,13 @@ pub fn probe() -> std::result::Result<(), String> {
 /// WHP) CardBox runs one virtual machine per process.
 struct Vm {
     mem: Arc<GuestMemory>,
+    /// Guest memory has been mapped (by the first vCPU created).
+    memory_mapped: Mutex<bool>,
     /// Where each region is mapped, guarded for the movable BARs.
     mapped: Mutex<Vec<Option<u64>>>,
     mem_generation: AtomicU64,
+    /// Hyper-V enlightenments shared by all processors (None: turned off).
+    hv: Option<Mutex<hyperv::Partition>>,
 }
 
 static VM_LIVE: AtomicBool = AtomicBool::new(false);
@@ -373,8 +384,15 @@ struct KickSlot {
 pub struct HvfVcpu {
     vm: Arc<Vm>,
     mem: Arc<GuestMemory>,
-    /// 0 for the single PIC-only processor.
+    /// Processor number and APIC ID; 0 is the bootstrap processor.
     index: u32,
+    /// Processors in the machine.
+    cpus: u32,
+    /// An application processor has received its startup IPI (the
+    /// bootstrap processor always runs).
+    started: bool,
+    /// All the local APICs, for the I/O APIC.
+    apic_bus: Option<Arc<lapic::Bus>>,
     /// The Hypervisor.framework vCPU id, created lazily on the run thread.
     id: Option<HvVcpuid>,
     kick: Arc<KickSlot>,
@@ -387,6 +405,10 @@ pub struct HvfVcpu {
     msr_hist: std::collections::HashMap<(u32, bool), u64>,
     /// CB_HVF_IOHIST is set (read once: it is checked on hot paths).
     hist_on: bool,
+    /// CR8 goes to the TPR shadow without exits (see `setup_vmcs`).
+    tpr_shadow: bool,
+    /// CB_HVF_SAMPLE is set (read once: it is checked on every exit).
+    sample_on: bool,
     /// Diagnostic sampling (CB_HVF_SAMPLE): when the next sample is due.
     sample_at: Option<std::time::Instant>,
     /// The local APIC, emulated here (see `lapic`); None runs PIC-only
@@ -437,9 +459,9 @@ impl HvfVcpu {
                 "the HVF backend is experimental; set CARDBOX_HVF=1 to try it".into(),
             ));
         }
-        if count > 1 {
-            log::warn!("HVF backend runs 1 vCPU (PIC only) instead of {count}");
-        }
+        let apic = std::env::var("CARDBOX_HVF_APIC").map_or(true, |v| v != "0");
+        // Several processors talk through their local APICs.
+        let count = if apic { count.clamp(1, 32) } else { 1 };
         if VM_LIVE.swap(true, Ordering::SeqCst) {
             return Err(VmmError::HwUnavailable(
                 "another Hypervisor.framework VM is already running in this process".into(),
@@ -463,29 +485,47 @@ impl HvfVcpu {
         // after the vCPU exists, which some Hypervisor.framework versions
         // need for the EPT to take the mappings.
         let vm = Arc::new(Vm {
+            memory_mapped: Mutex::new(false),
+            hv: std::env::var("CARDBOX_HVF_HYPERV")
+                .map_or(true, |v| v != "0")
+                .then(|| Mutex::new(hyperv::Partition::default())),
             mapped: Mutex::new(mem.regions().iter().map(|r| r.gpa()).collect()),
             mem_generation: AtomicU64::new(mem.generation()),
             mem: mem.clone(),
         });
-        let kick = Arc::new(KickSlot {
-            id: AtomicU32::new(0),
-            live: AtomicBool::new(false),
-        });
-        let apic = std::env::var("CARDBOX_HVF_APIC").map_or(true, |v| v != "0");
-        Ok(vec![HvfVcpu {
-            vm,
-            mem,
-            index: 0,
-            id: None,
-            lapic: apic.then(|| Arc::new(lapic::Lapic::new(kick.clone()))),
-            kick,
-            boot: None,
-            stats: Stats::default(),
-            io_hist: std::collections::HashMap::new(),
-            msr_hist: std::collections::HashMap::new(),
-            hist_on: std::env::var_os("CB_HVF_IOHIST").is_some(),
-            sample_at: None,
-        }])
+        let kicks: Vec<Arc<KickSlot>> = (0..count)
+            .map(|_| {
+                Arc::new(KickSlot {
+                    id: AtomicU32::new(0),
+                    live: AtomicBool::new(false),
+                })
+            })
+            .collect();
+        let bus = apic.then(|| lapic::Bus::new(&kicks));
+        let hist_on = std::env::var_os("CB_HVF_IOHIST").is_some();
+        Ok(kicks
+            .into_iter()
+            .enumerate()
+            .map(|(i, kick)| HvfVcpu {
+                vm: vm.clone(),
+                mem: mem.clone(),
+                index: i as u32,
+                cpus: count,
+                started: i == 0,
+                lapic: bus.as_ref().map(|b| b.cpu(i)),
+                apic_bus: bus.clone(),
+                id: None,
+                kick,
+                boot: None,
+                stats: Stats::default(),
+                io_hist: std::collections::HashMap::new(),
+                msr_hist: std::collections::HashMap::new(),
+                hist_on,
+                tpr_shadow: false,
+                sample_on: std::env::var_os("CB_HVF_SAMPLE").is_some(),
+                sample_at: None,
+            })
+            .collect())
     }
 
     fn id(&self) -> HvVcpuid {
@@ -561,10 +601,17 @@ impl HvfVcpu {
                 log::warn!("HVF: MSR {msr:#x} cannot be native ({rc:#x})");
             }
         }
-        // Map guest memory now, on the run thread, after the vCPU exists.
-        for r in self.mem.regions() {
-            if let Some(gpa) = r.gpa() {
-                Vm::map_region(r, gpa)?;
+        // Map guest memory now, on the run thread, after a vCPU exists;
+        // once for the VM, by whichever processor comes first.
+        {
+            let mut done = self.vm.memory_mapped.lock().unwrap_or_else(|e| e.into_inner());
+            if !*done {
+                for r in self.mem.regions() {
+                    if let Some(gpa) = r.gpa() {
+                        Vm::map_region(r, gpa)?;
+                    }
+                }
+                *done = true;
             }
         }
         self.setup_vmcs()?;
@@ -575,7 +622,7 @@ impl HvfVcpu {
         Ok(())
     }
 
-    fn setup_vmcs(&self) -> Result<()> {
+    fn setup_vmcs(&mut self) -> Result<()> {
         // Read-modify-write every control field: Hypervisor.framework has
         // already set up EPT, the EPT pointer and the unrestricted guest, so
         // add only the exits CardBox needs and keep everything else it
@@ -590,14 +637,25 @@ impl HvfVcpu {
         // Writing those fields back disturbs its EPT, so only the primary
         // controls are changed, to add HLT and I/O exiting.
         let proc1 = self.vmread(VMCS_PRI_PROC_BASED_CTLS)?;
-        self.vmwrite(
-            VMCS_PRI_PROC_BASED_CTLS,
-            add(
-                proc1,
-                read_cap(HV_VMX_CAP_PROCBASED)?,
-                CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_ACTIVATE_SECONDARY,
-            ),
-        )?;
+        let cap = read_cap(HV_VMX_CAP_PROCBASED)?;
+        let mut want = proc1 as u32 | CPU_HLT_EXITING | CPU_UNCOND_IO_EXITING | CPU_ACTIVATE_SECONDARY;
+        // Windows x64 keeps its IRQL in CR8 and changes it all the time: with
+        // the TPR shadow those moves stay in the guest instead of exiting
+        // (one exit each, the bulk of them, otherwise). CARDBOX_HVF_TPR=0
+        // keeps the exits.
+        let shadow = self.lapic.is_some()
+            && std::env::var("CARDBOX_HVF_TPR").map_or(true, |v| v != "0")
+            && (cap >> 32) as u32 & CPU_TPR_SHADOW != 0
+            && cap as u32 & (CPU_CR8_LOAD_EXITING | CPU_CR8_STORE_EXITING) == 0;
+        if shadow {
+            want = (want | CPU_TPR_SHADOW) & !(CPU_CR8_LOAD_EXITING | CPU_CR8_STORE_EXITING);
+        }
+        self.vmwrite(VMCS_PRI_PROC_BASED_CTLS, cap2ctrl(cap, want) as u64)?;
+        self.tpr_shadow = shadow
+            && self.vmread(VMCS_PRI_PROC_BASED_CTLS)? as u32 & CPU_TPR_SHADOW != 0;
+        if self.tpr_shadow {
+            self.vmwrite(VMCS_TPR_THRESHOLD, 0)?;
+        }
 
         // Enable RDTSCP in the secondary controls: otherwise the instruction
         // faults with #UD in the guest, and Linux executes it very early (the
@@ -723,6 +781,55 @@ impl HvfVcpu {
         Ok(())
     }
 
+    /// Before an entry: the TPR shadow takes the APIC's task priority (which
+    /// an APIC register write may have changed), and the threshold makes the
+    /// guest exit when it lowers it below an interrupt that waits for that.
+    fn push_tpr(&self) -> Result<()> {
+        let Some(apic) = self.lapic.as_ref().filter(|_| self.tpr_shadow) else {
+            return Ok(());
+        };
+        let tpr = apic.tpr();
+        self.set_reg(HV_X86_TPR, tpr as u64)?;
+        let class = apic.blocked_class().map_or(0, |c| c.min((tpr >> 4) as u8));
+        self.vmwrite(VMCS_TPR_THRESHOLD, class as u64)
+    }
+
+    /// After an exit: the guest's CR8 moves landed in the TPR shadow.
+    fn pull_tpr(&self) -> Result<()> {
+        if let Some(apic) = self.lapic.as_ref().filter(|_| self.tpr_shadow) {
+            apic.set_tpr(self.reg(HV_X86_TPR)? as u32);
+        }
+        Ok(())
+    }
+
+    /// An application processor starts, after INIT and a startup IPI, in
+    /// real mode at `page` << 12 (CS = page << 8, IP = 0).
+    fn start_at(&mut self, page: u8) -> Result<()> {
+        let cs = (page as u16) << 8;
+        let state = BootState {
+            cs,
+            cs_base: (cs as u32) << 4,
+            ..Default::default()
+        };
+        self.vmwrite(VMCS_ENTRY_INTR_INFO, 0)?;
+        self.apply_boot_state(&state)?;
+        self.started = true;
+        log::debug!("HVF: processor {} started at {:#x}", self.index, (cs as u32) << 4);
+        Ok(())
+    }
+
+    /// Destroys the vCPU on its own thread (it is created again, waiting
+    /// for a startup, if the processor runs again).
+    fn destroy_vcpu(&mut self) {
+        self.kick.live.store(false, Ordering::SeqCst);
+        if let Some(id) = self.id.take() {
+            unsafe {
+                let _ = hv_vcpu_destroy(id);
+            }
+        }
+        self.started = false;
+    }
+
     /// Puts the FPU/SSE state in its power-on values. A new vCPU of
     /// Hypervisor.framework starts with it all zero: MXCSR 0 unmasks every
     /// SIMD exception, and with CR4.OSXMMEXCPT still clear an inexact SSE
@@ -843,8 +950,9 @@ impl HvfVcpu {
         let r = |x: u32| self.reg(x).unwrap_or(0);
         let gpa = g(VMCS_GUEST_PHYSICAL_ADDRESS);
         log::warn!(
-            "sample: reason={reason} qual={:#x} gpa={gpa:#x} mapped={} rip={:#x} cs={:#x} cr0={:#x} \
-             cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} rax={:#x} rcx={:#x} {:?}",
+            "sample: cpu{} reason={reason} qual={:#x} gpa={gpa:#x} mapped={} rip={:#x} cs={:#x} cr0={:#x} \
+             cr3={:#x} cr4={:#x} efer={:#x} rflags={:#x} rax={:#x} rcx={:#x} tpr={:#x} {:?}",
+            self.index,
             g(VMCS_EXIT_QUALIFICATION),
             self.mem.is_mapped(gpa, 1),
             r(HV_X86_RIP),
@@ -856,6 +964,7 @@ impl HvfVcpu {
             r(HV_X86_RFLAGS),
             r(HV_X86_RAX),
             r(HV_X86_RCX),
+            if self.tpr_shadow { r(HV_X86_TPR) } else { self.lapic.as_ref().map_or(0, |a| a.tpr() as u64) },
             self.stats
         );
         if !self.io_hist.is_empty() {
@@ -1498,7 +1607,10 @@ impl HvfVcpu {
         };
         let start = std::time::Instant::now();
         while !io.should_stop() && start.elapsed() < std::time::Duration::from_millis(100) {
-            if apic.pending(false).is_some() || (apic.pic_passes() && io.interrupt_pending()) {
+            if apic.pending(false).is_some()
+                || apic.has_event()
+                || (apic.pic_passes() && io.interrupt_pending())
+            {
                 return;
             }
             apic.wait(std::time::Duration::from_millis(2));
@@ -1524,6 +1636,16 @@ impl HvfVcpu {
     fn handle_cpuid(&mut self) -> Result<()> {
         let leaf = self.reg(HV_X86_RAX)? as u32;
         let subleaf = self.reg(HV_X86_RCX)? as u32;
+        if (0x4000_0000..0x4000_0100).contains(&leaf) {
+            // The hypervisor's own leaves: Hyper-V's, or none.
+            let r = if self.vm.hv.is_some() { hyperv::cpuid(leaf, self.cpus) } else { [0; 4] };
+            self.set_reg(HV_X86_RAX, r[0] as u64)?;
+            self.set_reg(HV_X86_RBX, r[1] as u64)?;
+            self.set_reg(HV_X86_RCX, r[2] as u64)?;
+            self.set_reg(HV_X86_RDX, r[3] as u64)?;
+            self.stats.cpuid += 1;
+            return self.advance_rip();
+        }
         // SAFETY: CPUID is always available on x86-64.
         #[allow(unused_unsafe)]
         let host = unsafe { std::arch::x86_64::__cpuid_count(leaf, subleaf) };
@@ -1535,7 +1657,7 @@ impl HvfVcpu {
             if self.lapic.is_none() {
                 r[3] &= !(1 << 9);
             }
-            // Initial APIC ID 0, the only processor (not the host's ID).
+            // Not the host's APIC ID: cpuid_topology below puts this one's.
             r[1] &= 0x00FF_FFFF;
             // Advertise that a hypervisor is present (ECX bit 31). Linux then
             // takes its virtualization-aware paths and skips probing host
@@ -1564,7 +1686,7 @@ impl HvfVcpu {
             r = [0, 0, 0, 0];
         }
         let amd = crate::cpu::host_is_amd();
-        r = crate::cpu::cpuid_topology(leaf, subleaf, self.index, 1, amd, r);
+        r = crate::cpu::cpuid_topology(leaf, subleaf, self.index, self.cpus, amd, r);
         self.set_reg(HV_X86_RAX, r[0] as u64)?;
         self.set_reg(HV_X86_RBX, r[1] as u64)?;
         self.set_reg(HV_X86_RCX, r[2] as u64)?;
@@ -1589,6 +1711,11 @@ impl HvfVcpu {
         if let (0x1B, Some(apic)) = (msr, &self.lapic) {
             // IA32_APIC_BASE.
             let v = apic.base_msr();
+            self.set_reg(HV_X86_RAX, v & 0xFFFF_FFFF)?;
+            self.set_reg(HV_X86_RDX, v >> 32)?;
+            return self.advance_rip();
+        }
+        if let Some(v) = self.hv_rdmsr(msr)? {
             self.set_reg(HV_X86_RAX, v & 0xFFFF_FFFF)?;
             self.set_reg(HV_X86_RDX, v >> 32)?;
             return self.advance_rip();
@@ -1622,6 +1749,9 @@ impl HvfVcpu {
             apic.set_base_msr(value);
             return self.advance_rip();
         }
+        if self.hv_wrmsr(msr, value) {
+            return self.advance_rip();
+        }
         // Unknown MSR writes are ignored (see handle_rdmsr).
         let _ = value;
         self.advance_rip()
@@ -1650,6 +1780,69 @@ impl HvfVcpu {
             self.vmwrite(VMCS_ENTRY_INST_LENGTH, len)?;
         }
         self.vmwrite(VMCS_ENTRY_INTR_INFO, info & 0x8000_0FFF)
+    }
+
+    /// The guest's TSC now (the host's plus this vCPU's offset).
+    fn guest_tsc(&self) -> Result<u64> {
+        // SAFETY: RDTSC is always available on x86-64.
+        let host = unsafe { std::arch::x86_64::_rdtsc() };
+        Ok(host.wrapping_add(self.vmread(VMCS_TSC_OFFSET)?))
+    }
+
+    /// Reads of the Hyper-V MSRs; None for any other MSR.
+    fn hv_rdmsr(&self, msr: u32) -> Result<Option<u64>> {
+        let Some(hv) = &self.vm.hv else { return Ok(None) };
+        let p = hv.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Some(match msr {
+            hyperv::MSR_GUEST_OS_ID => p.guest_os_id,
+            hyperv::MSR_HYPERCALL => p.hypercall,
+            hyperv::MSR_VP_INDEX => self.index as u64,
+            hyperv::MSR_TIME_REF_COUNT => {
+                drop(p);
+                let now = hyperv::ref_time(self.guest_tsc()?);
+                let mut p = hv.lock().unwrap_or_else(|e| e.into_inner());
+                now.wrapping_sub(p.base(now))
+            }
+            hyperv::MSR_REFERENCE_TSC => p.reference_tsc,
+            hyperv::MSR_TSC_FREQUENCY => hyperv::tsc_hz(),
+            hyperv::MSR_APIC_FREQUENCY => lapic::TIMER_HZ,
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Writes of the Hyper-V MSRs; false for any other MSR.
+    fn hv_wrmsr(&self, msr: u32, value: u64) -> bool {
+        let Some(hv) = &self.vm.hv else { return false };
+        let now = self.guest_tsc().map(hyperv::ref_time).unwrap_or(0);
+        let mut p = hv.lock().unwrap_or_else(|e| e.into_inner());
+        match msr {
+            hyperv::MSR_GUEST_OS_ID => {
+                p.guest_os_id = value;
+                if value == 0 {
+                    p.hypercall &= !1;
+                }
+            }
+            hyperv::MSR_HYPERCALL => {
+                // The page is only enabled once the guest said who it is.
+                p.hypercall = if p.guest_os_id == 0 { value & !1 } else { value };
+                if p.hypercall & 1 != 0 {
+                    self.mem.write(p.hypercall & !0xFFF, &hyperv::HYPERCALL_PAGE);
+                }
+            }
+            hyperv::MSR_REFERENCE_TSC => {
+                p.reference_tsc = value;
+                if value & 1 != 0 {
+                    let page = hyperv::tsc_page(p.base(now));
+                    self.mem.write(value & !0xFFF, &page);
+                }
+            }
+            hyperv::MSR_VP_INDEX
+            | hyperv::MSR_TIME_REF_COUNT
+            | hyperv::MSR_TSC_FREQUENCY
+            | hyperv::MSR_APIC_FREQUENCY => {} // read-only
+            _ => return false,
+        }
+        true
     }
 
     /// The guest's control registers and segments, for a diagnostic.
@@ -1879,6 +2072,30 @@ impl Vcpu for HvfVcpu {
     }
 
     fn run(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit> {
+        let r = self.run_on_thread(io);
+        if self.index > 0 {
+            // An application processor runs on a thread of its own that ends
+            // with this call: its vCPU can only be destroyed there.
+            self.destroy_vcpu();
+        }
+        r
+    }
+
+    fn registers(&mut self) -> Result<Registers> {
+        self.registers_now()
+    }
+
+    fn apic_sink(&self) -> Option<crate::devices::ioapic::ApicSink> {
+        self.apic_sink_now()
+    }
+
+    fn kicker(&self) -> Kicker {
+        self.kicker_now()
+    }
+}
+
+impl HvfVcpu {
+    fn run_on_thread(&mut self, io: &mut dyn IoHandler) -> Result<CpuExit> {
         self.ensure_created()?;
         // The EPT is materialised lazily: the first access to a mapped page
         // exits here once, and re-entering lets Hypervisor.framework fault it
@@ -1890,6 +2107,25 @@ impl Vcpu for HvfVcpu {
             if io.should_stop() {
                 return Ok(CpuExit::StopRequested);
             }
+            if let Some(apic) = self.lapic.clone().filter(|_| self.index > 0) {
+                // An application processor: an INIT stops it, and it waits
+                // for a startup IPI before running (again).
+                if apic.take_init() {
+                    apic.reset();
+                    self.started = false;
+                }
+                if !self.started {
+                    match apic.wait_sipi(std::time::Duration::from_millis(50)) {
+                        Some(page) => {
+                            self.start_at(page)?;
+                            last_ept = None;
+                        }
+                        None => continue,
+                    }
+                } else {
+                    apic.clear_sipi();
+                }
+            }
             self.vm.sync_memory()?;
             self.inject_interrupt(io)?;
             // The guest may have turned on long mode since the last entry
@@ -1897,14 +2133,16 @@ impl Vcpu for HvfVcpu {
             // control in step with the saved EFER.LMA or entry fails.
             self.sync_entry_long_mode()?;
 
+            self.push_tpr()?;
             let rc = unsafe { hv_vcpu_run(self.id()) };
             if rc != HV_SUCCESS {
                 return Err(VmmError::Backend(format!("hv_vcpu_run failed: {rc:#x}")));
             }
+            self.pull_tpr()?;
             self.stats.exits += 1;
             let reason = self.vmread(VMCS_EXIT_REASON)? & 0xFFFF;
             self.requeue_vectoring()?;
-            if std::env::var_os("CB_HVF_SAMPLE").is_some() {
+            if self.sample_on {
                 self.sample(reason);
             }
             match reason {
@@ -1912,6 +2150,15 @@ impl Vcpu for HvfVcpu {
                 EXIT_HLT => {
                     self.stats.halt += 1;
                     if self.reg(HV_X86_RFLAGS)? & RFLAGS_IF == 0 {
+                        if let Some(apic) = self.lapic.clone().filter(|_| self.index > 0) {
+                            // An application processor parked with
+                            // interrupts off: only an INIT or an NMI wakes it.
+                            self.advance_rip()?;
+                            while !io.should_stop() && !apic.has_event() {
+                                apic.wait_event(std::time::Duration::from_millis(50));
+                            }
+                            continue;
+                        }
                         return Ok(CpuExit::Halted);
                     }
                     self.advance_rip()?;
@@ -1921,6 +2168,9 @@ impl Vcpu for HvfVcpu {
                 EXIT_RDMSR => self.handle_rdmsr()?,
                 EXIT_WRMSR => self.handle_wrmsr()?,
                 EXIT_INTR_WINDOW => self.set_intr_window(false)?,
+                // The guest lowered its priority below a waiting interrupt:
+                // the next entry delivers it.
+                EXIT_TPR_BELOW_THRESHOLD => {}
                 EXIT_EXT_INTR => {} // a host interrupt: re-enter the guest
                 EXIT_TRIPLE_FAULT => {
                     log::warn!("{}", self.state_dump("triple fault"));
@@ -2010,7 +2260,7 @@ impl Vcpu for HvfVcpu {
         }
     }
 
-    fn registers(&mut self) -> Result<Registers> {
+    fn registers_now(&mut self) -> Result<Registers> {
         let g = |r: u32| self.reg(r);
         Ok(Registers {
             rax: g(HV_X86_RAX)?,
@@ -2030,13 +2280,13 @@ impl Vcpu for HvfVcpu {
         })
     }
 
-    fn apic_sink(&self) -> Option<crate::devices::ioapic::ApicSink> {
-        self.lapic
+    fn apic_sink_now(&self) -> Option<crate::devices::ioapic::ApicSink> {
+        self.apic_bus
             .clone()
-            .map(|a| a as crate::devices::ioapic::ApicSink)
+            .map(|b| b as crate::devices::ioapic::ApicSink)
     }
 
-    fn kicker(&self) -> Kicker {
+    fn kicker_now(&self) -> Kicker {
         let slot = self.kick.clone();
         Arc::new(move || {
             if slot.live.load(Ordering::SeqCst) {
@@ -2180,23 +2430,141 @@ impl IoHandler for ApicIo<'_> {
     }
 }
 
+/// Hyper-V enlightenments, for the guest's clock. Without them Windows reads
+/// the ACPI PM timer (an I/O port: one VM exit per read) for every timestamp,
+/// hundreds of thousands of times a second with two processors. With the
+/// reference TSC page it computes the time from its own TSC, without exits.
+/// As KVM's hv-time, plus the frequency MSRs (no calibration) and relaxed
+/// timing (no watchdog for a host that is slow to schedule the VM).
+mod hyperv {
+    pub const MSR_GUEST_OS_ID: u32 = 0x4000_0000;
+    pub const MSR_HYPERCALL: u32 = 0x4000_0001;
+    pub const MSR_VP_INDEX: u32 = 0x4000_0002;
+    pub const MSR_TIME_REF_COUNT: u32 = 0x4000_0020;
+    pub const MSR_REFERENCE_TSC: u32 = 0x4000_0021;
+    pub const MSR_TSC_FREQUENCY: u32 = 0x4000_0022;
+    pub const MSR_APIC_FREQUENCY: u32 = 0x4000_0023;
+
+    /// The hypercall page: no hypercall is offered, each returns
+    /// HV_STATUS_INVALID_HYPERCALL_CODE (2) in EDX:EAX / RAX. The same bytes
+    /// work in 32- and 64-bit mode: mov eax, 2; xor edx, edx; ret.
+    pub const HYPERCALL_PAGE: [u8; 8] = [0xB8, 2, 0, 0, 0, 0x31, 0xD2, 0xC3];
+
+    #[derive(Default)]
+    pub struct Partition {
+        pub guest_os_id: u64,
+        pub hypercall: u64,
+        pub reference_tsc: u64,
+        /// The reference time (100 ns units of the TSC) when the guest
+        /// first asked: its clock counts from there.
+        start: Option<u64>,
+    }
+
+    impl Partition {
+        pub fn base(&mut self, now: u64) -> u64 {
+            *self.start.get_or_insert(now)
+        }
+    }
+
+    /// The TSC frequency, from the host (invariant on every Mac with VT-x).
+    pub fn tsc_hz() -> u64 {
+        static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *HZ.get_or_init(|| {
+            let mut v = 0u64;
+            let mut len = std::mem::size_of::<u64>();
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    c"machdep.tsc.frequency".as_ptr(),
+                    (&mut v as *mut u64).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 || v == 0 { 2_000_000_000 } else { v }
+        })
+    }
+
+    /// 2^64 x 100 ns per TSC tick: reference time = (tsc * scale) >> 64.
+    pub fn scale() -> u64 {
+        ((10_000_000u128 << 64) / tsc_hz() as u128) as u64
+    }
+
+    /// The reference time of a TSC value, in 100 ns units.
+    pub fn ref_time(tsc: u64) -> u64 {
+        ((tsc as u128 * scale() as u128) >> 64) as u64
+    }
+
+    /// The reference TSC page: sequence (valid when not 0), scale, offset.
+    pub fn tsc_page(base: u64) -> [u8; 24] {
+        let mut p = [0u8; 24];
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[8..16].copy_from_slice(&scale().to_le_bytes());
+        p[16..24].copy_from_slice(&base.wrapping_neg().to_le_bytes());
+        p
+    }
+
+    /// CPUID leaves 0x40000000 and on.
+    pub fn cpuid(leaf: u32, cpus: u32) -> [u32; 4] {
+        let sig = |s: &[u8; 4]| u32::from_le_bytes(*s);
+        match leaf {
+            // Highest leaf, vendor "Microsoft Hv".
+            0x4000_0000 => [0x4000_0005, sig(b"Micr"), sig(b"osof"), sig(b"t Hv")],
+            // Interface "Hv#1".
+            0x4000_0001 => [sig(b"Hv#1"), 0, 0, 0],
+            // Version: 10.0.
+            0x4000_0002 => [0, 0x000A_0000, 0, 0],
+            // Features: time reference count (1), hypercall MSRs (5), VP
+            // index (6), reference TSC (9), frequency MSRs (11); EDX: the
+            // frequency MSRs are there (8).
+            0x4000_0003 => [1 << 1 | 1 << 5 | 1 << 6 | 1 << 9 | 1 << 11, 0, 0, 1 << 8],
+            // Recommendations: relaxed timing (5); never notify long spins.
+            0x4000_0004 => [1 << 5, 0xFFFF_FFFF, 0, 0],
+            // Limits: virtual and logical processors.
+            0x4000_0005 => [cpus, cpus, 0, 0],
+            _ => [0; 4],
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn reference_time_follows_the_tsc() {
+            let hz = tsc_hz();
+            // One second of TSC is 10^7 units of 100 ns, within rounding.
+            let t = ref_time(hz * 3) - ref_time(hz * 2);
+            assert!((9_999_990..=10_000_000).contains(&t), "{t}");
+            let page = tsc_page(1234);
+            assert_eq!(u32::from_le_bytes(page[0..4].try_into().unwrap()), 1);
+            let off = i64::from_le_bytes(page[16..24].try_into().unwrap());
+            assert_eq!(off, -1234);
+            assert_eq!(&cpuid(0x4000_0001, 2)[0].to_le_bytes(), b"Hv#1");
+        }
+    }
+}
+
 /// A local APIC in software. Hypervisor.framework on Intel emulates none,
 /// and Windows 8 and later (whose only HAL is the APIC one) stop at boot
-/// without it. One processor: APIC ID 0, physical and logical destination
-/// match it, IPIs reach only itself.
+/// without it. One per processor, APIC ID = its index, joined by a [`Bus`]
+/// that carries the interprocessor interrupts (fixed, NMI, INIT, startup)
+/// and the I/O APIC's messages.
 mod lapic {
     use super::KickSlot;
     use crate::devices::ioapic::{ApicMessage, LocalApic};
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
     use std::time::{Duration, Instant};
 
     /// Default base of the APIC page (IA32_APIC_BASE).
     pub const BASE: u64 = 0xFEE0_0000;
-    /// IA32_APIC_BASE: bootstrap processor, globally enabled.
-    const BASE_MSR_RESET: u64 = BASE | 1 << 8 | 1 << 11;
+    /// IA32_APIC_BASE: globally enabled (plus bit 8 on the bootstrap
+    /// processor).
+    const BASE_MSR_RESET: u64 = BASE | 1 << 11;
+    const BSP: u64 = 1 << 8;
     /// The timer counts at this rate before the divider (a 100 MHz bus).
-    const TIMER_HZ: u64 = 100_000_000;
+    pub const TIMER_HZ: u64 = 100_000_000;
     const MASKED: u32 = 1 << 16;
 
     const LVT_TIMER: usize = 0;
@@ -2208,6 +2576,8 @@ mod lapic {
     const LVT_CMCI: usize = 6;
 
     struct State {
+        /// APIC ID: the processor's index.
+        id: u8,
         base_msr: u64,
         tpr: u32,
         svr: u32,
@@ -2224,12 +2594,19 @@ mod lapic {
         /// When the current count started from `initial` (armed timer).
         start: Option<Instant>,
         nmi: bool,
+        /// An INIT was received: the processor goes to wait for a startup.
+        init: bool,
+        /// The vector of a startup IPI received while waiting for one.
+        sipi: Option<u8>,
+        /// The ICR was written: the IPI goes out once the lock is released.
+        ipi: bool,
     }
 
     impl State {
-        fn reset() -> Self {
+        fn reset(id: u8) -> Self {
             State {
-                base_msr: BASE_MSR_RESET,
+                id,
+                base_msr: BASE_MSR_RESET | if id == 0 { BSP } else { 0 },
                 tpr: 0,
                 svr: 0xFF,
                 ldr: 0,
@@ -2244,6 +2621,26 @@ mod lapic {
                 initial: 0,
                 start: None,
                 nmi: false,
+                init: false,
+                sipi: None,
+                ipi: false,
+            }
+        }
+
+        /// Whether a message for `dest` reaches this APIC: physical (its ID
+        /// or broadcast) or logical (flat or cluster model).
+        fn matches(&self, dest: u8, logical: bool) -> bool {
+            if dest == 0xFF {
+                return true;
+            }
+            if !logical {
+                return dest == self.id;
+            }
+            let ldr = (self.ldr >> 24) as u8;
+            if self.dfr >> 28 == 0xF {
+                dest & ldr != 0
+            } else {
+                dest >> 4 == ldr >> 4 && dest & ldr & 0xF != 0
             }
         }
 
@@ -2340,7 +2737,7 @@ mod lapic {
 
         fn read(&self, off: u64, now: Instant) -> u32 {
             match off {
-                0x20 => 0,                    // APIC ID 0
+                0x20 => (self.id as u32) << 24,
                 0x30 => 0x0005_0014,          // version 0x14, 6 LVT entries
                 0x80 => self.tpr,
                 0x90 => 0,                    // arbitration priority
@@ -2396,7 +2793,7 @@ mod lapic {
                 0x2F0 => self.lvt[LVT_CMCI] = lvt_mask(self, v & 0x1_07FF),
                 0x300 => {
                     self.icr[0] = v & !(1 << 12); // delivered at once
-                    self.send_ipi();
+                    self.ipi = true;
                 }
                 0x310 => self.icr[1] = v & 0xFF00_0000,
                 0x320 => self.lvt[LVT_TIMER] = lvt_mask(self, v & 0x7_00FF),
@@ -2424,49 +2821,72 @@ mod lapic {
             }
             None
         }
-
-        /// An interrupt command: only this processor exists, so a fixed IPI
-        /// to itself (or to all) is the one that matters; INIT and startup
-        /// IPIs to absent processors go nowhere.
-        fn send_ipi(&mut self) {
-            let lo = self.icr[0];
-            let mode = lo >> 8 & 7;
-            let to_self = match lo >> 18 & 3 {
-                1 | 2 => true, // self, all including self
-                3 => false,    // all excluding self
-                _ => {
-                    let dest = self.icr[1] >> 24;
-                    if lo & 1 << 11 != 0 {
-                        dest & (self.ldr >> 24) != 0 || dest == 0xFF
-                    } else {
-                        dest == 0 || dest == 0xFF
-                    }
-                }
-            };
-            if !to_self {
-                return;
-            }
-            match mode {
-                0 | 1 => self.accept(lo as u8, false),
-                4 => self.nmi = true,
-                _ => {}
-            }
-        }
     }
 
     pub struct Lapic {
         state: Mutex<State>,
         /// Signalled when an interrupt arrives, for a halted processor.
         wake: Condvar,
+        /// Signalled when the timer is programmed, for its watcher thread.
+        timer: Condvar,
         kick: Arc<KickSlot>,
+        bus: OnceLock<Weak<Bus>>,
+    }
+
+    /// The local APICs of all processors: interprocessor interrupts and the
+    /// I/O APIC's messages travel here.
+    pub struct Bus {
+        cpus: Vec<Arc<Lapic>>,
+    }
+
+    impl Bus {
+        /// One APIC per kick slot, APIC ID = position.
+        pub fn new(kicks: &[Arc<KickSlot>]) -> Arc<Bus> {
+            let cpus = kicks
+                .iter()
+                .enumerate()
+                .map(|(i, k)| Arc::new(Lapic::new(i as u8, k.clone())))
+                .collect();
+            let bus = Arc::new(Bus { cpus });
+            for c in &bus.cpus {
+                let _ = c.bus.set(Arc::downgrade(&bus));
+                Lapic::watch_timer(Arc::downgrade(c));
+            }
+            bus
+        }
+
+        pub fn cpu(&self, i: usize) -> Arc<Lapic> {
+            self.cpus[i].clone()
+        }
+
+        /// The APICs a message for `dest` reaches; lowest priority takes
+        /// the first of them (any one is correct).
+        fn targets(&self, dest: u8, logical: bool, lowest: bool) -> Vec<&Arc<Lapic>> {
+            let mut t: Vec<_> =
+                self.cpus.iter().filter(|c| c.lock().matches(dest, logical)).collect();
+            if lowest {
+                t.truncate(1);
+            }
+            t
+        }
+    }
+
+    impl LocalApic for Bus {
+        fn deliver(&self, msg: ApicMessage) {
+            for c in self.targets(msg.destination, msg.logical, msg.delivery_mode == 1) {
+                c.receive(msg.delivery_mode, msg.vector, msg.level_triggered);
+            }
+        }
     }
 
     impl Lapic {
-        pub fn new(kick: Arc<KickSlot>) -> Self {
+        fn new(id: u8, kick: Arc<KickSlot>) -> Self {
             Lapic {
-                state: Mutex::new(State::reset()),
+                state: Mutex::new(State::reset(id)),
                 wake: Condvar::new(),
+                timer: Condvar::new(),
                 kick,
+                bus: OnceLock::new(),
             }
         }
 
@@ -2474,8 +2894,13 @@ mod lapic {
             self.state.lock().unwrap_or_else(|e| e.into_inner())
         }
 
+        /// The state after INIT: as at power-on, the APIC ID kept, and a
+        /// startup IPI that followed the INIT closely is not lost.
         pub fn reset(&self) {
-            *self.lock() = State::reset();
+            let mut s = self.lock();
+            let sipi = s.sipi;
+            *s = State::reset(s.id);
+            s.sipi = sipi;
         }
 
         pub fn base_msr(&self) -> u64 {
@@ -2484,8 +2909,8 @@ mod lapic {
 
         pub fn set_base_msr(&self, v: u64) {
             let mut s = self.lock();
-            // Only the bootstrap flag, the global enable and the base.
-            s.base_msr = v & (0xF_FFFF_F000 | 1 << 11) | 1 << 8;
+            // Only the global enable and the base; the bootstrap flag stays.
+            s.base_msr = v & (0xF_FFFF_F000 | 1 << 11) | s.base_msr & BSP;
         }
 
         /// The page of the APIC registers, while the APIC is enabled.
@@ -2523,7 +2948,128 @@ mod lapic {
             let mut b = [0u8; 4];
             let n = data.len().min(4);
             b[..n].copy_from_slice(&data[..n]);
-            self.lock().write(off & 0xFF0, u32::from_le_bytes(b), Instant::now())
+            let off = off & 0xFF0;
+            let (eoi, ipi) = {
+                let mut s = self.lock();
+                let eoi = s.write(off, u32::from_le_bytes(b), Instant::now());
+                let ipi = std::mem::take(&mut s.ipi).then_some((s.icr[0], s.icr[1]));
+                (eoi, ipi)
+            };
+            if matches!(off, 0x320 | 0x380 | 0x3E0) {
+                self.timer.notify_all();
+            }
+            if let Some((lo, hi)) = ipi {
+                self.send_ipi(lo, hi);
+            }
+            eoi
+        }
+
+        /// The timer counts while the processor runs guest code, which does
+        /// not exit for it: a thread per APIC sleeps until the count runs
+        /// out and then kicks the processor, whose next entry raises the
+        /// interrupt. It ends with the APIC.
+        fn watch_timer(apic: Weak<Lapic>) {
+            let _ = std::thread::Builder::new()
+                .name("cardbox-apic-timer".into())
+                .spawn(move || {
+                    let idle = Duration::from_millis(100);
+                    while let Some(a) = apic.upgrade() {
+                        let s = a.lock();
+                        let now = Instant::now();
+                        match s.deadline() {
+                            Some(d) if d <= now => {
+                                drop(s);
+                                a.kick();
+                                // Let the processor take it before looking again.
+                                std::thread::sleep(Duration::from_micros(200));
+                            }
+                            d => {
+                                let wait = d.map_or(idle, |d| (d - now).min(idle));
+                                let _ = a.timer.wait_timeout(s, wait);
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| log::warn!("HVF: no APIC timer thread: {e}"));
+        }
+
+        /// An interrupt command, sent once this APIC's lock is released (it
+        /// may be one of the targets).
+        fn send_ipi(&self, lo: u32, hi: u32) {
+            let mode = (lo >> 8 & 7) as u8;
+            // INIT de-assert (level, de-assert): only old processors cared.
+            if mode == 5 && lo & 1 << 15 != 0 && lo & 1 << 14 == 0 {
+                return;
+            }
+            let Some(bus) = self.bus.get().and_then(Weak::upgrade) else {
+                return self.receive(mode, lo as u8, false);
+            };
+            let me = |c: &Arc<Lapic>| std::ptr::eq(c.as_ref(), self);
+            let targets: Vec<&Arc<Lapic>> = match lo >> 18 & 3 {
+                1 => bus.cpus.iter().filter(|c| me(c)).collect(),
+                2 => bus.cpus.iter().collect(),
+                3 => bus.cpus.iter().filter(|c| !me(c)).collect(),
+                _ => bus.targets((hi >> 24) as u8, lo & 1 << 11 != 0, mode == 1),
+            };
+            for c in targets {
+                c.receive(mode, lo as u8, false);
+            }
+        }
+
+        /// An interrupt for this processor, by delivery mode.
+        fn receive(&self, mode: u8, vector: u8, level: bool) {
+            {
+                let mut s = self.lock();
+                match mode {
+                    0 | 1 => s.accept(vector, level),
+                    4 => s.nmi = true,
+                    5 => s.init = true,
+                    6 => s.sipi = Some(vector),
+                    _ => return, // SMI ignored; ExtINT comes through the PIC
+                }
+            }
+            self.kick();
+        }
+
+        /// An INIT arrived: taken, the processor resets and waits.
+        pub fn take_init(&self) -> bool {
+            std::mem::take(&mut self.lock().init)
+        }
+
+        /// Waits up to `max` for a startup IPI and returns its vector (the
+        /// page of the code to start). One received before is dropped: a
+        /// startup only counts in the waiting state.
+        pub fn wait_sipi(&self, max: Duration) -> Option<u8> {
+            let mut s = self.lock();
+            if s.sipi.is_none() {
+                s = self.wake.wait_timeout(s, max).map_or_else(|e| e.into_inner().0, |r| r.0);
+            }
+            s.init = false;
+            s.sipi.take()
+        }
+
+        /// Forgets a startup that arrived while running (it is ignored).
+        pub fn clear_sipi(&self) {
+            let mut s = self.lock();
+            if !s.init {
+                s.sipi = None;
+            }
+        }
+
+        pub fn tpr(&self) -> u32 {
+            self.lock().tpr
+        }
+
+        pub fn set_tpr(&self, v: u32) {
+            self.lock().tpr = v & 0xFF;
+        }
+
+        /// The class of the highest requested interrupt, when the task
+        /// priority holds it back.
+        pub fn blocked_class(&self) -> Option<u8> {
+            let s = self.lock();
+            let v = State::highest(&s.irr)?;
+            (s.sw_enabled() && v as u32 & 0xF0 <= s.tpr & 0xF0).then_some(v >> 4)
         }
 
         /// CR8 (64-bit mode) is the task priority's class.
@@ -2558,13 +3104,27 @@ mod lapic {
             Some(v)
         }
 
+        /// Something only the run loop can act on: an INIT or an NMI.
+        pub fn has_event(&self) -> bool {
+            let s = self.lock();
+            s.init || s.nmi
+        }
+
+        /// Blocks until an INIT or an NMI arrives, or `max` passes.
+        pub fn wait_event(&self, max: Duration) {
+            let s = self.lock();
+            if !(s.init || s.nmi) {
+                let _ = self.wake.wait_timeout(s, max);
+            }
+        }
+
         /// Blocks a halted processor until an interrupt is requested, the
         /// timer runs out, or `max` passes.
         pub fn wait(&self, max: Duration) {
             let s = self.lock();
             let now = Instant::now();
             let until = s.deadline().map_or(now + max, |d| d.min(now + max));
-            let has = State::highest(&s.irr).is_some() || s.nmi;
+            let has = State::highest(&s.irr).is_some() || s.nmi || s.init;
             if has || until <= now {
                 return;
             }
@@ -2582,36 +3142,13 @@ mod lapic {
         }
     }
 
-    impl LocalApic for Lapic {
-        fn deliver(&self, msg: ApicMessage) {
-            {
-                let mut s = self.lock();
-                let mine = if msg.logical {
-                    msg.destination & (s.ldr >> 24) as u8 != 0 || msg.destination == 0xFF
-                } else {
-                    msg.destination == 0 || msg.destination == 0xFF
-                };
-                // Lowest priority goes to the only processor there is.
-                if !mine && msg.delivery_mode != 1 {
-                    return;
-                }
-                match msg.delivery_mode {
-                    0 | 1 => s.accept(msg.vector, msg.level_triggered),
-                    4 => s.nmi = true,
-                    _ => return, // ExtINT arrives through the PIC path
-                }
-            }
-            self.kick();
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
 
         #[test]
         fn priorities_eoi_and_timer() {
-            let mut s = State::reset();
+            let mut s = State::reset(0);
             let t0 = Instant::now();
             s.write(0xF0, 0x1FF, t0); // software enable
             s.accept(0x41, false);
@@ -2633,14 +3170,62 @@ mod lapic {
             s.poll_timer(t0 + Duration::from_micros(20));
             assert!(State::test(&s.irr, 0x30));
             assert!(s.start.is_none(), "one-shot");
-            // Self IPI.
-            s.write(0x300, 0x4_0055, t0);
-            assert!(State::test(&s.irr, 0x55));
             // The longest count, divided by 128, does not overflow.
             s.write(0x3E0, 0xA, t0);
             s.write(0x380, u32::MAX, t0);
             assert!(s.period() > Duration::from_secs(5000));
             assert_eq!(s.current_count(t0), u32::MAX);
+        }
+
+        fn slot() -> Arc<KickSlot> {
+            Arc::new(KickSlot {
+                id: std::sync::atomic::AtomicU32::new(0),
+                live: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        #[test]
+        fn ipis_between_processors() {
+            let bus = Bus::new(&[slot(), slot()]);
+            let (bsp, ap) = (bus.cpu(0), bus.cpu(1));
+            assert_eq!(bsp.base_msr() & BSP, BSP);
+            assert_eq!(ap.base_msr() & BSP, 0);
+            let mut id = [0u8; 4];
+            ap.mmio_read(0x20, &mut id);
+            assert_eq!(id[3], 1, "APIC ID = index");
+            for c in [&bsp, &ap] {
+                c.mmio_write(0xF0, &0x1FFu32.to_le_bytes()); // software enable
+            }
+            // Self IPI.
+            bsp.mmio_write(0x300, &0x4_0055u32.to_le_bytes());
+            assert_eq!(bsp.pending(false), Some(0x55));
+            assert_eq!(ap.pending(false), None);
+            // Fixed IPI to physical ID 1.
+            bsp.mmio_write(0x310, &(1u32 << 24).to_le_bytes());
+            bsp.mmio_write(0x300, &0x0066u32.to_le_bytes());
+            assert_eq!(ap.pending(false), Some(0x66));
+            // INIT then startup at page 0x9A, to all but self.
+            bsp.mmio_write(0x300, &0xC_4500u32.to_le_bytes());
+            assert!(ap.take_init());
+            assert!(!bsp.take_init());
+            bsp.mmio_write(0x300, &0xC_069Au32.to_le_bytes());
+            assert_eq!(ap.wait_sipi(Duration::from_millis(1)), Some(0x9A));
+            // Logical flat: LDR bit 1 on the AP.
+            ap.mmio_write(0xD0, &(2u32 << 24).to_le_bytes());
+            bsp.mmio_write(0x310, &(2u32 << 24).to_le_bytes());
+            bsp.mmio_write(0x300, &0x0877u32.to_le_bytes());
+            assert_eq!(ap.pending(true), Some(0x77));
+            // The I/O APIC: lowest priority to a logical group reaches one.
+            bsp.mmio_write(0xD0, &(2u32 << 24).to_le_bytes());
+            bus.deliver(ApicMessage {
+                vector: 0x88,
+                delivery_mode: 1,
+                destination: 2,
+                logical: true,
+                level_triggered: false,
+            });
+            let got = [bsp.pending(false), ap.pending(false)];
+            assert_eq!(got.iter().filter(|v| **v == Some(0x88)).count(), 1);
         }
     }
 }
