@@ -1,0 +1,19 @@
+[package]
+name = "cardbox-arm"
+version = "0.1.0"
+edition = "2024"
+description = "CardBox: ARM64 virtual machines on Apple Silicon"
+
+# On every other system the program only says that it is not for it.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+anyhow = "1.0.105"
+cardbox-core.workspace = true
+cardbox-vmm.workspace = true
+clap = { version = "4.6.10", features = ["derive", "env"] }
+env_logger = "0.11.13"
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"

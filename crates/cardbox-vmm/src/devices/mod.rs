@@ -8,6 +8,8 @@ use std::time::Duration;
 
 pub mod acpi_pm;
 pub mod ahci;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod arm;
 pub mod ata;
 pub mod battery;
 pub mod chipset;

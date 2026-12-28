@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-additions", "crates/cardbox-additions-setup", "crates/cardbox-cli", "crates/cardbox-gui", "crates/cardbox-installer"]
+members = ["crates/cardbox-core", "crates/cardbox-tpm", "crates/cardbox-vmm", "crates/cardbox-additions", "crates/cardbox-additions-setup", "crates/cardbox-arm", "crates/cardbox-cli", "crates/cardbox-gui", "crates/cardbox-installer"]
 
 [workspace.package]
 version = "0.1.0"

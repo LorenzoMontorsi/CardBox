@@ -24,6 +24,8 @@ pub mod error;
 pub mod firmware;
 pub mod host;
 pub mod machine;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod machine_arm;
 #[cfg(target_os = "macos")]
 pub mod machine_macos;
 pub mod memory;

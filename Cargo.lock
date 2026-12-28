@@ -772,6 +772,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardbox-arm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cardbox-core",
+ "cardbox-vmm",
+ "clap",
+ "env_logger",
+ "libc",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "cardbox-core"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,605 @@
+//! ARM64 machine for Apple Silicon hosts, in the style of QEMU's `virt`
+//! board: RAM at 1 GiB, a PL011 serial port, a GICv3, PSCI and virtio devices
+//! on PCI Express, described to the guest by a device tree. It boots a Linux kernel directly.
+//!
+//! It is a separate machine rather than a wrapper of [`Machine`]
+//! (crate::Machine), which is a PC: chipset, port I/O and firmware have no
+//! counterpart here. What can be shared (guest memory, the device traits) is.
+
+mod fdt;
+
+use crate::backend::hvf_arm::{
+    ArmBus, ArmExit, ArmKicker, ArmMemory, ArmVcpu, ArmVm, GicLayout, host_counter, send_msi,
+    set_spi,
+};
+use crate::devices::MmioDevice;
+use crate::devices::arm::pcie::{self, PcieRoot};
+use crate::devices::arm::pl011::Pl011;
+use crate::devices::chipset::ChipsetHandle;
+use crate::devices::pci::{PciIrq, PirqRouting};
+use crate::devices::virtio::{self, VirtioBlk, VirtioNet};
+use crate::net::nat::{self, NatConfig};
+use crate::{Result, VmmError};
+use cardbox_core::disk::open_disk;
+use fdt::FdtWriter;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, Weak};
+
+const GICD_BASE: u64 = 0x0800_0000;
+const GICD_SIZE: u64 = 0x1_0000;
+const MSI_BASE: u64 = 0x0802_0000;
+const MSI_SIZE: u64 = 0x1_0000;
+const UART_BASE: u64 = 0x0900_0000;
+const UART_END: u64 = UART_BASE + UART_SIZE;
+const UART_SIZE: u64 = 0x1000;
+/// Apple's redistributor region is 32 MiB, too large for its place on the
+/// `virt` board (it would cover the serial port).
+const GICR_BASE: u64 = 0x1000_0000;
+const PCI_MEMORY_BASE: u64 = 0x2000_0000;
+const PCI_IO_BASE: u64 = 0x3EFF_0000;
+const PCI_IO_END: u64 = PCI_IO_BASE + pcie::IO_WINDOW_SIZE;
+const PCI_ECAM_BASE: u64 = 0x3F00_0000;
+const PCI_ECAM_END: u64 = PCI_ECAM_BASE + pcie::ECAM_SIZE;
+pub const RAM_BASE: u64 = 0x4000_0000;
+
+/// Shared interrupts are numbered from 32 in the GIC, from 0 in the tree.
+const SPI_BASE: u32 = 32;
+const UART_SPI: u32 = 1;
+/// Interrupt numbers for the messages of PCI devices.
+const FIRST_MESSAGE: u32 = 64;
+const MESSAGE_COUNT: u32 = 128;
+
+/// The device tree goes first, then the kernel.
+const KERNEL_BASE: u64 = RAM_BASE + ALIGN_2M;
+const ALIGN_2M: u64 = 2 << 20;
+
+/// PCI slots: the network card, then the disks.
+const NET_DEV: u8 = 1;
+const DISK_DEV: u8 = 2;
+
+pub const MAX_CPUS: u8 = 8;
+pub const MAX_DISKS: usize = 8;
+
+pub struct ArmDisk {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+pub struct ArmConfig {
+    pub ram_mb: u32,
+    pub cpus: u8,
+    /// An uncompressed ARM64 Linux `Image`.
+    pub kernel: Vec<u8>,
+    pub initrd: Option<Vec<u8>>,
+    pub cmdline: String,
+    pub disks: Vec<ArmDisk>,
+    /// A network card behind the NAT, with this address.
+    pub nat: Option<[u8; 6]>,
+}
+
+impl Default for ArmConfig {
+    fn default() -> Self {
+        ArmConfig {
+            ram_mb: 1024,
+            cpus: 1,
+            kernel: Vec::new(),
+            initrd: None,
+            cmdline: String::new(),
+            disks: Vec::new(),
+            nat: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmStop {
+    PowerOff,
+    Reset,
+    /// Through an [`ArmStopHandle`].
+    Stopped,
+}
+
+#[derive(Clone, Copy)]
+enum Power {
+    Off,
+    /// Turned on by another processor: entry point and argument.
+    Starting(u64, u64),
+    On,
+}
+
+struct Cpu {
+    kicker: Mutex<Option<ArmKicker>>,
+    power: Mutex<Power>,
+    changed: Condvar,
+}
+
+struct Shared {
+    uart: Mutex<Pl011>,
+    pci: PcieRoot,
+    cpus: Vec<Cpu>,
+    stop: AtomicBool,
+    result: Mutex<Option<Result<ArmStop>>>,
+}
+
+impl Shared {
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Stops every processor; the first result counts.
+    fn finish(&self, result: Result<ArmStop>) {
+        self.result.lock().unwrap().get_or_insert(result);
+        self.stop.store(true, Ordering::SeqCst);
+        for cpu in &self.cpus {
+            // Under the lock, or a processor about to wait would miss it.
+            let _power = cpu.power.lock().unwrap();
+            cpu.changed.notify_all();
+            if let Some(k) = &*cpu.kicker.lock().unwrap() {
+                k.kick();
+            }
+        }
+    }
+
+    fn uart(&self) -> MutexGuard<'_, Pl011> {
+        self.uart.lock().unwrap()
+    }
+}
+
+/// The keyboard side of the serial console.
+#[derive(Clone)]
+pub struct ArmSerialInput(Weak<Shared>);
+
+impl ArmSerialInput {
+    /// Discarded once the machine is gone.
+    pub fn send(&self, data: &[u8]) {
+        if let Some(s) = self.0.upgrade() {
+            s.uart().receive(data);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ArmStopHandle(Weak<Shared>);
+
+impl ArmStopHandle {
+    pub fn stop(&self) {
+        if let Some(s) = self.0.upgrade() {
+            s.finish(Ok(ArmStop::Stopped));
+        }
+    }
+}
+
+pub struct ArmMachine {
+    // Dropped first: the devices use the VM.
+    shared: Arc<Shared>,
+    vm: ArmVm,
+}
+
+impl ArmMachine {
+    /// `console` receives what the guest writes to its serial port.
+    pub fn new(config: &ArmConfig, console: Box<dyn Write + Send>) -> Result<Self> {
+        if !(1..=MAX_CPUS).contains(&config.cpus) || config.disks.len() > MAX_DISKS {
+            return Err(VmmError::Backend(format!(
+                "an ARM machine has 1 to {MAX_CPUS} processors and up to {MAX_DISKS} disks"
+            )));
+        }
+        let mem = ArmMemory::new(RAM_BASE, (config.ram_mb as u64) << 20)?;
+        let (text_offset, image_size) = parse_kernel(&config.kernel)?;
+        let entry = KERNEL_BASE + text_offset;
+        mem.load_image(entry, &config.kernel)?;
+        let initrd = match &config.initrd {
+            Some(data) => {
+                let start = (entry + image_size).next_multiple_of(ALIGN_2M);
+                mem.load_image(start, data)?;
+                Some((start, start + data.len() as u64))
+            }
+            None => None,
+        };
+        let mut vm = ArmVm::new(mem)?;
+        let gicr_size = vm.create_gic(&GicLayout {
+            distributor: GICD_BASE,
+            redistributors: GICR_BASE,
+            messages: MSI_BASE,
+            first_message: FIRST_MESSAGE,
+            message_count: MESSAGE_COUNT,
+        })?;
+        let tree = device_tree(config, initrd, gicr_size)?;
+        if tree.len() as u64 > ALIGN_2M {
+            return Err(VmmError::Backend("the device tree is too large".into()));
+        }
+        vm.memory().load_image(RAM_BASE, &tree)?;
+        let uart = Pl011::new(
+            console,
+            Box::new(|level| set_spi(SPI_BASE + UART_SPI, level)),
+        );
+        let cpus = (0..config.cpus).map(|_| Cpu {
+            kicker: Mutex::new(None),
+            power: Mutex::new(Power::Off),
+            changed: Condvar::new(),
+        });
+        let shared = Shared {
+            uart: Mutex::new(uart),
+            pci: pci_devices(config, vm.memory())?,
+            cpus: cpus.collect(),
+            stop: AtomicBool::new(false),
+            result: Mutex::new(None),
+        };
+        *shared.cpus[0].power.lock().unwrap() = Power::Starting(entry, RAM_BASE);
+        Ok(ArmMachine {
+            vm,
+            shared: Arc::new(shared),
+        })
+    }
+
+    pub fn serial_input(&self) -> ArmSerialInput {
+        ArmSerialInput(Arc::downgrade(&self.shared))
+    }
+
+    pub fn stop_handle(&self) -> ArmStopHandle {
+        ArmStopHandle(Arc::downgrade(&self.shared))
+    }
+
+    /// Runs the machine until it stops, the first processor on the calling
+    /// thread. To reset it, create it again.
+    pub fn run(self) -> Result<ArmStop> {
+        let origin = host_counter();
+        let shared = &*self.shared;
+        // The GIC wants every processor to exist before the first one runs.
+        let created = Barrier::new(shared.cpus.len());
+        let run = |index: usize| {
+            let _guard = StopOnPanic(shared);
+            let cpu = self.vm.create_vcpu(index as u8);
+            created.wait();
+            let r = cpu.and_then(|cpu| run_cpu(shared, index, cpu, origin));
+            if let Err(e) = r {
+                shared.finish(Err(e));
+            }
+        };
+        std::thread::scope(|scope| {
+            for index in 1..shared.cpus.len() {
+                let run = &run;
+                scope.spawn(move || run(index));
+            }
+            run(0);
+        });
+        let result = shared.result.lock().unwrap().take();
+        result.unwrap_or(Ok(ArmStop::Stopped))
+    }
+}
+
+/// A processor thread that panics must not leave the others running.
+struct StopOnPanic<'a>(&'a Shared);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.finish(Ok(ArmStop::Stopped));
+        }
+    }
+}
+
+/// Runs processor `index`, each time it is turned on, until the machine stops.
+fn run_cpu(shared: &Shared, index: usize, mut cpu: ArmVcpu, origin: u64) -> Result<()> {
+    let state = &shared.cpus[index];
+    cpu.set_counter_origin(origin)?;
+    *state.kicker.lock().unwrap() = Some(cpu.kicker());
+    let mut bus = Bus(shared);
+    loop {
+        let mut power = state.power.lock().unwrap();
+        let (entry, argument) = loop {
+            if shared.stopping() {
+                return Ok(());
+            }
+            if let Power::Starting(entry, argument) = *power {
+                break (entry, argument);
+            }
+            power = state.changed.wait(power).unwrap();
+        };
+        *power = Power::On;
+        drop(power);
+        cpu.set_boot_state(entry, argument)?;
+        loop {
+            if shared.stopping() {
+                return Ok(());
+            }
+            match cpu.run(&mut bus)? {
+                ArmExit::Hypercall { .. } => match psci(shared, &mut cpu)? {
+                    Psci::Return => {}
+                    Psci::CpuOff => {
+                        *state.power.lock().unwrap() = Power::Off;
+                        break;
+                    }
+                    Psci::Stop(stop) => shared.finish(Ok(stop)),
+                },
+                // With its GIC, macOS waits for interrupts in the kernel.
+                ArmExit::WaitForInterrupt => std::thread::yield_now(),
+                // The GIC delivers the timer; kicks are for `stopping`.
+                ArmExit::VirtualTimer | ArmExit::Kicked => {}
+            }
+        }
+    }
+}
+
+/// Disks and network card, the same virtio devices as in a PC.
+fn pci_devices(config: &ArmConfig, mem: &ArmMemory) -> Result<PcieRoot> {
+    let mut root = PcieRoot::new();
+    let sink = pcie::message_sink(|intid| send_msi(MSI_BASE, intid));
+    // The devices also want an interrupt pin, which leads nowhere: drivers
+    // use messages, and firmware does not use interrupts.
+    let pin = |dev| PciIrq::new(PirqRouting::default(), ChipsetHandle::new(), dev, 0);
+    let bars = || {
+        let io = Arc::new(AtomicU32::new(0));
+        let (memory, mmio) = pcie::memory_bar();
+        (virtio::Bars { io: io.clone(), mmio }, io, memory)
+    };
+    let (io_size, mmio_size) = (virtio::IO_SIZE as u16, virtio::MMIO_SIZE as u64);
+
+    if let Some(mac) = config.nat {
+        let (bars, io, memory) = bars();
+        let (f, irq) = virtio::net_pci_function(bars, pin(NET_DEV), Some(sink.clone()));
+        root.add_function(NET_DEV, f);
+        let (to_net, from_guest) = std::sync::mpsc::channel::<Vec<u8>>();
+        let send = Box::new(move |f: &[u8]| {
+            let _ = to_net.send(f.to_vec());
+        });
+        let card = VirtioNet::new(mem.shared(), irq, mac, true, send);
+        let handle = card.handle();
+        root.add_memory(memory, mmio_size, Box::new(card.clone()));
+        root.add_io(io, io_size, Box::new(card));
+        let nat = NatConfig {
+            index: 0,
+            guest_mac: mac,
+            forwards: Vec::new(),
+            guest_ip: None,
+            subnet: None,
+        };
+        nat::spawn(nat, from_guest, Box::new(move |f| handle.deliver(f)))?;
+    }
+
+    for (n, disk) in config.disks.iter().enumerate() {
+        let dev = DISK_DEV + n as u8;
+        let image = open_disk(&disk.path, disk.read_only)?;
+        let (bars, io, memory) = bars();
+        let (f, irq) = virtio::blk_pci_function(bars, pin(dev), Some(sink.clone()));
+        root.add_function(dev, f);
+        let blk = VirtioBlk::new(mem.shared(), irq, image, &format!("CBVD{n}"));
+        root.add_memory(memory, mmio_size, Box::new(blk.mmio()));
+        root.add_io(io, io_size, Box::new(blk));
+    }
+    Ok(root)
+}
+
+struct Bus<'a>(&'a Shared);
+
+impl ArmBus for Bus<'_> {
+    fn mmio_read(&mut self, addr: u64, size: u8) -> u64 {
+        let mut bytes = [0; 8];
+        let data = &mut bytes[..size as usize];
+        let pci = &self.0.pci;
+        match addr {
+            UART_BASE..UART_END => self.0.uart().mmio_read(addr - UART_BASE, data),
+            PCI_MEMORY_BASE..PCI_IO_BASE => pci.memory_read(addr, data),
+            PCI_IO_BASE..PCI_IO_END => pci.io_read((addr - PCI_IO_BASE) as u16, data),
+            PCI_ECAM_BASE..PCI_ECAM_END => pci.config_read(addr - PCI_ECAM_BASE, data),
+            _ => log::debug!("read of {size} bytes at {addr:#x}: no device"),
+        }
+        u64::from_le_bytes(bytes)
+    }
+
+    fn mmio_write(&mut self, addr: u64, size: u8, value: u64) {
+        let bytes = value.to_le_bytes();
+        let data = &bytes[..size as usize];
+        let pci = &self.0.pci;
+        match addr {
+            UART_BASE..UART_END => self.0.uart().mmio_write(addr - UART_BASE, data),
+            PCI_MEMORY_BASE..PCI_IO_BASE => pci.memory_write(addr, data),
+            PCI_IO_BASE..PCI_IO_END => pci.io_write((addr - PCI_IO_BASE) as u16, data),
+            PCI_ECAM_BASE..PCI_ECAM_END => pci.config_write(addr - PCI_ECAM_BASE, data),
+            _ => log::debug!("write of {size} bytes at {addr:#x}: no device"),
+        }
+    }
+}
+
+enum Psci {
+    Return,
+    CpuOff,
+    Stop(ArmStop),
+}
+
+/// Power State Coordination Interface: power control through hypercalls.
+fn psci(shared: &Shared, cpu: &mut ArmVcpu) -> Result<Psci> {
+    const VERSION: u32 = 0x8400_0000;
+    const CPU_OFF: u32 = 0x8400_0002;
+    const CPU_ON: u32 = 0xC400_0003;
+    const AFFINITY_INFO: u32 = 0xC400_0004;
+    const MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
+    const SYSTEM_OFF: u32 = 0x8400_0008;
+    const SYSTEM_RESET: u32 = 0x8400_0009;
+    const FEATURES: u32 = 0x8400_000A;
+    const NOT_SUPPORTED: i64 = -1;
+    const INVALID_PARAMETERS: i64 = -2;
+    const ALREADY_ON: i64 = -4;
+    let function = cpu.x(0)? as u32;
+    let target = cpu.x(1)?;
+    let result = match function {
+        VERSION => 1 << 16,     // 1.0
+        MIGRATE_INFO_TYPE => 2, // no trusted OS to migrate
+        SYSTEM_OFF => return Ok(Psci::Stop(ArmStop::PowerOff)),
+        SYSTEM_RESET => return Ok(Psci::Stop(ArmStop::Reset)),
+        CPU_OFF => return Ok(Psci::CpuOff),
+        CPU_ON => match shared.cpus.get(target as usize) {
+            None => INVALID_PARAMETERS,
+            Some(other) => {
+                let mut power = other.power.lock().unwrap();
+                if matches!(*power, Power::Off) {
+                    *power = Power::Starting(cpu.x(2)?, cpu.x(3)?);
+                    other.changed.notify_all();
+                    0
+                } else {
+                    ALREADY_ON
+                }
+            }
+        },
+        AFFINITY_INFO => match shared.cpus.get(target as usize) {
+            None => INVALID_PARAMETERS,
+            Some(other) => match *other.power.lock().unwrap() {
+                Power::On => 0,
+                Power::Off => 1,
+                Power::Starting(..) => 2,
+            },
+        },
+        FEATURES => match target as u32 {
+            VERSION | CPU_OFF | CPU_ON | AFFINITY_INFO | MIGRATE_INFO_TYPE | SYSTEM_OFF
+            | SYSTEM_RESET | FEATURES => 0,
+            _ => NOT_SUPPORTED,
+        },
+        _ => {
+            log::debug!("hypercall {function:#x} not supported");
+            NOT_SUPPORTED
+        }
+    };
+    cpu.set_x(0, result as u64)?;
+    Ok(Psci::Return)
+}
+
+/// The load offset and the memory size (larger than the file) of a kernel.
+fn parse_kernel(image: &[u8]) -> Result<(u64, u64)> {
+    let field = |at: usize| {
+        image
+            .get(at..at + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    if image.get(56..60) != Some(b"ARM\x64") {
+        let hint = if image.starts_with(&[0x1F, 0x8B]) {
+            " (it is compressed with gzip)"
+        } else {
+            ""
+        };
+        return Err(VmmError::NotBootable(format!(
+            "the kernel is not an ARM64 Linux Image{hint}"
+        )));
+    }
+    let (offset, size) = (field(8).unwrap(), field(16).unwrap());
+    let size = size.max(image.len() as u64);
+    // Real values are a few MiB; this keeps the sums above from overflowing.
+    if offset > 1 << 32 || size > 1 << 32 {
+        return Err(VmmError::NotBootable("invalid ARM64 kernel header".into()));
+    }
+    Ok((offset, size))
+}
+
+fn device_tree(config: &ArmConfig, initrd: Option<(u64, u64)>, gicr_size: u64) -> Result<Vec<u8>> {
+    const GIC: u32 = 1;
+    const CLOCK: u32 = 2;
+    const MESSAGES: u32 = 3;
+    const SPI: u32 = 0;
+    const PPI: u32 = 1;
+    const LEVEL_HIGH: u32 = 4;
+    let mut t = FdtWriter::new();
+    t.strs("compatible", &["linux,dummy-virt"]);
+    t.strs("model", &["CardBox ARM"]);
+    t.u32s("#address-cells", &[2]);
+    t.u32s("#size-cells", &[2]);
+    t.u32s("interrupt-parent", &[GIC]);
+
+    let uart = format!("/pl011@{UART_BASE:x}");
+    t.begin("chosen");
+    t.strs("bootargs", &[&config.cmdline]);
+    t.strs("stdout-path", &[&uart]);
+    // Randomness for the first moments of the guest.
+    let mut seed = [0; 40];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    t.bytes("kaslr-seed", &seed[..8]);
+    t.bytes("rng-seed", &seed[8..]);
+    if let Some((start, end)) = initrd {
+        t.u64s("linux,initrd-start", &[start]);
+        t.u64s("linux,initrd-end", &[end]);
+    }
+    t.end();
+
+    t.begin(&format!("memory@{RAM_BASE:x}"));
+    t.strs("device_type", &["memory"]);
+    t.u64s("reg", &[RAM_BASE, (config.ram_mb as u64) << 20]);
+    t.end();
+
+    t.begin("cpus");
+    t.u32s("#address-cells", &[1]);
+    t.u32s("#size-cells", &[0]);
+    for n in 0..config.cpus {
+        t.begin(&format!("cpu@{n}"));
+        t.strs("device_type", &["cpu"]);
+        t.strs("compatible", &["arm,armv8"]);
+        t.strs("enable-method", &["psci"]);
+        t.u32s("reg", &[n as u32]);
+        t.end();
+    }
+    t.end();
+
+    t.begin("psci");
+    t.strs("compatible", &["arm,psci-1.0", "arm,psci-0.2"]);
+    t.strs("method", &["hvc"]);
+    t.end();
+
+    t.begin("timer");
+    t.strs("compatible", &["arm,armv8-timer"]);
+    t.flag("always-on");
+    // Secure, non-secure, virtual and hypervisor timers.
+    let timers = [13, 14, 11, 10].map(|n| [PPI, n, LEVEL_HIGH]);
+    t.u32s("interrupts", timers.as_flattened());
+    t.end();
+
+    t.begin(&format!("intc@{GICD_BASE:x}"));
+    t.strs("compatible", &["arm,gic-v3"]);
+    t.flag("interrupt-controller");
+    t.u32s("#interrupt-cells", &[3]);
+    t.u64s("reg", &[GICD_BASE, GICD_SIZE, GICR_BASE, gicr_size]);
+    t.u32s("phandle", &[GIC]);
+    t.u32s("#address-cells", &[2]);
+    t.u32s("#size-cells", &[2]);
+    t.flag("ranges");
+    t.begin(&format!("v2m@{MSI_BASE:x}"));
+    t.strs("compatible", &["arm,gic-v2m-frame"]);
+    t.flag("msi-controller");
+    t.u64s("reg", &[MSI_BASE, MSI_SIZE]);
+    t.u32s("arm,msi-base-spi", &[FIRST_MESSAGE]);
+    t.u32s("arm,msi-num-spis", &[MESSAGE_COUNT]);
+    t.u32s("phandle", &[MESSAGES]);
+    t.end();
+    t.end();
+
+    t.begin(&format!("pcie@{PCI_ECAM_BASE:x}"));
+    t.strs("compatible", &["pci-host-ecam-generic"]);
+    t.strs("device_type", &["pci"]);
+    t.u32s("#address-cells", &[3]);
+    t.u32s("#size-cells", &[2]);
+    t.u32s("bus-range", &[0, 0]);
+    t.u64s("reg", &[PCI_ECAM_BASE, pcie::ECAM_SIZE]);
+    // Kind and PCI address (three cells), address here, size.
+    let (io, memory) = (PCI_IO_BASE as u32, PCI_MEMORY_BASE as u32);
+    let ranges = [
+        [0x0100_0000, 0, 0, 0, io, 0, pcie::IO_WINDOW_SIZE as u32],
+        [0x0200_0000, 0, memory, 0, memory, 0, io - memory],
+    ];
+    t.u32s("ranges", ranges.as_flattened());
+    t.u32s("msi-parent", &[MESSAGES]);
+    t.flag("dma-coherent");
+    t.end();
+
+    t.begin("apb-pclk");
+    t.strs("compatible", &["fixed-clock"]);
+    t.u32s("#clock-cells", &[0]);
+    t.u32s("clock-frequency", &[24_000_000]);
+    t.u32s("phandle", &[CLOCK]);
+    t.end();
+
+    t.begin(&uart[1..]);
+    t.strs("compatible", &["arm,pl011", "arm,primecell"]);
+    t.u64s("reg", &[UART_BASE, UART_SIZE]);
+    t.u32s("interrupts", &[SPI, UART_SPI, LEVEL_HIGH]);
+    t.u32s("clocks", &[CLOCK, CLOCK]);
+    t.strs("clock-names", &["uartclk", "apb_pclk"]);
+    t.end();
+    Ok(t.finish())
+}
