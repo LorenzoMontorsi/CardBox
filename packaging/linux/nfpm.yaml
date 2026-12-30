@@ -7,7 +7,7 @@
 name: cardbox
 arch: amd64
 platform: linux
-version: "0.1.1"
+version: "0.1.2"
 section: utils
 priority: optional
 maintainer: "Lorenzo <138049722+LorenzoMontorsi@users.noreply.github.com>"
@@ -29,10 +29,11 @@ depends:
 overrides:
   rpm:
     depends:
-      - glibc
-      - fontconfig
-      - libxkbcommon
-      - alsa-lib
+      # The libraries, not the packages: openSUSE names those otherwise.
+      - libc.so.6()(64bit)
+      - libfontconfig.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libasound.so.2()(64bit)
 
 contents:
   - src: ./dist/linux/cardbox

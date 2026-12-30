@@ -255,7 +255,7 @@ mod tests {
         assert!(image_is_complete());
         assert_eq!(EXPECTED_SHA256.len(), 64);
         assert!(EXPECTED_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(download_url().ends_with("/v0.1.1/CardBox-Guest-Additions-0.1.1.iso"));
+        assert!(download_url().ends_with("/v0.1.2/CardBox-Guest-Additions-0.1.2.iso"));
         assert!(download_url().starts_with("https://github.com/"));
     }
 }
