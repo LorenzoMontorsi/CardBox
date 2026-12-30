@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-VERSION="0.1.2"
+VERSION="0.1.3"
 TOOLS="$HOME/.cardbox-tools"
 mkdir -p "$TOOLS" dist dist/linux
 export APPIMAGE_EXTRACT_AND_RUN=1   # run the AppImage tools without FUSE
@@ -32,6 +32,21 @@ fi
 for b in cardbox cardbox-gui cardbox-vm; do
     cp -f "target/packages/release/$b" "dist/linux/$b"
     strip "dist/linux/$b" 2>/dev/null || true
+done
+
+# A program runs only where glibc is at least as new as where it was built:
+# those of 0.1.1 and 0.1.2, built on Linux Mint 27, did not start on Ubuntu
+# 24.04 or Debian 13. Build on AlmaLinux 9 (glibc 2.34), also under WSL.
+echo "==> Oldest glibc that runs them"
+newest=2.35
+for b in cardbox cardbox-gui cardbox-vm; do
+    need="$(objdump -T "dist/linux/$b" | grep -v ' w ' | grep -oE 'GLIBC_2\.[0-9]+' \
+            | sed 's/GLIBC_//' | sort -V | tail -1)"
+    echo "   $b: $need"
+    if [ "$(printf '%s\n' "$need" "$newest" | sort -V | tail -1)" != "$newest" ]; then
+        echo "$b needs glibc $need: build on an older system (at most $newest)" >&2
+        exit 1
+    fi
 done
 
 echo "==> Runtime libraries (ldd)"
