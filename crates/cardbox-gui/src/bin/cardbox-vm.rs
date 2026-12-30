@@ -13,18 +13,21 @@
 use anyhow::{bail, Context, Result};
 use cardbox_core::{ClipboardMode, GraphicsCard, Resolution, VmManager};
 use cardbox_vmm::devices::i8042::{I8042, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
+use cardbox_vmm::remote::ViewerClient;
 use cardbox_vmm::{
-    AfterSave, AgentHandle, AgentLink, CdDrive, Display, GpuHandle, Machine, MachineOptions,
+    AfterSave, AgentHandle, AgentLink, CdDrive, Display, GpuHandle, Machine2, MachineOptions,
     PausedHook, Pointer, SerialInput, StopHandle, StopReason,
 };
-use cardbox_vmm::remote::ViewerClient;
+use lang::{tr, ts};
 use physical_keys::PhysicalKeys;
 use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
 use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
 use slint::winit_030::winit::window::CursorGrabMode;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode,
+};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -37,6 +40,8 @@ use std::time::{Duration, Instant};
 mod bmp;
 #[path = "../host_audio.rs"]
 mod host_audio;
+#[path = "../lang.rs"]
+mod lang;
 #[path = "../physical_keys.rs"]
 mod physical_keys;
 
@@ -192,12 +197,12 @@ fn machine_thread(
                         .open(p)?,
                 ));
             }
-            let mut machine = Machine::from_config(&manager, &cfg, opts)?;
+            let mut machine = Machine2::from_config(&manager, &cfg, opts)?;
             let saved = manager.saved_state_path(&cfg.name);
             let resumed = saved.is_file();
             if resumed {
                 machine.restore_state(&saved).with_context(|| {
-                    "impossibile riprendere lo stato salvato (scartalo dal manager per riavviare da zero)"
+                    ts!("impossibile riprendere lo stato salvato (scartalo dal manager per riavviare da zero)", "cannot resume the saved state (discard it from the manager to start from scratch)")
                 })?;
                 // The disks move on from here: the state is used once.
                 std::fs::remove_file(&saved)?;
@@ -246,11 +251,15 @@ fn machine_thread(
         }
     })();
     let msg = match result {
-        Ok(reason) if reason == "SAVED" => "Stato della macchina salvato.".to_string(),
-        Ok(reason) => format!("Macchina spenta: {reason}."),
+        Ok(reason) if reason == "SAVED" => ts!(
+            "Stato della macchina salvato.",
+            "State of the machine saved."
+        )
+        .to_string(),
+        Ok(reason) => tr!("Macchina spenta: {reason}.", "Machine off: {reason}."),
         Err(e) => {
             eprintln!("error: {e:#}");
-            format!("Errore: {e:#}")
+            tr!("Errore: {e:#}", "Error: {e:#}")
         }
     };
     shared.lock().unwrap().finished = Some(msg);
@@ -654,7 +663,7 @@ fn live_snapshot(stop: &StopHandle, home: &std::path::Path, vm: &str) -> Result<
     let r = stop
         .save_state(state, AfterSave::Resume, Some(hook))
         .recv()
-        .context("la macchina si è fermata")?;
+        .context(ts!("la macchina si è fermata", "the machine has stopped"))?;
     if r.is_err() {
         manager.abandon_snapshot(vm, &info);
     }
@@ -676,7 +685,10 @@ fn change_disc(shared: &Shared, manager: &VmManager, vm: &str, image: Option<Pat
     let result = (|| -> Result<String> {
         let drive = shared.lock().unwrap().cd_drive.clone();
         drive
-            .context("la macchina non è ancora partita")?
+            .context(ts!(
+                "la macchina non è ancora partita",
+                "the machine has not started yet"
+            ))?
             .change(image.as_deref())?;
         let mut cfg = manager.get(vm)?;
         cfg.cdrom = image.clone();
@@ -684,13 +696,16 @@ fn change_disc(shared: &Shared, manager: &VmManager, vm: &str, image: Option<Pat
         let name = image.as_deref().map(disc_name).unwrap_or_default();
         shared.lock().unwrap().disc = name.clone();
         Ok(match name.as_str() {
-            "" => "CD espulso.".into(),
-            name => format!("CD inserito: {name}."),
+            "" => ts!("CD espulso.", "CD ejected.").into(),
+            name => tr!("CD inserito: {name}.", "CD inserted: {name}."),
         })
     })();
     shared.lock().unwrap().notify(match result {
         Ok(done) => done,
-        Err(e) => format!("Impossibile cambiare il CD: {e:#}"),
+        Err(e) => tr!(
+            "Impossibile cambiare il CD: {e:#}",
+            "Cannot change the CD: {e:#}"
+        ),
     });
 }
 
@@ -836,21 +851,29 @@ fn drop_file_to_guest(shared: &Shared, path: PathBuf) {
             }
         };
         if meta.is_dir() {
-            let msg = "Le cartelle non si trascinano: usa le cartelle condivise.".to_string();
+            let msg = ts!(
+                "Le cartelle non si trascinano: usa le cartelle condivise.",
+                "Folders cannot be dropped: use the shared folders."
+            )
+            .to_string();
             return shared.lock().unwrap().notify(msg);
         }
         let link = shared.lock().unwrap().link.clone();
         if !link.connected() {
-            let msg = "Per ricevere i file trascinati servono le Guest Additions.".to_string();
+            let msg = ts!(
+                "Per ricevere i file trascinati servono le Guest Additions.",
+                "Dropped files need the Guest Additions in the machine."
+            )
+            .to_string();
             return shared.lock().unwrap().notify(msg);
         }
         // The file is read from disk as it is sent, a piece at a time, so even
         // an ISO of several gigabytes never has to fit in memory.
         link.send_file_on_disk(&name, path, meta.len());
-        shared
-            .lock()
-            .unwrap()
-            .notify(format!("Invio «{name}» al guest…"));
+        shared.lock().unwrap().notify(tr!(
+            "Invio «{name}» al guest…",
+            "Sending “{name}” to the guest…"
+        ));
     });
 }
 
@@ -880,13 +903,21 @@ fn main() -> Result<()> {
     }
 
     let shared: Shared = Default::default();
+    lang::load(manager_home.home());
     let ui = VmWindow::new()?;
+    lang::apply();
     ui.set_vm_name(cfg.name.clone().into());
-    ui.set_message("Avvio in corso...".into());
+    ui.set_message(ts!("Avvio in corso...", "Starting...").into());
 
     let thread = if args.attach {
         let client = ViewerClient::connect(&manager.vm_dir(&cfg.name), Duration::from_millis(40))
-            .with_context(|| format!("'{}' non è in esecuzione senza finestra", cfg.name))?;
+            .with_context(|| {
+            tr!(
+                "'{}' non è in esecuzione senza finestra",
+                "'{}' is not running without a window",
+                cfg.name
+            )
+        })?;
         let mut c = shared.lock().unwrap();
         c.remote = Some(client);
         c.backend = "senza finestra";
@@ -943,6 +974,7 @@ fn main() -> Result<()> {
             }
             let codes = match event {
                 WindowEvent::Focused(false) => keys.release_all(),
+                WindowEvent::ModifiersChanged(m) if !m.state().super_key() => keys.release_super(),
                 WindowEvent::KeyboardInput {
                     event,
                     is_synthetic,
@@ -955,8 +987,13 @@ fn main() -> Result<()> {
                         return EventResult::Propagate;
                     };
                     // Keys held while the window gets the focus were not
-                    // meant for the guest.
-                    if pressed && (!focused || *is_synthetic) {
+                    // meant for the guest, not even as text.
+                    if pressed && *is_synthetic {
+                        keys.held(key);
+                        sent.set(true);
+                        return EventResult::Propagate;
+                    }
+                    if pressed && !focused {
                         return EventResult::Propagate;
                     }
                     if key == KeyCode::KeyF && pressed && keys.is_down(KeyCode::ControlRight) {
@@ -1122,7 +1159,7 @@ fn main() -> Result<()> {
             let mut c = shared.lock().unwrap();
             let Some(stop) = c.stop.clone() else { return };
             c.busy = true;
-            c.notify("Salvataggio dello stato in corso...".into());
+            c.notify(ts!("Salvataggio dello stato in corso...", "Saving the state...").into());
             drop(c);
             let (shared, path) = (shared.clone(), path.clone());
             std::thread::spawn(move || {
@@ -1130,7 +1167,7 @@ fn main() -> Result<()> {
                 let mut c = shared.lock().unwrap();
                 c.busy = false;
                 if let Ok(Err(e)) = r {
-                    c.notify(format!("Salvataggio non riuscito: {e}"));
+                    c.notify(tr!("Salvataggio non riuscito: {e}", "Saving failed: {e}"));
                 }
             });
         });
@@ -1143,7 +1180,13 @@ fn main() -> Result<()> {
             let mut c = shared.lock().unwrap();
             let Some(stop) = c.stop.clone() else { return };
             c.busy = true;
-            c.notify("Snapshot in corso (la macchina è in pausa)...".into());
+            c.notify(
+                ts!(
+                    "Snapshot in corso (la macchina è in pausa)...",
+                    "Taking a snapshot (the machine is paused)..."
+                )
+                .into(),
+            );
             drop(c);
             let (shared, home, name) = (shared.clone(), home.clone(), name.clone());
             std::thread::spawn(move || {
@@ -1151,8 +1194,8 @@ fn main() -> Result<()> {
                 let mut c = shared.lock().unwrap();
                 c.busy = false;
                 c.notify(match r {
-                    Ok(s) => format!("Snapshot '{s}' creato."),
-                    Err(e) => format!("Snapshot non riuscito: {e:#}"),
+                    Ok(s) => tr!("Snapshot '{s}' creato.", "Snapshot '{s}' taken."),
+                    Err(e) => tr!("Snapshot non riuscito: {e:#}", "Snapshot failed: {e:#}"),
                 });
             });
         });
@@ -1187,19 +1230,19 @@ fn main() -> Result<()> {
         ui.on_change_disc(move |which| match which {
             0 => match cardbox_additions::obtain_image(manager.home()) {
                 Ok(image) => change_disc(&shared, &manager, &vm, Some(image)),
-                Err(e) => shared
-                    .lock()
-                    .unwrap()
-                    .notify(format!("Impossibile preparare il CD: {e}")),
+                Err(e) => shared.lock().unwrap().notify(tr!(
+                    "Impossibile preparare il CD: {e}",
+                    "Cannot prepare the CD: {e}"
+                )),
             },
             1 => {
                 // Without blocking: the machine goes on.
                 let (shared, manager, vm) = (shared.clone(), manager.clone(), vm.clone());
                 let _ = slint::spawn_local(async move {
                     let file = rfd::AsyncFileDialog::new()
-                        .set_title("Scegli un'immagine ISO")
-                        .add_filter("Immagini CD/DVD", &["iso"])
-                        .add_filter("Tutti i file", &["*"])
+                        .set_title(ts!("Scegli un'immagine ISO", "Choose an ISO image"))
+                        .add_filter(ts!("Immagini CD/DVD", "CD/DVD images"), &["iso"])
+                        .add_filter(ts!("Tutti i file", "All files"), &["*"])
                         .pick_file()
                         .await;
                     if let Some(f) = file {
@@ -1227,13 +1270,24 @@ fn main() -> Result<()> {
             let mut c = shared.lock().unwrap();
             let no_port = c.agent.is_none();
             c.notify(match (saved, mode) {
-                (Err(e), _) => format!("Impossibile salvare l'impostazione: {e}"),
-                (_, ClipboardMode::Disabled) => "Appunti condivisi disattivati.".into(),
-                _ if no_port => "Attiva la porta per le Guest Additions nelle impostazioni.".into(),
-                _ if !link.connected() => {
-                    "Appunti condivisi attivati: serve l'agente delle Guest Additions.".into()
+                (Err(e), _) => tr!(
+                    "Impossibile salvare l'impostazione: {e}",
+                    "Cannot save the setting: {e}"
+                ),
+                (_, ClipboardMode::Disabled) => {
+                    ts!("Appunti condivisi disattivati.", "Shared clipboard off.").into()
                 }
-                _ => "Appunti condivisi attivati.".into(),
+                _ if no_port => ts!(
+                    "Attiva la porta per le Guest Additions nelle impostazioni.",
+                    "Turn on the port for the Guest Additions in the settings."
+                )
+                .into(),
+                _ if !link.connected() => ts!(
+                    "Appunti condivisi attivati: serve l'agente delle Guest Additions.",
+                    "Shared clipboard on: it needs the agent of the Guest Additions."
+                )
+                .into(),
+                _ => ts!("Appunti condivisi attivati.", "Shared clipboard on.").into(),
             });
         });
     }
@@ -1301,7 +1355,7 @@ fn main() -> Result<()> {
             let remote = shared.lock().unwrap().remote.clone();
             let finished = finished.or_else(|| {
                 let closed = remote.as_ref()?.screen.lock().unwrap().closed;
-                closed.then(|| "La macchina si è spenta.".to_string())
+                closed.then(|| ts!("La macchina si è spenta.", "The machine powered off.").to_string())
             });
             let (link, agent, disc) = {
                 let c = shared.lock().unwrap();
@@ -1315,11 +1369,11 @@ fn main() -> Result<()> {
             ui.set_clipboard_on(link.mode() != ClipboardMode::Disabled);
             ui.set_clipboard_hint(
                 match link.mode() {
-                    ClipboardMode::Disabled => "Disattivati",
-                    _ if !link.connected() => "Attivi, ma l'agente nel sistema ospite non risponde",
-                    ClipboardMode::ToGuest => "Attivi: dal computer alla macchina",
-                    ClipboardMode::ToHost => "Attivi: dalla macchina al computer",
-                    ClipboardMode::Bidirectional => "Attivi nei due sensi",
+                    ClipboardMode::Disabled => ts!("Disattivati", "Off"),
+                    _ if !link.connected() => ts!("Attivi, ma l'agente nel sistema ospite non risponde", "On, but the agent in the guest system does not answer"),
+                    ClipboardMode::ToGuest => ts!("Attivi: dal computer alla macchina", "On: from the computer to the machine"),
+                    ClipboardMode::ToHost => ts!("Attivi: dalla macchina al computer", "On: from the machine to the computer"),
+                    ClipboardMode::Bidirectional => ts!("Attivi nei due sensi", "On, both ways"),
                 }
                 .into(),
             );
@@ -1337,7 +1391,7 @@ fn main() -> Result<()> {
                 ui.set_message(msg.into());
                 // Close shortly after a normal power off.
                 let at = *closing_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(1500));
-                if Instant::now() >= at && !ui.get_message().starts_with("Errore") {
+                if Instant::now() >= at && !ui.get_message().starts_with(ts!("Errore", "Error")) {
                     let _ = ui.hide();
                 }
                 return;
@@ -1364,7 +1418,7 @@ fn main() -> Result<()> {
                     Some(None) => {
                         ui.set_screen(Image::default());
                         renderer.last = None;
-                        ui.set_message("Il sistema ospite usa una modalità grafica VGA non ancora emulata (16 colori planare).".into());
+                        ui.set_message(ts!("Il sistema ospite usa una modalità grafica VGA non ancora emulata (16 colori planare).", "The guest system uses a VGA graphics mode that is not emulated yet (16 planar colours).").into());
                     }
                     None => {}
                 }
@@ -1386,6 +1440,21 @@ fn main() -> Result<()> {
                 ui.set_exact(fills((w as u32, h as u32), area));
             }
         });
+    }
+
+    // Closing the window turns the machine off: the user says how. The ones
+    // only shown here go on running without a window.
+    if thread.is_some() {
+        let (weak, home) = (ui.as_weak(), manager_home.home().to_path_buf());
+        ui.window()
+            .on_close_requested(move || match weak.upgrade() {
+                Some(ui) if ui.get_running() => {
+                    lang::follow(&home);
+                    ui.set_closing(true);
+                    CloseRequestResponse::KeepWindowShown
+                }
+                _ => CloseRequestResponse::HideWindow,
+            });
     }
 
     ui.run()?;
@@ -1490,6 +1559,7 @@ mod tests {
         }))
         .unwrap();
         let ui = VmWindow::new().unwrap();
+        slint::select_bundled_translation("").unwrap();
         ui.set_info("WHP · UEFI".into());
         ui.show().unwrap();
         window.set_size(slint::PhysicalSize::new(W, H));
@@ -1615,6 +1685,28 @@ mod tests {
         }
         click(100.0, 400.0);
         assert_eq!(called(), ["guest click"]);
+
+        // Closing asks what to do with the machine, in both languages; the
+        // guest does not get what happens meanwhile.
+        ui.set_vm_name("Win11".into());
+        ui.set_closing(true);
+        let italian = draw("closing-it");
+        assert!(drawn(&italian, 150..320));
+        slint::select_bundled_translation("en").unwrap();
+        assert!(italian != draw("closing-en"));
+        slint::select_bundled_translation("").unwrap();
+        click(30.0, 440.0);
+        assert!(called().is_empty() && ui.get_closing());
+        for (y, name) in [(200.0, "save"), (252.0, "shutdown"), (306.0, "power off")] {
+            ui.set_closing(true);
+            click(400.0, y);
+            assert_eq!(called(), [name]);
+            assert!(!ui.get_closing());
+        }
+        ui.set_closing(true);
+        click(400.0, 350.0);
+        assert!(called().is_empty() && !ui.get_closing());
+        assert!(!drawn(&draw("closed-no"), 60..450));
 
         // Full screen: the bar shows for a moment, then leaves the screen
         // to the guest until the pointer rests on the top edge.

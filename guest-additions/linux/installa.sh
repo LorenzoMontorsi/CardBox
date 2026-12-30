@@ -16,6 +16,40 @@ if ! grep -q "^cardbox[[:space:]]" /etc/fstab; then
 fi
 mountpoint -q "$dir" || mount "$dir" 2>/dev/null || true
 
+# Sets the clock after the machine was suspended, or the computer asleep.
+# Regola l'orologio dopo una sospensione della macchina, o lo stop del computer.
+clock=/usr/local/sbin/cardbox-clock
+mkdir -p "${clock%/*}"
+cp "$(dirname "$0")/cardbox-clock" "$clock"
+chmod 755 "$clock"
+if command -v systemctl >/dev/null; then
+    cat >/etc/systemd/system/cardbox-clock.service <<EOF
+[Unit]
+Description=CardBox: clock after a pause of the machine
+
+[Service]
+ExecStart=$clock
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable cardbox-clock.service
+    systemctl restart cardbox-clock.service
+elif command -v rc-update >/dev/null; then
+    cat >/etc/init.d/cardbox-clock <<EOF
+#!/sbin/openrc-run
+description="CardBox: clock after a pause of the machine"
+command=$clock
+command_background=yes
+pidfile=/run/cardbox-clock.pid
+EOF
+    chmod 755 /etc/init.d/cardbox-clock
+    rc-update add cardbox-clock default
+    rc-service cardbox-clock restart
+fi
+
 if command -v apt-get >/dev/null; then
     apt-get update && apt-get install -y spice-vdagent
 elif command -v dnf >/dev/null; then

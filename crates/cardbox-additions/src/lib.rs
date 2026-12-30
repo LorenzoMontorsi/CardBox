@@ -50,7 +50,7 @@ pub fn is_additions(path: &Path) -> bool {
 /// uploaded to the release. Only the download fallback checks it; a normal
 /// build uses its own embedded image and never looks here.
 pub const EXPECTED_SHA256: &str =
-    "cadd946e2eeb320d273fbc48ae4921748f20579624e793d5a70f5e89cb653701";
+    "e53a80c3502fbd0b5f85cf584cd92a3e06dbdf7c4e8e44632830b4e678888d2a";
 
 /// The version of the additions, i.e. of this crate.
 pub fn version() -> &'static str {
@@ -219,6 +219,25 @@ mod tests {
         find("licenze/virtio-win.txt");
     }
 
+    /// Setup.exe is built by hand (scripts/build-additions-setup.sh): one
+    /// older than its source looks for packages that are no longer here, as
+    /// in 0.1.0, which could not install anything on 64-bit Windows.
+    #[test]
+    fn the_setup_knows_the_packages_of_the_cd() {
+        let setup = FILES.iter().find(|f| f.0 == "Setup.exe").unwrap().1;
+        let knows = |text: &str| setup.windows(text.len()).any(|w| w == text.as_bytes());
+        for (name, _) in FILES.iter().filter(|f| f.0.ends_with(".msi")) {
+            let version = name.trim_end_matches(".msi").rsplit('-').next().unwrap();
+            assert!(knows(version), "Setup.exe is older than {name}: build it again");
+        }
+        assert!(knows("CardBoxClock.cs"));
+        assert!(FILES.iter().any(|f| f.0 == "windows/CardBoxClock.cs"));
+        assert!(FILES.iter().any(|f| f.0 == "linux/cardbox-clock"));
+        for folder in ["w7-x86", "w8-amd64", "w8.1-x86", "w10-amd64", "w11-amd64"] {
+            assert!(knows(folder), "{folder}");
+        }
+    }
+
     #[test]
     fn written_once() {
         let home = tempfile::tempdir().unwrap();
@@ -236,7 +255,7 @@ mod tests {
         assert!(image_is_complete());
         assert_eq!(EXPECTED_SHA256.len(), 64);
         assert!(EXPECTED_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(download_url().ends_with("/v0.1.0/CardBox-Guest-Additions-0.1.0.iso"));
+        assert!(download_url().ends_with("/v0.1.1/CardBox-Guest-Additions-0.1.1.iso"));
         assert!(download_url().starts_with("https://github.com/"));
     }
 }

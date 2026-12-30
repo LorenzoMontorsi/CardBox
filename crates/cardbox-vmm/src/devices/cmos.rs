@@ -45,15 +45,21 @@ fn local_offset(utc: u64) -> i64 {
     tm.tm_gmtoff as i64
 }
 
+/// What the clock shows, in milliseconds after the start of 1970: UTC, or
+/// the local time of the host.
+pub fn shown(local: bool) -> u64 {
+    let utc = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let offset = if local { local_offset(utc / 1000) } else { 0 };
+    utc.saturating_add_signed(offset * 1000)
+}
+
 /// (year, month, day, hours, minutes, seconds, weekday 1-7), in UTC or in
 /// the local time of the host.
 fn now(local: bool) -> (u32, u32, u32, u32, u32, u32, u32) {
-    let utc = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let offset = if local { local_offset(utc) } else { 0 };
-    civil(utc.saturating_add_signed(offset))
+    civil(shown(local) / 1000)
 }
 
 /// Register A's UIP bit at `subsec` nanoseconds into the second: the chip

@@ -10,6 +10,8 @@ use std::process::Command;
 
 /// The service of virtio-win for the shared folders.
 const FOLDERS: &str = "VirtioFsSvc";
+/// Our own, of `CardBoxClock.cs`.
+const CLOCK: &str = "CardBoxClock";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn env(name: &str) -> Option<String> {
@@ -315,6 +317,48 @@ fn folders(dir: &Path, winfsp: &Path) -> Result<bool, String> {
     }
 }
 
+/// The service that sets the clock after a pause of the machine. It is
+/// compiled here, by the compiler of the .NET Framework that comes with
+/// Windows: 3.5 with Windows 7, 4 with the later ones.
+fn clock(source: &Path) -> Result<bool, String> {
+    let sc = |args: &[&str]| run(Command::new(system_program("sc.exe")).args(args));
+    let windows = PathBuf::from(env("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let compiler = ["v4.0.30319", "v3.5", "v2.0.50727"]
+        .iter()
+        .map(|v| windows.join(r"Microsoft.NET\Framework").join(v).join("csc.exe"))
+        .find(|p| p.is_file())
+        .ok_or("Manca .NET Framework: dopo una sospensione l'ora va regolata a mano.")?;
+    // A name of its own first: the service in use holds its file.
+    let to = programs()?;
+    let (service, new) = (to.join("CardBoxClock.exe"), to.join("CardBoxClock.new"));
+    let mut csc = Command::new(compiler);
+    csc.args(["/nologo", "/target:winexe", "/optimize"])
+        .arg(format!("/out:{}", new.display()))
+        .arg(source);
+    outcome("csc", run(&mut csc)?)?;
+    sc(&["stop", CLOCK]).ok();
+    copy(&new, &service)?;
+    std::fs::remove_file(&new).ok();
+    let path = format!("\"{}\"", service.display());
+    match sc(&[
+        "create",
+        CLOCK,
+        "binPath=",
+        &path,
+        "start=",
+        "auto",
+        "DisplayName=",
+        "CardBox - Orologio",
+    ])? {
+        0 | 1073 => {} // 1073: there already
+        e => return Err(format!("sc: errore {e}.")),
+    }
+    match sc(&["start", CLOCK])? {
+        0 | 1056 => Ok(false), // 1056: running
+        e => Err(format!("Il servizio non parte: errore {e}.")),
+    }
+}
+
 fn install(msi: &Path) -> Result<bool, String> {
     let mut cmd = Command::new(system_program("msiexec.exe"));
     cmd.arg("/i").arg(msi).args(["/qn", "/norestart"]);
@@ -362,6 +406,15 @@ pub fn tasks(cd: &Path) -> Result<Vec<Task>, String> {
         title: "Appunti condivisi",
         detail: "Copia e incolla fra il computer e la macchina",
         run: Box::new(move || install(&msi)),
+    });
+    let source = windows.join("CardBoxClock.cs");
+    if !source.is_file() {
+        return Err("Mancano i file di installazione: avvia il Setup dal CD.".into());
+    }
+    tasks.push(Task {
+        title: "Orologio",
+        detail: "L'ora torna giusta dopo una sospensione della macchina",
+        run: Box::new(move || clock(&source)),
     });
     if dir.join("viofs").is_dir() {
         let winfsp = windows.join("winfsp-2.2.26323.msi");

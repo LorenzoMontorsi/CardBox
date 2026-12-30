@@ -108,6 +108,25 @@ component Modal inherits Rectangle {
     }
 }
 
+component LanguageLabel inherits TouchArea {
+    in property <string> name;
+    in property <bool> chosen;
+    horizontal-stretch: 0;
+    mouse-cursor: pointer;
+    accessible-role: button;
+    accessible-label: name;
+    HorizontalLayout {
+        padding-left: 8px;
+        Text {
+            text: name;
+            vertical-alignment: center;
+            font-size: 12px;
+            font-weight: chosen ? 700 : 400;
+            color: chosen || root.has-hover ? Palette.accent-background : Palette.foreground.with-alpha(0.6);
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "CardBox Manager";
     preferred-width: 1040px;
@@ -120,9 +139,14 @@ export component AppWindow inherits Window {
     in property <[StandardListViewItem]> snapshot-items;
     in property <string> console-text;
     in property <bool> console-running;
-    in property <string> status-text: "Pronto";
+    in property <string> status-text: @tr("Pronto");
     in property <bool> status-error;
     in property <string> host-info;
+    // What the computer has, for the sizes of a new machine.
+    in property <int> host-memory: 8192;
+    in property <int> host-cpus: 2;
+    in property <bool> italian: true;
+    callback choose-language(bool);
 
     // Details tab, settings, snapshots, console.
     in-out property <int> tab: 0;
@@ -159,12 +183,12 @@ export component AppWindow inherits Window {
                 spacing: 4px;
                 ToolButton {
                     icon: "M10.8 3h2.4v7.8H21v2.4h-7.8V21h-2.4v-7.8H3v-2.4h7.8z";
-                    label: "Nuova";
+                    label: @tr("Nuova");
                     clicked => { root.show-new = true; }
                 }
                 ToolButton {
                     icon: "M7 4.5L20 12L7 19.5z";
-                    label: current.saved ? "Riprendi" : "Avvia";
+                    label: current.saved ? @tr("Riprendi") : @tr("Avvia");
                     tint: #2e9d4f;
                     enabled: has-selection && !current.running;
                     clicked => { root.start-vm(root.selected); }
@@ -172,14 +196,14 @@ export component AppWindow inherits Window {
                 ToolButton {
                     icon: "M3 5h18v14H3z M3 9h18";
                     outline: true;
-                    label: "Visualizza";
+                    label: @tr("Visualizza");
                     tint: #2b6cb0;
                     enabled: has-selection && current.running;
                     clicked => { root.show-vm(root.selected); }
                 }
                 ToolButton {
                     icon: "M6 6h12v12H6z";
-                    label: "Spegni";
+                    label: @tr("Spegni");
                     tint: #c0392b;
                     enabled: has-selection && current.running;
                     clicked => { root.stop-vm(root.selected); }
@@ -187,14 +211,14 @@ export component AppWindow inherits Window {
                 if current.saved && !current.running: ToolButton {
                     icon: "M4 12a8 8 0 1 0 2.3-5.6 M4 4v4h4";
                     outline: true;
-                    label: "Scarta stato";
+                    label: @tr("Scarta stato");
                     tint: #b9770e;
                     clicked => { root.discard-state(root.selected); }
                 }
                 ToolButton {
                     icon: "M12 8.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M4.9 4.9l2.1 2.1 M17 17l2.1 2.1 M4.9 19.1l2.1-2.1 M17 7l2.1-2.1";
                     outline: true;
-                    label: "Impostazioni";
+                    label: @tr("Impostazioni");
                     tint: #5b6b82;
                     enabled: has-selection;
                     clicked => { root.tab = 1; }
@@ -202,14 +226,14 @@ export component AppWindow inherits Window {
                 ToolButton {
                     icon: "M9 9h11v11H9z M5 15V4h11";
                     outline: true;
-                    label: "Clona";
+                    label: @tr("Clona");
                     enabled: has-selection && !current.running;
                     clicked => { root.show-clone = true; }
                 }
                 ToolButton {
                     icon: "M5 7h14 M10 4h4 M7 7l1 13h8l1-13 M10 11v6 M14 11v6";
                     outline: true;
-                    label: "Elimina";
+                    label: @tr("Elimina");
                     tint: #c0392b;
                     enabled: has-selection && !current.running;
                     clicked => { root.show-delete = true; }
@@ -217,7 +241,7 @@ export component AppWindow inherits Window {
                 ToolButton {
                     icon: "M2.5 5.5h7l2 2.5h10v11.5h-19z";
                     tint: #e0a526;
-                    label: "Cartella";
+                    label: @tr("Cartella");
                     enabled: has-selection;
                     clicked => { root.open-folder(root.selected); }
                 }
@@ -252,7 +276,7 @@ export component AppWindow inherits Window {
                     if root.vms.length == 0: VerticalBox {
                         alignment: center;
                         Text {
-                            text: "Nessuna macchina virtuale.\nPremi «Nuova» per crearne una.";
+                            text: @tr("Nessuna macchina virtuale.\nPremi «Nuova» per crearne una.");
                             horizontal-alignment: center;
                             wrap: word-wrap;
                             color: Palette.foreground.with-alpha(0.6);
@@ -312,7 +336,7 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
                 padding: 8px;
                 if !root.has-selection: Text {
-                    text: "Seleziona una macchina virtuale";
+                    text: @tr("Seleziona una macchina virtuale");
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     color: Palette.foreground.with-alpha(0.5);
@@ -321,7 +345,7 @@ export component AppWindow inherits Window {
                 if root.has-selection: TabWidget {
                     current-index <=> root.tab;
                     Tab {
-                        title: "Dettagli";
+                        title: @tr("Dettagli");
                         ScrollView {
                             VerticalBox {
                                 alignment: start;
@@ -331,55 +355,55 @@ export component AppWindow inherits Window {
                                     font-weight: 700;
                                 }
                                 GroupBox {
-                                    title: "Generale";
+                                    title: @tr("Generale");
                                     VerticalLayout {
                                         spacing: 6px;
-                                        InfoRow { label: "Stato"; value: root.current.state; }
-                                        InfoRow { label: "Sistema operativo"; value: root.current.os; }
+                                        InfoRow { label: @tr("Stato"); value: root.current.state; }
+                                        InfoRow { label: @tr("Sistema operativo"); value: root.current.os; }
                                         InfoRow { label: "UUID"; value: root.current.uuid; }
-                                        InfoRow { label: "Descrizione"; value: root.current.description == "" ? "—" : root.current.description; }
+                                        InfoRow { label: @tr("Descrizione"); value: root.current.description == "" ? "—" : root.current.description; }
                                     }
                                 }
                                 GroupBox {
-                                    title: "Sistema";
+                                    title: @tr("Sistema");
                                     VerticalLayout {
                                         spacing: 6px;
-                                        InfoRow { label: "Memoria"; value: root.current.memory + " MB"; }
-                                        InfoRow { label: "Processori"; value: root.current.cpus; }
-                                        InfoRow { label: "Accelerazione"; value: root.current.accel; }
-                                        InfoRow { label: "Backend attivo"; value: root.current.backend == "" ? "—" : root.current.backend; }
+                                        InfoRow { label: @tr("Memoria"); value: root.current.memory + " MB"; }
+                                        InfoRow { label: @tr("Processori"); value: root.current.cpus; }
+                                        InfoRow { label: @tr("Accelerazione"); value: root.current.accel; }
+                                        InfoRow { label: @tr("Backend attivo"); value: root.current.backend == "" ? "—" : root.current.backend; }
                                     }
                                 }
                                 GroupBox {
-                                    title: "Schermo";
-                                    InfoRow { label: "Memoria video"; value: root.current.vram + " MB (VGA Bochs/QEMU, VBE)"; }
-                                    InfoRow { label: "Risoluzione"; value: root.current.resolution; }
+                                    title: @tr("Schermo");
+                                    InfoRow { label: @tr("Memoria video"); value: root.current.vram + " MB (VGA Bochs/QEMU, VBE)"; }
+                                    InfoRow { label: @tr("Risoluzione"); value: root.current.resolution; }
                                 }
                                 GroupBox {
-                                    title: "Archiviazione (controller IDE)";
-                                    InfoRow { label: "Dispositivi"; value: root.current.disks; }
+                                    title: @tr("Archiviazione (controller IDE)");
+                                    InfoRow { label: @tr("Dispositivi"); value: root.current.disks; }
                                 }
                                 GroupBox {
-                                    title: "Rete";
-                                    InfoRow { label: "Schede"; value: root.current.network; }
+                                    title: @tr("Rete");
+                                    InfoRow { label: @tr("Schede"); value: root.current.network; }
                                 }
                                 GroupBox {
                                     title: "USB";
-                                    InfoRow { label: "Dispositivi"; value: root.current.usb; }
+                                    InfoRow { label: @tr("Dispositivi"); value: root.current.usb; }
                                 }
                                 GroupBox {
-                                    title: "Altro";
+                                    title: @tr("Altro");
                                     VerticalLayout {
                                         spacing: 6px;
                                         InfoRow { label: "Snapshot"; value: root.current.snapshots; }
-                                        InfoRow { label: "Cartella"; value: root.current.folder; }
+                                        InfoRow { label: @tr("Cartella"); value: root.current.folder; }
                                     }
                                 }
                             }
                         }
                     }
                     Tab {
-                        title: "Impostazioni";
+                        title: @tr("Impostazioni");
                         SettingsPanel { }
                     }
                     Tab {
@@ -393,13 +417,13 @@ export component AppWindow inherits Window {
                                 padding: 0;
                                 snap-name := LineEdit {
                                     placeholder-text: root.current.running
-                                        ? "Macchina accesa: usa il pulsante Snapshot nella sua finestra"
-                                        : "Nome del nuovo snapshot";
+                                        ? @tr("Macchina accesa: usa il pulsante Snapshot nella sua finestra")
+                                        : @tr("Nome del nuovo snapshot");
                                     enabled: !root.current.running;
                                     horizontal-stretch: 1;
                                 }
                                 Button {
-                                    text: "Crea snapshot";
+                                    text: @tr("Crea snapshot");
                                     enabled: !root.current.running && snap-name.text != "";
                                     clicked => {
                                         root.take-snapshot(root.selected, snap-name.text);
@@ -411,12 +435,12 @@ export component AppWindow inherits Window {
                                 padding: 0;
                                 alignment: end;
                                 Button {
-                                    text: "Ripristina";
+                                    text: @tr("Ripristina");
                                     enabled: !root.current.running && snap-list.current-item >= 0;
                                     clicked => { root.restore-snapshot(root.selected, snap-list.current-item); }
                                 }
                                 Button {
-                                    text: "Elimina snapshot";
+                                    text: @tr("Elimina snapshot");
                                     enabled: !root.current.running && snap-list.current-item >= 0;
                                     clicked => { root.delete-snapshot(root.selected, snap-list.current-item); }
                                 }
@@ -438,7 +462,7 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         padding: 10px;
                                         Text {
-                                            text: root.console-text == "" ? "(nessun output: avvia la macchina per vedere la porta seriale COM1)" : root.console-text;
+                                            text: root.console-text == "" ? @tr("(nessun output: avvia la macchina per vedere la porta seriale COM1)") : root.console-text;
                                             color: root.console-text == "" ? #8a94a6 : #d7e0ea;
                                             font-family: "Consolas, DejaVu Sans Mono, Menlo, monospace";
                                             font-size: 13px;
@@ -450,7 +474,7 @@ export component AppWindow inherits Window {
                             HorizontalBox {
                                 padding: 0;
                                 input := LineEdit {
-                                    placeholder-text: "Testo da inviare alla porta seriale (Invio per inviare)";
+                                    placeholder-text: @tr("Testo da inviare alla porta seriale (Invio per inviare)");
                                     horizontal-stretch: 1;
                                     enabled: root.console-running;
                                     accepted(text) => {
@@ -459,7 +483,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Button {
-                                    text: "Invia";
+                                    text: @tr("Invia");
                                     enabled: root.console-running;
                                     clicked => {
                                         root.send-input(root.selected, input.text + "\u{d}");
@@ -490,6 +514,17 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                     color: root.status-error ? #c0392b : Palette.foreground.with-alpha(0.75);
                     overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                LanguageLabel {
+                    name: "Italiano";
+                    chosen: root.italian;
+                    clicked => { root.choose-language(true); }
+                }
+                LanguageLabel {
+                    name: "English";
+                    chosen: !root.italian;
+                    clicked => { root.choose-language(false); }
                 }
             }
         }
@@ -498,29 +533,29 @@ export component AppWindow inherits Window {
     // ---- dialogs ----------------------------------------------------------
     if root.show-new: Modal {
         Text {
-            text: "Nuova macchina virtuale";
+            text: @tr("Nuova macchina virtuale");
             font-size: 18px;
             font-weight: 700;
         }
-        new-name := LineEdit { placeholder-text: "Nome (es. Ubuntu)"; }
+        new-name := LineEdit { placeholder-text: @tr("Nome (es. Ubuntu)"); }
         GridLayout {
             spacing: 10px;
             Row {
-                Text { text: "Memoria (MB)"; vertical-alignment: center; }
-                new-mem := SpinBox { minimum: 1; maximum: 65536; value: 64; }
+                Text { text: @tr("Memoria (MB)"); vertical-alignment: center; }
+                new-mem := SpinBox { minimum: 1; maximum: root.host-memory; value: root.host-memory >= 7000 ? 4096 : root.host-memory / 2; }
             }
             Row {
-                Text { text: "Processori"; vertical-alignment: center; }
-                new-cpus := SpinBox { minimum: 1; maximum: 64; value: 1; }
+                Text { text: @tr("Processori"); vertical-alignment: center; }
+                new-cpus := SpinBox { minimum: 1; maximum: root.host-cpus; value: min(2, root.host-cpus); }
             }
             Row {
-                Text { text: "Disco (MB, 0 = nessuno)"; vertical-alignment: center; }
-                new-disk := SpinBox { minimum: 0; maximum: 2097152; value: 1024; enabled: !new-demo.checked; }
+                Text { text: @tr("Disco (MB, 0 = nessuno)"); vertical-alignment: center; }
+                new-disk := SpinBox { minimum: 0; maximum: 2097152; value: 40960; enabled: !new-demo.checked; }
             }
         }
-        new-demo := CheckBox { text: "Usa il disco demo avviabile (consigliato per provare)"; }
+        new-demo := CheckBox { text: @tr("Usa il disco demo avviabile (consigliato per provare)"); }
         Text {
-            text: "Il disco usa il formato dinamico .cbd: occupa spazio solo quando viene scritto.";
+            text: @tr("Questo computer ha {} MB di memoria e {} processori. Il disco usa il formato dinamico .cbd: occupa spazio solo quando viene scritto.", root.host-memory, root.host-cpus);
             font-size: 11px;
             wrap: word-wrap;
             color: Palette.foreground.with-alpha(0.6);
@@ -529,11 +564,11 @@ export component AppWindow inherits Window {
             alignment: end;
             spacing: 8px;
             Button {
-                text: "Annulla";
+                text: @tr("Annulla");
                 clicked => { root.show-new = false; }
             }
             Button {
-                text: "Crea";
+                text: @tr("Crea");
                 primary: true;
                 enabled: new-name.text != "";
                 clicked => { root.create-vm(new-name.text, new-mem.value, new-cpus.value, new-disk.value, new-demo.checked); }
@@ -543,26 +578,26 @@ export component AppWindow inherits Window {
 
     if root.show-clone: Modal {
         Text {
-            text: "Clona «" + root.current.name + "»";
+            text: @tr("Clona «{}»", root.current.name);
             font-size: 18px;
             font-weight: 700;
         }
         Text {
-            text: "Verrà creata una copia completa con nuovi UUID e dischi copiati.";
+            text: @tr("Verrà creata una copia completa con nuovi UUID e dischi copiati.");
             wrap: word-wrap;
         }
         clone-name := LineEdit {
-            text: root.current.name + " copia";
+            text: @tr("{} copia", root.current.name);
         }
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
             Button {
-                text: "Annulla";
+                text: @tr("Annulla");
                 clicked => { root.show-clone = false; }
             }
             Button {
-                text: "Clona";
+                text: @tr("Clona");
                 primary: true;
                 enabled: clone-name.text != "";
                 clicked => { root.clone-vm(root.selected, clone-name.text); }
@@ -572,23 +607,23 @@ export component AppWindow inherits Window {
 
     if root.show-delete: Modal {
         Text {
-            text: "Eliminare «" + root.current.name + "»?";
+            text: @tr("Eliminare «{}»?", root.current.name);
             font-size: 18px;
             font-weight: 700;
         }
         Text {
-            text: "La cartella della macchina, i suoi dischi e gli snapshot verranno eliminati definitivamente. I dischi collegati da altre cartelle non vengono toccati.";
+            text: @tr("La cartella della macchina, i suoi dischi e gli snapshot verranno eliminati definitivamente. I dischi collegati da altre cartelle non vengono toccati.");
             wrap: word-wrap;
         }
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
             Button {
-                text: "Annulla";
+                text: @tr("Annulla");
                 clicked => { root.show-delete = false; }
             }
             Button {
-                text: "Elimina";
+                text: @tr("Elimina");
                 primary: true;
                 clicked => { root.delete-vm(root.selected); }
             }

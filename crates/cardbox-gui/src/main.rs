@@ -10,6 +10,7 @@
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod arm_vms;
+mod lang;
 mod settings;
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +20,7 @@ use cardbox_core::disk::{self, DiskFormat};
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use cardbox_core::VmManager;
 use cardbox_core::{Accel, DiskAttachment, NetAttachment, NicModel, VmConfig};
+use lang::{tr, ts};
 use slint::{
     ComponentHandle, ModelRc, SharedString, StandardListViewItem, Timer, TimerMode, VecModel,
 };
@@ -99,9 +101,12 @@ fn vm_path() -> Result<PathBuf> {
 
 fn accel_label(a: Accel) -> &'static str {
     match a {
-        Accel::Auto => "Automatica (hardware se disponibile)",
-        Accel::Hw => "Solo hardware",
-        Accel::Interp => "Interprete software",
+        Accel::Auto => ts!(
+            "Automatica (hardware se disponibile)",
+            "Automatic (hardware if available)"
+        ),
+        Accel::Hw => ts!("Solo hardware", "Hardware only"),
+        Accel::Interp => ts!("Interprete software", "Software interpreter"),
     }
 }
 
@@ -127,22 +132,27 @@ impl State {
         let running = self.is_running(&cfg.name);
         let saved = self.manager.has_saved_state(&cfg.name);
         let disks = if cfg.disks.is_empty() {
-            "nessuno".to_string()
+            ts!("nessuno", "none").to_string()
         } else {
             cfg.disks
                 .iter()
                 .map(|d| {
                     let path = self.manager.resolve_disk(cfg, &d.path);
-                    let slot = cfg.storage.slot_name(d.slot);
+                    let slot = lang::place(cfg.storage.slot_name(d.slot));
                     match disk::open_disk(&path, true) {
-                        Ok(img) => format!(
+                        Ok(img) => tr!(
                             "{slot}: {} ({}, {} virtuali, {} usati)",
+                            "{slot}: {} ({}, {} virtual, {} used)",
                             path.file_name().unwrap_or_default().to_string_lossy(),
                             img.format(),
                             human(img.sector_count() * disk::SECTOR_SIZE as u64),
                             human(img.allocated_bytes())
                         ),
-                        Err(e) => format!("{slot}: {} (non disponibile: {e})", path.display()),
+                        Err(e) => tr!(
+                            "{slot}: {} (non disponibile: {e})",
+                            "{slot}: {} (not available: {e})",
+                            path.display()
+                        ),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -152,7 +162,7 @@ impl State {
             Some(iso) => {
                 let cd = format!(
                     "{}: {}",
-                    cfg.storage.slot_name(2),
+                    lang::place(cfg.storage.slot_name(2)),
                     iso.file_name().unwrap_or_default().to_string_lossy()
                 );
                 if cfg.disks.is_empty() {
@@ -171,21 +181,36 @@ impl State {
             .map(|(i, n)| {
                 let att = match n.attachment {
                     NetAttachment::Nat => "NAT".to_string(),
-                    NetAttachment::None => "non connessa".to_string(),
-                    NetAttachment::Internal => format!("rete interna '{}'", n.internal_network),
-                    NetAttachment::NatNetwork => format!("rete NAT '{}'", n.internal_network),
-                    NetAttachment::HostOnly => format!("solo host '{}'", n.internal_network),
-                    NetAttachment::Bridged => format!("con ponte '{}'", n.internal_network),
+                    NetAttachment::None => ts!("non connessa", "not connected").to_string(),
+                    NetAttachment::Internal => tr!(
+                        "rete interna '{}'",
+                        "internal network '{}'",
+                        n.internal_network
+                    ),
+                    NetAttachment::NatNetwork => {
+                        tr!("rete NAT '{}'", "NAT network '{}'", n.internal_network)
+                    }
+                    NetAttachment::HostOnly => {
+                        tr!("solo host '{}'", "host-only '{}'", n.internal_network)
+                    }
+                    NetAttachment::Bridged => {
+                        tr!("con ponte '{}'", "bridged '{}'", n.internal_network)
+                    }
                 };
                 let model = match n.model {
                     NicModel::E1000 => "Intel PRO/1000 MT",
                     NicModel::Virtio => "virtio-net",
                 };
-                format!("Scheda {}: {model} ({att}, {})", i + 1, n.mac)
+                tr!(
+                    "Scheda {}: {model} ({att}, {})",
+                    "Adapter {}: {model} ({att}, {})",
+                    i + 1,
+                    n.mac
+                )
             })
             .collect::<Vec<_>>();
         let network = if network.is_empty() {
-            "disabilitata".to_string()
+            ts!("disabilitata", "disabled").to_string()
         } else {
             network.join("\n")
         };
@@ -200,11 +225,11 @@ impl State {
             uuid: cfg.uuid.to_string().into(),
             os: cfg.os_type.as_str().into(),
             state: if running {
-                "In esecuzione"
+                ts!("In esecuzione", "Running")
             } else if saved {
-                "Salvata"
+                ts!("Salvata", "Saved")
             } else {
-                "Spenta"
+                ts!("Spenta", "Off")
             }
             .into(),
             running,
@@ -218,13 +243,17 @@ impl State {
             vram: cfg.display.vram_mb as i32,
             resolution: match cfg.display.resolution {
                 Some(r) => r.to_string(),
-                None => format!("Automatica ({})", cardbox_core::Resolution::DEFAULT),
+                None => tr!(
+                    "Automatica ({})",
+                    "Automatic ({})",
+                    cardbox_core::Resolution::DEFAULT
+                ),
             }
             .into(),
             usb: if cfg.usb_tablet {
-                "tablet USB"
+                ts!("tablet USB", "USB tablet")
             } else {
-                "nessun dispositivo"
+                ts!("nessun dispositivo", "no device")
             }
             .into(),
             description: cfg.description.as_str().into(),
@@ -244,7 +273,7 @@ impl State {
             .ok()
             .and_then(|i| self.vms.get(i))
             .cloned()
-            .context("nessuna macchina selezionata")
+            .context(ts!("nessuna macchina selezionata", "no machine selected"))
     }
 
     /// The machines in the folder and whether each runs.
@@ -280,9 +309,20 @@ impl State {
             .or_else(|| self.selected(ui).map(|c| c.name.clone()));
         match self.manager.list() {
             Ok(v) => self.vms = v,
-            Err(e) => status(ui, &format!("Impossibile leggere le macchine: {e}"), true),
+            Err(e) => status(
+                ui,
+                &tr!(
+                    "Impossibile leggere le macchine: {e}",
+                    "Cannot read the machines: {e}"
+                ),
+                true,
+            ),
         }
-        self.seen = self.vms.iter().map(|c| (c.name.clone(), self.is_running(&c.name))).collect();
+        self.seen = self
+            .vms
+            .iter()
+            .map(|c| (c.name.clone(), self.is_running(&c.name)))
+            .collect();
         let items: Vec<VmItem> = self.vms.iter().map(|c| self.item(c)).collect();
         ui.set_vms(ModelRc::new(VecModel::from(items)));
         let idx = keep
@@ -314,7 +354,7 @@ impl State {
                             format!("{} — {}", s.name, s.description)
                         };
                         if s.running {
-                            text.push_str("   (macchina accesa)");
+                            text.push_str(ts!("   (macchina accesa)", "   (machine on)"));
                         }
                         StandardListViewItem::from(SharedString::from(text))
                     })
@@ -345,7 +385,11 @@ impl State {
 
     fn start(&mut self, cfg: &VmConfig) -> Result<()> {
         if self.is_running(&cfg.name) {
-            bail!("'{}' è già in esecuzione", cfg.name);
+            bail!(tr!(
+                "'{}' è già in esecuzione",
+                "'{}' is already running",
+                cfg.name
+            ));
         }
         let mut cmd = Command::new(vm_path()?);
         cmd.arg("--home").arg(self.manager.home()).arg(&cfg.name);
@@ -362,9 +406,10 @@ impl State {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .context("impossibile avviare il processo della VM")?;
+        let mut child = cmd.spawn().context(ts!(
+            "impossibile avviare il processo della VM",
+            "cannot start the process of the machine"
+        ))?;
         let console = self.console(&cfg.name);
         {
             let mut c = console.lock().unwrap();
@@ -398,11 +443,20 @@ impl State {
     fn stop(&mut self, name: &str) -> Result<()> {
         match self.running.get_mut(name) {
             // Like VirtualBox "Power off": pulls the virtual power plug.
-            Some(vm) => vm.child.kill().context("impossibile spegnere la VM"),
+            Some(vm) => vm.child.kill().context(ts!(
+                "impossibile spegnere la VM",
+                "cannot power the machine off"
+            )),
             None if self.manager.is_running(name) => {
-                bail!("'{name}' è stata avviata fuori da CardBox Manager: spegnila da lì")
+                bail!(tr!(
+                    "'{name}' è stata avviata fuori da CardBox Manager: spegnila da lì",
+                    "'{name}' was started outside CardBox Manager: power it off from there"
+                ))
             }
-            None => bail!("'{name}' non è in esecuzione"),
+            None => bail!(tr!(
+                "'{name}' non è in esecuzione",
+                "'{name}' is not running"
+            )),
         }
     }
 
@@ -418,9 +472,12 @@ impl State {
             .map(|(name, st)| {
                 self.running.remove(&name);
                 let msg = match st.code() {
-                    Some(0) => format!("'{name}' si è spenta."),
-                    Some(c) => format!("'{name}' si è spenta (codice {c})."),
-                    None => format!("'{name}' è stata spenta."),
+                    Some(0) => tr!("'{name}' si è spenta.", "'{name}' powered off."),
+                    Some(c) => tr!(
+                        "'{name}' si è spenta (codice {c}).",
+                        "'{name}' powered off (code {c})."
+                    ),
+                    None => tr!("'{name}' è stata spenta.", "'{name}' was powered off."),
                 };
                 self.console(&name)
                     .lock()
@@ -462,7 +519,7 @@ fn status(ui: &AppWindow, msg: &str, error: bool) {
 fn report(ui: &AppWindow, r: Result<String>) {
     match r {
         Ok(msg) => status(ui, &msg, false),
-        Err(e) => status(ui, &format!("Errore: {e:#}"), true),
+        Err(e) => status(ui, &tr!("Errore: {e:#}", "Error: {e:#}"), true),
     }
 }
 
@@ -479,7 +536,11 @@ fn create_vm(
     cfg.cpus = cpus.max(1) as u32;
     if demo {
         cfg.os_type = "CardBox demo".into();
-        cfg.description = "Settore di boot demo: console seriale + lettura disco ATA".into();
+        cfg.description = ts!(
+            "Settore di boot demo: console seriale + lettura disco ATA",
+            "Demo boot sector: serial console + ATA disk read"
+        )
+        .into();
     }
     let mut cfg = m.create(cfg)?;
     let file = if demo {
@@ -509,21 +570,34 @@ fn create_vm(
         });
         m.save(&cfg)?;
     }
-    Ok(format!("Macchina '{}' creata.", cfg.name))
+    Ok(tr!(
+        "Macchina '{}' creata.",
+        "Machine '{}' created.",
+        cfg.name
+    ))
 }
 
 fn host_info() -> String {
-    format!(
+    tr!(
         "{}-{} · una VM per processo",
+        "{}-{} · one VM per process",
         std::env::consts::OS,
         std::env::consts::ARCH
     )
 }
 
 fn main() -> Result<()> {
-    let manager = VmManager::from_env().context("impossibile aprire la cartella delle macchine")?;
+    let manager = VmManager::from_env().context(ts!(
+        "impossibile aprire la cartella delle macchine",
+        "cannot open the folder of the machines"
+    ))?;
+    lang::load(manager.home());
     let ui = AppWindow::new()?;
+    lang::apply();
+    ui.set_italian(lang::is_italian());
     ui.set_host_info(host_info().into());
+    ui.set_host_memory(cardbox_vmm::host::memory_mb().unwrap_or(8192) as i32);
+    ui.set_host_cpus(cardbox_vmm::host::cpus() as i32);
     let state = Rc::new(RefCell::new(State {
         manager,
         vms: Vec::new(),
@@ -537,14 +611,15 @@ fn main() -> Result<()> {
     state.borrow_mut().reload(&ui, None);
     status(
         &ui,
-        &format!(
+        &tr!(
             "Cartella macchine: {}",
+            "Folder of the machines: {}",
             state.borrow().manager.home().display()
         ),
         false,
     );
     if let Err(e) = vm_path() {
-        status(&ui, &format!("Attenzione: {e}"), true);
+        status(&ui, &tr!("Attenzione: {e}", "Warning: {e}"), true);
     }
 
     let weak = ui.as_weak();
@@ -580,6 +655,18 @@ fn main() -> Result<()> {
         report(&ui, r);
     });
 
+    handler!(on_choose_language, |st, ui, italian: bool| {
+        let r = lang::choose(st.manager.home(), italian);
+        ui.set_italian(lang::is_italian());
+        ui.set_host_info(host_info().into());
+        st.reload(&ui, None);
+        report(
+            &ui,
+            r.map(|()| ts!("Lingua: italiano.", "Language: English.").to_string())
+                .map_err(Into::into),
+        );
+    });
+
     handler!(on_start_vm, |st, ui, i: i32| {
         let r = st.selected_index(i).and_then(|cfg| {
             st.start(&cfg)?;
@@ -588,13 +675,17 @@ fn main() -> Result<()> {
         if let Ok(name) = &r {
             st.reload(&ui, Some(name));
         }
-        report(&ui, r.map(|n| format!("'{n}' avviata.")));
+        report(&ui, r.map(|n| tr!("'{n}' avviata.", "'{n}' started.")));
     });
 
     handler!(on_stop_vm, |st, ui, i: i32| {
         let r = st.selected_index(i).and_then(|cfg| {
             st.stop(&cfg.name)?;
-            Ok(format!("Spegnimento di '{}'...", cfg.name))
+            Ok(tr!(
+                "Spegnimento di '{}'...",
+                "Powering '{}' off...",
+                cfg.name
+            ))
         });
         report(&ui, r);
     });
@@ -602,8 +693,9 @@ fn main() -> Result<()> {
     handler!(on_discard_state, |st, ui, i: i32| {
         let r = st.selected_index(i).and_then(|cfg| {
             st.manager.discard_saved_state(&cfg.name)?;
-            Ok(format!(
+            Ok(tr!(
                 "Stato salvato di '{}' scartato: al prossimo avvio parte da zero.",
+                "Saved state of '{}' discarded: the next start is from scratch.",
                 cfg.name
             ))
         });
@@ -615,7 +707,7 @@ fn main() -> Result<()> {
         let r = st.selected_index(i).and_then(|cfg| {
             st.manager.delete(&cfg.name)?;
             st.consoles.remove(&cfg.name);
-            Ok(format!("'{}' eliminata.", cfg.name))
+            Ok(tr!("'{}' eliminata.", "'{}' deleted.", cfg.name))
         });
         ui.set_show_delete(false);
         st.reload(&ui, None);
@@ -631,7 +723,10 @@ fn main() -> Result<()> {
             ui.set_show_clone(false);
             st.reload(&ui, Some(n));
         }
-        report(&ui, r.map(|n| format!("Clone '{n}' creato.")));
+        report(
+            &ui,
+            r.map(|n| tr!("Clone '{n}' creato.", "Clone '{n}' created.")),
+        );
     });
 
     // ---- settings page ---------------------------------------------------
@@ -701,7 +796,10 @@ fn main() -> Result<()> {
         if !created.is_empty() {
             status(
                 &ui,
-                &format!("Disco {created} creato: premi «Salva» per collegarlo."),
+                &tr!(
+                    "Disco {created} creato: premi «Salva» per collegarlo.",
+                    "Disk {created} created: press “Save” to attach it."
+                ),
                 false,
             );
         }
@@ -826,9 +924,15 @@ fn main() -> Result<()> {
     });
     settings_handler!(on_save, |st, ui| {
         let r = (|| {
-            let d = st.draft.as_ref().context("nessuna macchina selezionata")?;
+            let d = st
+                .draft
+                .as_ref()
+                .context(ts!("nessuna macchina selezionata", "no machine selected"))?;
             if st.is_running(&d.cfg.name) {
-                bail!("spegni la macchina prima di modificarla");
+                bail!(tr!(
+                    "spegni la macchina prima di modificarla",
+                    "power the machine off before changing it"
+                ));
             }
             let cfg = settings::collect(&ui, d)?;
             st.manager.save(&cfg)?;
@@ -840,17 +944,20 @@ fn main() -> Result<()> {
         if let Ok(name) = &r {
             st.reload(&ui, Some(name));
         }
-        report(&ui, r.map(|n| format!("Impostazioni di '{n}' salvate.")));
+        report(
+            &ui,
+            r.map(|n| tr!("Impostazioni di '{n}' salvate.", "Settings of '{n}' saved.")),
+        );
     });
     settings_handler!(on_revert, |st, ui| {
         st.on_selected(&ui);
-        status(&ui, "Modifiche annullate.", false);
+        status(&ui, ts!("Modifiche annullate.", "Changes undone."), false);
     });
 
     handler!(on_take_snapshot, |st, ui, i: i32, name: SharedString| {
         let r = st.selected_index(i).and_then(|cfg| {
             let s = st.manager.take_snapshot(&cfg.name, name.trim(), "")?;
-            Ok(format!("Snapshot '{}' creato.", s.name))
+            Ok(tr!("Snapshot '{}' creato.", "Snapshot '{}' taken.", s.name))
         });
         st.reload(&ui, None);
         report(&ui, r);
@@ -861,9 +968,13 @@ fn main() -> Result<()> {
             let s = cfg
                 .snapshots
                 .get(snap as usize)
-                .context("snapshot non valido")?;
+                .context(ts!("snapshot non valido", "not a valid snapshot"))?;
             st.manager.restore_snapshot(&cfg.name, &s.id.to_string())?;
-            Ok(format!("Snapshot '{}' ripristinato.", s.name))
+            Ok(tr!(
+                "Snapshot '{}' ripristinato.",
+                "Snapshot '{}' restored.",
+                s.name
+            ))
         });
         st.reload(&ui, None);
         st.on_selected(&ui);
@@ -875,9 +986,13 @@ fn main() -> Result<()> {
             let s = cfg
                 .snapshots
                 .get(snap as usize)
-                .context("snapshot non valido")?;
+                .context(ts!("snapshot non valido", "not a valid snapshot"))?;
             st.manager.delete_snapshot(&cfg.name, &s.id.to_string())?;
-            Ok(format!("Snapshot '{}' eliminato.", s.name))
+            Ok(tr!(
+                "Snapshot '{}' eliminato.",
+                "Snapshot '{}' deleted.",
+                s.name
+            ))
         });
         st.reload(&ui, None);
         report(&ui, r);
@@ -885,11 +1000,14 @@ fn main() -> Result<()> {
 
     handler!(on_send_input, |st, ui, i: i32, text: SharedString| {
         let r = st.selected_index(i).and_then(|cfg| {
-            let vm = st
-                .running
-                .get_mut(&cfg.name)
-                .context("la macchina non è in esecuzione")?;
-            let stdin = vm.stdin.as_mut().context("input non disponibile")?;
+            let vm = st.running.get_mut(&cfg.name).context(ts!(
+                "la macchina non è in esecuzione",
+                "the machine is not running"
+            ))?;
+            let stdin = vm
+                .stdin
+                .as_mut()
+                .context(ts!("input non disponibile", "input not available"))?;
             stdin.write_all(text.as_bytes())?;
             stdin.flush()?;
             Ok(())
@@ -902,10 +1020,19 @@ fn main() -> Result<()> {
     // Brings the window of a running machine to the front: the request is a
     // file in the machine's folder, so any window answers, whoever opened it.
     handler!(on_show_vm, |st, ui, i: i32| {
-        let Ok(cfg) = st.selected_index(i) else { return };
+        let Ok(cfg) = st.selected_index(i) else {
+            return;
+        };
         let request = st.manager.show_request_path(&cfg.name);
         if let Err(e) = std::fs::write(&request, b"") {
-            status(&ui, &format!("Impossibile mostrare la finestra: {e}"), true);
+            status(
+                &ui,
+                &tr!(
+                    "Impossibile mostrare la finestra: {e}",
+                    "Cannot show the window: {e}"
+                ),
+                true,
+            );
             return;
         }
         let weak = ui.as_weak();
@@ -933,7 +1060,14 @@ fn main() -> Result<()> {
                 Ok(())
             });
             if let (Err(e), Some(ui)) = (opened, weak.upgrade()) {
-                status(&ui, &format!("Impossibile mostrare '{name}': {e:#}"), true);
+                status(
+                    &ui,
+                    &tr!(
+                        "Impossibile mostrare '{name}': {e:#}",
+                        "Cannot show '{name}': {e:#}"
+                    ),
+                    true,
+                );
             }
         });
     });
@@ -949,7 +1083,7 @@ fn main() -> Result<()> {
                 "xdg-open"
             };
             Command::new(opener).arg(&dir).spawn()?;
-            Ok(format!("Aperta {}", dir.display()))
+            Ok(tr!("Aperta {}", "Opened {}", dir.display()))
         });
         report(&ui, r);
     });

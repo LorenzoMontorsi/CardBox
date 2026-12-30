@@ -15,20 +15,20 @@ Windows, Linux and other systems in a window on your computer.
 
 ## ⬇️ Download / Scarica
 
-**EN —** Grab the latest build from the [**v0.1.0 release**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). The Guest Additions are built into every binary, so there is nothing else to download.
+**EN —** Grab the latest build from the [**v0.1.1 release**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). The Guest Additions are built into every binary, so there is nothing else to download.
 
-**IT —** Scarica l'ultima build dalla [**release v0.1.0**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). Le Guest Additions sono incluse in ogni binario, quindi non serve scaricare altro.
+**IT —** Scarica l'ultima build dalla [**release v0.1.1**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). Le Guest Additions sono incluse in ogni binario, quindi non serve scaricare altro.
 
 | Platform / Piattaforma | File | Install / Installazione |
 |---|---|---|
-| Windows — per-user / per-utente | `CardBox-0.1.0-Setup.exe` | run it, no admin / eseguilo, senza amministratore |
-| Windows — per-machine / per-macchina | `CardBox-0.1.0.msi` | `msiexec /i CardBox-0.1.0.msi /quiet` |
-| Debian / Ubuntu | `cardbox_0.1.0_amd64.deb` | `sudo apt install ./cardbox_0.1.0_amd64.deb` |
-| Fedora / RHEL / openSUSE | `cardbox-0.1.0-1.x86_64.rpm` | `sudo dnf install ./cardbox-0.1.0-1.x86_64.rpm` |
-| Any Linux / Linux portabile | `CardBox-0.1.0-x86_64.AppImage` | `chmod +x` and run / ed esegui |
+| Windows — per-user / per-utente | `CardBox-0.1.1-Setup.exe` | run it, no admin / eseguilo, senza amministratore |
+| Windows — per-machine / per-macchina | `CardBox-0.1.1.msi` | `msiexec /i CardBox-0.1.1.msi /quiet` |
+| Debian / Ubuntu | `cardbox_0.1.1_amd64.deb` | `sudo apt install ./cardbox_0.1.1_amd64.deb` |
+| Fedora / RHEL / openSUSE | `cardbox-0.1.1-1.x86_64.rpm` | `sudo dnf install ./cardbox-0.1.1-1.x86_64.rpm` |
+| Any Linux / Linux portabile | `CardBox-0.1.1-x86_64.AppImage` | `chmod +x` and run / ed esegui |
 
 - **Unsigned by design / Non firmato per scelta** — no paid certificate. On Windows, SmartScreen may warn: *More info → Run anyway* / *Ulteriori informazioni → Esegui comunque*.
-- **Linux `/dev/kvm`** — for hardware acceleration: `sudo usermod -aG kvm "$USER"`, then log back in / poi rifai il login.
+- **Linux `/dev/kvm`** — if CardBox says that KVM is not available: `sudo usermod -aG kvm "$USER"`, then log back in. Many desktops, such as Linux Mint 27, do not need it / se CardBox dice che KVM non è disponibile, poi rifai il login. Su molti desktop, come Linux Mint 27, non serve.
 - **Mac with Apple Silicon (M1, M2, …) / Mac con CPU Apple Silicon** — use [**CardBoxARM**](https://github.com/LorenzoMontorsi/CardBoxARM), which already has its own [release](https://github.com/LorenzoMontorsi/CardBoxARM/releases/latest) / usa [**CardBoxARM**](https://github.com/LorenzoMontorsi/CardBoxARM), che ha già la sua [release](https://github.com/LorenzoMontorsi/CardBoxARM/releases/latest).
 - **Mac with Intel CPU / Mac con CPU Intel** — download `CardBox-0.1.0-macOS-x86_64.dmg` from the [**macOS Intel release**](https://github.com/LorenzoMontorsi/CardBox/releases/tag/macos-intel-v0.1.0) / scarica `CardBox-0.1.0-macOS-x86_64.dmg` dalla [**release macOS Intel**](https://github.com/LorenzoMontorsi/CardBox/releases/tag/macos-intel-v0.1.0).
 
@@ -109,6 +109,12 @@ The interpreter currently runs only 16-bit code: it does not boot modern systems
 
 **Tested as guests:** Windows 11, Windows 10 (32-bit), Windows 7, Linux Mint 27, Debian 13 (KDE).
 
+**On Linux, what was tried on a real computer** (0.1.1, Linux Mint 27, Intel i7-4860HQ, KVM): Linux Mint 27, Windows 10 (32-bit) and Windows 11 installed from their ISOs, with sound, NAT networking, Guest Additions, shared clipboard, saved state and heavy load. Not tried there yet: bridged networking, the `.rpm` package, Wayland desktops and AMD processors.
+
+**On Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live from its ISO, with four processors, networking under heavy traffic, saved state and the clock right after it. The Guest Additions were tried in a 64-bit Windows 11 on Linux.
+
+The interface is in English and Italian: the language is at the bottom right of the manager.
+
 ## Security
 
 CardBox is free software: the whole source is here, anyone can read it and rebuild it. The Guest Additions programs are not signed — a signature needs a paid certificate — but they come with an honest name, icon and metadata, and are verifiable on VirusTotal.
@@ -123,7 +129,7 @@ CardBox is free software: the whole source is here, anyone can read it and rebui
 The links always show the current result. To check you have the original files:
 
 ```
-Setup.exe    14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d
+Setup.exe    5da2f22233e4ae63e0626cfe424390c23c49a345edd249e52c61ae5b966b8739
 Setup-Linux  67d4a7c86984e7e9a7b9ac5b9a6607e7acd28a7077d9aa9e54767837467fdcc9
 ```
 
@@ -234,6 +240,12 @@ L'interprete per ora esegue solo codice a 16 bit: non avvia i sistemi moderni.
 
 **Provati come sistemi ospiti:** Windows 11, Windows 10 a 32 bit, Windows 7, Linux Mint 27, Debian 13 (KDE).
 
+**Su Linux, che cosa è stato provato su un computer vero** (0.1.1, Linux Mint 27, Intel i7-4860HQ, KVM): Linux Mint 27, Windows 10 a 32 bit e Windows 11 installati dalle loro ISO, con audio, rete NAT, Guest Additions, appunti condivisi, stato salvato e carico pesante. Non ancora provati lì: la rete con ponte, il pacchetto `.rpm`, i desktop Wayland e i processori AMD.
+
+**Su Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live dalla sua ISO, con quattro processori, rete sotto traffico pesante, stato salvato e ora giusta subito dopo. Le Guest Additions sono state provate in un Windows 11 a 64 bit su Linux.
+
+L'interfaccia è in italiano e in inglese: la lingua si sceglie in basso a destra nel manager.
+
 ## Sicurezza
 
 CardBox è software libero: il codice è tutto qui, chiunque può leggerlo e ricompilarlo. I programmi delle Guest Additions non sono firmati — una firma richiede un certificato a pagamento — ma si presentano con nome, icona e metadati onesti, e sono verificabili su VirusTotal.
@@ -248,7 +260,7 @@ CardBox è software libero: il codice è tutto qui, chiunque può leggerlo e ric
 I link mostrano sempre il risultato aggiornato. Per controllare di avere i file originali:
 
 ```
-Setup.exe    14d658b859a1c69de68d73142d89c419c0ba219fe0f009a5abb3d86236757d7d
+Setup.exe    5da2f22233e4ae63e0626cfe424390c23c49a345edd249e52c61ae5b966b8739
 Setup-Linux  67d4a7c86984e7e9a7b9ac5b9a6607e7acd28a7077d9aa9e54767837467fdcc9
 ```
 

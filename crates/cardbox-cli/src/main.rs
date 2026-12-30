@@ -10,7 +10,7 @@ use cardbox_core::{
 };
 use cardbox_vmm::demo::write_demo_disk;
 use cardbox_vmm::{
-    AfterSave, Machine, MachineOptions, PausedHook, StopReason, hardware_backend_status,
+    AfterSave, Machine2, MachineOptions, PausedHook, StopReason, hardware_backend_status,
 };
 use clap::{Parser, Subcommand};
 use std::io::{Read, Write};
@@ -1521,7 +1521,7 @@ fn start(manager: &VmManager, vm: &str, o: StartOptions) -> Result<i32> {
             )),
             None => None,
         };
-        let mut machine = Machine::from_config(manager, &cfg, opts)?;
+        let mut machine = Machine2::from_config(manager, &cfg, opts)?;
         let saved = manager.saved_state_path(&cfg.name);
         let resumed = saved.is_file();
         if resumed {

@@ -24,6 +24,7 @@ pub mod error;
 pub mod firmware;
 pub mod host;
 pub mod machine;
+pub mod machine2;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod machine_arm;
 #[cfg(target_os = "macos")]
@@ -45,4 +46,5 @@ pub use machine::{
     AfterSave, CdDrive, Display, Machine, MachineOptions, PausedHook, Pointer, RunReport,
     SerialInput, StopHandle, StopReason,
 };
+pub use machine2::Machine2;
 pub use memory::GuestMemory;

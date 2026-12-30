@@ -12,7 +12,7 @@ use crate::cpu::{BootState, Registers};
 use crate::devices::ioapic::PINS;
 use crate::memory::{GuestMemory, Region};
 use crate::{Result, VmmError};
-use kvm_bindings::{kvm_regs, kvm_segment, kvm_userspace_memory_region};
+use kvm_bindings::{kvm_cpuid_entry2, kvm_regs, kvm_segment, kvm_userspace_memory_region, CpuId};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,6 +136,27 @@ fn set_slot(vm: &VmFd, slot: usize, r: &Region, gpa: u64, size: u64) -> Result<(
     unsafe { vm.set_user_memory_region(region) }.map_err(|e| err("KVM_SET_USER_MEMORY_REGION", e))
 }
 
+/// The leaves of the topology with all their levels. KVM lists only the
+/// first one and leaves the rest to who makes the machine: without the level
+/// of the cores each vCPU looks like a processor of its own, and Windows uses
+/// one (Home) or two (Pro).
+fn topology_levels(supported: &[kvm_cpuid_entry2]) -> Vec<kvm_cpuid_entry2> {
+    let mut entries = supported.to_vec();
+    for leaf in [0xB, 0x1F] {
+        let Some(&first) = entries.iter().find(|e| e.function == leaf) else {
+            continue;
+        };
+        entries.retain(|e| e.function != leaf);
+        // Threads, cores, and the end; cpuid_topology fills them in.
+        entries.extend((0..3).map(|index| kvm_cpuid_entry2 {
+            index,
+            flags: kvm_bindings::KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            ..first
+        }));
+    }
+    entries
+}
+
 enum Event {
     In { port: u16, len: usize },
     Out { port: u16, data: Vec<u8> },
@@ -193,6 +214,8 @@ impl KvmVcpu {
         let supported = kvm
             .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| err("KVM_GET_SUPPORTED_CPUID", e))?;
+        let supported = CpuId::from_entries(&topology_levels(supported.as_slice()))
+            .map_err(|e| VmmError::Backend(format!("CPUID list: {e:?}")))?;
         let shared = Arc::new(KvmVm {
             vm: Arc::new(vm),
             _kvm: kvm,
@@ -635,6 +658,23 @@ struct KvmLapic {
     routes: Mutex<[Option<ApicMessage>; PINS]>,
 }
 
+/// Notes the route of `pin`; false if KVM has nothing to hear. A masked pin
+/// keeps its last one: guests mask a level-triggered pin before the EOI of an
+/// interrupt they are serving (Linux, to move it to another processor), and
+/// without the route KVM would not report that EOI. The pin would wait for it
+/// forever, and with it all the devices that share it.
+fn keep_route(
+    routes: &mut [Option<ApicMessage>; PINS],
+    pin: usize,
+    msg: Option<ApicMessage>,
+) -> bool {
+    if msg.is_none() || routes[pin] == msg {
+        return false;
+    }
+    routes[pin] = msg;
+    true
+}
+
 /// MSI address and data for an APIC message.
 fn msi(m: &ApicMessage) -> (u32, u32) {
     let addr = 0xFEE0_0000 | (m.destination as u32) << 12 | (m.logical as u32) << 2;
@@ -660,7 +700,9 @@ impl LocalApic for KvmLapic {
 
     fn route_changed(&self, pin: usize, msg: Option<ApicMessage>) {
         let mut routes = self.routes.lock().unwrap();
-        routes[pin] = msg;
+        if !keep_route(&mut routes, pin, msg) {
+            return;
+        }
         let entries: Vec<kvm_bindings::kvm_irq_routing_entry> = routes
             .iter()
             .enumerate()
@@ -683,5 +725,61 @@ impl LocalApic for KvmLapic {
             }
             Err(e) => log::debug!("GSI routing table: {e:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux moves an interrupt it is serving: it masks the pin, ends the
+    /// interrupt, writes the new destination and unmasks.
+    #[test]
+    fn a_masked_pin_still_hears_the_end_of_its_interrupt() {
+        let to = |destination| {
+            Some(ApicMessage {
+                vector: 0x31,
+                delivery_mode: 0,
+                destination,
+                logical: false,
+                level_triggered: true,
+            })
+        };
+        let mut routes = [None; PINS];
+        assert!(!keep_route(&mut routes, 11, None), "masked from the start");
+        assert!(keep_route(&mut routes, 11, to(2)));
+        assert!(!keep_route(&mut routes, 11, None));
+        assert_eq!(routes[11], to(2), "KVM reports the EOI of this vector");
+        assert!(keep_route(&mut routes, 11, to(0)));
+        assert_eq!(routes[11], to(0));
+    }
+
+    #[test]
+    fn the_guest_sees_cores_of_one_processor() {
+        let entry = |function, index| kvm_cpuid_entry2 {
+            function,
+            index,
+            ..Default::default()
+        };
+        // As KVM lists them: only the first level.
+        let all = topology_levels(&[entry(0, 0), entry(1, 0), entry(0xB, 0)]);
+        let levels: Vec<u32> = all
+            .iter()
+            .filter(|e| e.function == 0xB)
+            .map(|e| e.index)
+            .collect();
+        assert_eq!(levels, [0, 1, 2]);
+        assert!(all.iter().all(|e| e.function != 0x1F), "not in the list");
+        let core = all
+            .iter()
+            .find(|e| (e.function, e.index) == (0xB, 1))
+            .unwrap();
+        assert_ne!(
+            core.flags & kvm_bindings::KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            0
+        );
+        let [shift, count, kind, id] = crate::cpu::cpuid_topology(0xB, 1, 3, 4, false, [0; 4]);
+        assert_eq!((shift, count, kind >> 8, id), (2, 4, 2, 3), "four cores");
+        assert_eq!(topology_levels(&all), all, "again: the same");
     }
 }

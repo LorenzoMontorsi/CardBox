@@ -1,22 +1,30 @@
 //! virtio-console with several ports ("virtio-serial"): named byte
-//! channels between programs in the guest and the host. One port exists,
-//! for the [guest agent](crate::agent).
+//! channels between programs in the guest and the host. One is for the
+//! [guest agent](crate::agent), the other tells the time after a pause:
+//! systems read the hardware clock only when they start.
 
 use super::queue::Queue;
 use super::{Device, Interrupts, MmioDevice, STATUS_DRIVER_OK, Transport};
 use crate::agent::{Agent, AgentLink, PORT_NAME};
 use crate::devices::PortDevice;
+use crate::devices::cmos;
 use crate::devices::ioapic::ApicSink;
 use crate::devices::pci::{PciFunction, PciIrq};
 use crate::memory::GuestMemory;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 /// Ports the device could have; the others are free for later uses.
 const PORTS: usize = 4;
 /// Port 0 is by tradition a console: the first channel is port 1.
 const AGENT: u32 = 1;
+const TIME: u32 = 2;
+/// The Guest Additions open it, and set the clock by what comes: a line
+/// with the milliseconds since 1970 that the hardware clock shows, and
+/// whether they are in `utc` or in `local` time.
+pub const TIME_PORT_NAME: &str = "org.cardbox.time";
 /// Two queues per port, and two for the control messages.
 const QUEUES: usize = 2 * PORTS + 2;
 /// Queues are named from the side of the guest: it receives and transmits.
@@ -24,6 +32,7 @@ const CONTROL_RX: usize = 2;
 const CONTROL_TX: usize = 3;
 const AGENT_RX: usize = 4;
 const AGENT_TX: usize = 5;
+const TIME_RX: usize = 6;
 
 const F_MULTIPORT: u64 = 1 << 1;
 
@@ -51,6 +60,12 @@ struct Console {
     /// The guest has the port of the agent open.
     open: bool,
     to_guest: VecDeque<u8>,
+    /// The hardware clock shows the local time.
+    local: bool,
+    /// The guest has the port of the time open.
+    time_open: bool,
+    /// The guest is to be told the time, as soon as it has room for it.
+    time_due: bool,
     /// Control messages for the guest.
     control: VecDeque<Vec<u8>>,
     /// Queues used apart from the one notified.
@@ -76,10 +91,22 @@ impl Console {
         let event = u16::from_le_bytes([m[4], m[5]]);
         let value = u16::from_le_bytes([m[6], m[7]]);
         match event {
-            DEVICE_READY if value == 1 => self.tell(AGENT, PORT_ADD, 1, ""),
-            PORT_READY if port == AGENT && value == 1 => {
-                self.tell(AGENT, PORT_NAMED, 1, PORT_NAME);
-                self.tell(AGENT, PORT_OPEN, 1, "");
+            DEVICE_READY if value == 1 => {
+                self.tell(AGENT, PORT_ADD, 1, "");
+                self.tell(TIME, PORT_ADD, 1, "");
+            }
+            PORT_READY if value == 1 && (port == AGENT || port == TIME) => {
+                let name = if port == AGENT {
+                    PORT_NAME
+                } else {
+                    TIME_PORT_NAME
+                };
+                self.tell(port, PORT_NAMED, 1, name);
+                self.tell(port, PORT_OPEN, 1, "");
+            }
+            PORT_OPEN if port == TIME => {
+                self.time_open = value == 1;
+                self.time_due = self.time_open;
             }
             PORT_OPEN if port == AGENT => {
                 self.open = value == 1;
@@ -144,6 +171,17 @@ impl Console {
         if any {
             self.used.push(AGENT_RX);
         }
+        // The time of when it is read, not of when it was asked for.
+        if self.time_due
+            && let Some(chain) = queues[TIME_RX].pop(mem)
+        {
+            let zone = if self.local { "local" } else { "utc" };
+            let line = format!("{} {zone}\n", cmos::shown(self.local));
+            let n = chain.write(mem, line.as_bytes());
+            queues[TIME_RX].push(mem, chain.head, n as u32);
+            self.used.push(TIME_RX);
+            self.time_due = false;
+        }
     }
 }
 
@@ -187,6 +225,8 @@ impl Device for Console {
 
     fn reset(&mut self) {
         self.open = false;
+        self.time_open = false;
+        self.time_due = false;
         self.to_guest.clear();
         self.control.clear();
         self.used.clear();
@@ -213,6 +253,9 @@ impl VirtioConsole {
             agent: Agent::new(link),
             open: false,
             to_guest: VecDeque::new(),
+            local: false,
+            time_open: false,
+            time_due: false,
             control: VecDeque::new(),
             used: Vec::new(),
         };
@@ -230,6 +273,22 @@ impl VirtioConsole {
 impl AgentHandle {
     /// Passes on to the guest what changed in the [`AgentLink`].
     pub fn sync(&self) {
+        self.with(|dev| dev.talk(|agent, out| agent.sync(out)));
+    }
+
+    /// The hardware clock of the machine shows the local time, not UTC.
+    pub fn set_local(&self, local: bool) {
+        if let Some(t) = self.port.upgrade() {
+            t.lock().unwrap().dev.local = local;
+        }
+    }
+
+    /// Tells the guest the time.
+    pub fn tell_time(&self) {
+        self.with(|dev| dev.time_due = dev.time_open);
+    }
+
+    fn with(&self, f: impl FnOnce(&mut Console)) {
         let Some(t) = self.port.upgrade() else {
             return;
         };
@@ -238,7 +297,7 @@ impl AgentHandle {
             return;
         }
         let t = &mut *t;
-        t.dev.talk(|agent, out| agent.sync(out));
+        f(&mut t.dev);
         t.dev.flush(&mut t.queues, &t.mem);
         t.interrupt_others();
     }
@@ -250,13 +309,30 @@ impl PortDevice for VirtioConsole {
         t.save(w);
         crate::save_fields!(w, t.dev; open, to_guest, control);
         t.dev.agent.save(w);
+        crate::save_fields!(w, t.dev; time_open);
     }
 
     fn load(&mut self, r: &mut crate::state::StateReader) -> crate::Result<()> {
         let mut t = self.0.lock().unwrap();
         t.load(r)?;
         crate::load_fields!(r, t.dev; open, to_guest, control);
-        t.dev.agent.load(r)
+        t.dev.agent.load(r)?;
+        // States of CardBox up to 0.1.0 end here.
+        if !r.is_empty() {
+            crate::load_fields!(r, t.dev; time_open);
+        }
+        Ok(())
+    }
+
+    /// The clock of the guest stood still.
+    fn paused_for(&mut self, _time: Duration) {
+        let mut t = self.0.lock().unwrap();
+        if t.status & STATUS_DRIVER_OK != 0 {
+            let t = &mut *t;
+            t.dev.time_due = t.dev.time_open;
+            t.dev.flush(&mut t.queues, &t.mem);
+            t.interrupt_others();
+        }
     }
 
     fn read(&mut self, offset: u16, size: u8) -> u32 {

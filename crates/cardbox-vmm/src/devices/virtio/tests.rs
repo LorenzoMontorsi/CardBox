@@ -10,6 +10,7 @@ use cardbox_core::disk::{DiskFormat, create_disk};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::time::Duration;
 
 const RING: u64 = 0x10000; // PFN 0x10
 const BUF: u64 = 0x40000;
@@ -488,6 +489,7 @@ fn serial_port_of_the_agent() {
     const CONTROL_TX: u32 = 3;
     const RX: u32 = 4;
     const TX: u32 = 5;
+    const TIME_RX: u32 = 6;
     let mem = Arc::new(GuestMemory::new(4).unwrap());
     let link = Arc::new(crate::agent::AgentLink::default());
     link.set_mode(ClipboardMode::Bidirectional);
@@ -496,7 +498,8 @@ fn serial_port_of_the_agent() {
         VirtioConsole::new(mem.clone(), irq, link.clone())
     };
     let mut dev = new(&link);
-    let rings: Vec<u64> = (0..6).map(|q| RING + 0x4000 * q).collect();
+    dev.agent(Arc::default()).set_local(true);
+    let rings: Vec<u64> = (0..8).map(|q| RING + 0x4000 * q).collect();
     start_modern(&mut dev, F_VERSION_1 | 2, &rings);
     assert_eq!(read32(&mut dev, CONFIG + 4), 4, "ports");
     let mut drivers: Vec<Driver> = rings.iter().map(|&r| Driver::with_size(r, 64)).collect();
@@ -526,6 +529,8 @@ fn serial_port_of_the_agent() {
     write(&mut dev, &mut drivers, CONTROL_TX, &control(0, 0, 1));
     let add = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
     assert_eq!(add, control(1, 1, 1), "port 1 exists");
+    let add = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
+    assert_eq!(add, control(2, 1, 1), "and port 2");
     write(&mut dev, &mut drivers, CONTROL_TX, &control(1, 3, 1));
     let name = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
     assert_eq!(&name[8..], crate::agent::PORT_NAME.as_bytes());
@@ -543,6 +548,31 @@ fn serial_port_of_the_agent() {
     let grab = read(&mut dev, &mut drivers, RX).unwrap();
     assert_eq!(messages(&grab), [(7, words(&[1]))]);
 
+    // The other port tells the time: when it opens, and after a pause.
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(2, 3, 1));
+    let name = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
+    assert_eq!(&name[8..], super::console::TIME_PORT_NAME.as_bytes());
+    let open = read(&mut dev, &mut drivers, CONTROL_RX).unwrap();
+    assert_eq!(open, control(2, 6, 1));
+    PortDevice::paused_for(&mut dev, Duration::from_secs(9));
+    assert!(read(&mut dev, &mut drivers, TIME_RX).is_none(), "not open");
+    write(&mut dev, &mut drivers, CONTROL_TX, &control(2, 6, 1));
+    let time = |line: Vec<u8>, zone: &str| {
+        let line = String::from_utf8(line).unwrap();
+        let ms = line.strip_suffix(&format!(" {zone}\n")).expect(&line);
+        let now = crate::devices::cmos::shown(zone == "local");
+        assert!(now.abs_diff(ms.parse().unwrap()) < 2000, "{line}");
+    };
+    time(read(&mut dev, &mut drivers, TIME_RX).unwrap(), "local");
+    // Of the first two reads, one buffer is left.
+    ring(&mut dev, TIME_RX);
+    assert!(drivers[TIME_RX as usize].used(&mem).is_none(), "only once");
+    PortDevice::paused_for(&mut dev, Duration::from_secs(9));
+    let (_, n) = drivers[TIME_RX as usize].used(&mem).unwrap();
+    let mut line = vec![0; n as usize];
+    mem.read(BUF + 0x10000, &mut line);
+    time(line, "local");
+
     // Half a message, then the state goes over to another machine.
     let ask = message(8, &words(&[1]));
     write(&mut dev, &mut drivers, TX, &ask[..10]);
@@ -553,8 +583,18 @@ fn serial_port_of_the_agent() {
     link.offer("altro");
     let mut dev = new(&link);
     let saved = w.into_bytes();
+    // As version 0.4.1 wrote it, without the time.
+    let old = &saved[..saved.len() - 1];
+    PortDevice::load(&mut dev, &mut crate::state::StateReader::new(old)).unwrap();
+    PortDevice::paused_for(&mut dev, Duration::ZERO);
+    assert!(read(&mut dev, &mut drivers, TIME_RX).is_none());
+    let mut dev = new(&link);
     PortDevice::load(&mut dev, &mut crate::state::StateReader::new(&saved)).unwrap();
     assert!(link.connected());
+    PortDevice::paused_for(&mut dev, Duration::ZERO);
+    ring(&mut dev, TIME_RX);
+    let (_, n) = drivers[TIME_RX as usize].used(&mem).unwrap();
+    assert!(n > 10, "the time after the pause");
     write(&mut dev, &mut drivers, TX, &ask[10..]);
     let mut want = words(&[1]);
     want.extend(b"altro");

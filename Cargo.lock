@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cardbox-additions",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-additions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sha2",
  "tempfile",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-additions-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fontique",
  "slint",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-arm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cardbox-core",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "serde",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -815,12 +815,14 @@ dependencies = [
  "rfd",
  "slint",
  "slint-build",
+ "sys-locale",
+ "tempfile",
  "winresource",
 ]
 
 [[package]]
 name = "cardbox-installer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fontique",
  "slint",
@@ -830,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-tpm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "getrandom 0.3.4",
@@ -845,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "cardbox-vmm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cardbox-core",
  "cardbox-tpm",

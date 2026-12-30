@@ -6,6 +6,7 @@
 //! machines are listed as "Name (ARM)", which no real name can be, so that
 //! the two kinds never mix up.
 
+use crate::lang::tr;
 use anyhow::{bail, Context, Result};
 use cardbox_core::{SnapshotInfo, VmConfig, VmManager as Store};
 use std::path::{Path, PathBuf};
@@ -116,7 +117,10 @@ impl VmManager {
         // The devices of an ARM machine depend on it: Windows would not
         // start any more.
         if cfg.name.ends_with(SUFFIX) && store.get(&new.name)?.os_type != new.os_type {
-            bail!("il sistema operativo di una macchina ARM non si può cambiare");
+            bail!(tr!(
+                "il sistema operativo di una macchina ARM non si può cambiare",
+                "the operating system of an ARM machine cannot be changed"
+            ));
         }
         Ok(store.save(&new)?)
     }

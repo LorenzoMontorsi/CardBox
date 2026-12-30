@@ -136,6 +136,8 @@ fn scancode(key: KeyCode) -> Option<(u8, bool)> {
 #[derive(Default)]
 pub struct PhysicalKeys {
     down: HashSet<KeyCode>,
+    /// A Windows key that was down when the window got the keyboard.
+    held: Option<KeyCode>,
 }
 
 impl PhysicalKeys {
@@ -153,6 +155,15 @@ impl PhysicalKeys {
         }
         let print = key == KeyCode::PrintScreen;
         let code = if print { None } else { Some(scancode(key)?) };
+        if let Some(held) = self.held.filter(|&held| pressed && held != key) {
+            self.held = None;
+            let mut codes = self.event(held, true)?;
+            codes.extend(self.event(key, true)?);
+            return Some(codes);
+        }
+        if self.held == Some(key) {
+            self.held = None;
+        }
         if pressed {
             self.down.insert(key);
         } else if !self.down.remove(&key) {
@@ -173,13 +184,36 @@ impl PhysicalKeys {
         })
     }
 
+    /// `key` was already down when the window got the keyboard. Desktops of
+    /// Linux take the keyboard for a moment at every press of the Windows
+    /// key, and give it back when another key follows: the guest hears of it
+    /// then, so that shortcuts such as Win+R work.
+    pub fn held(&mut self, key: KeyCode) {
+        if matches!(key, KeyCode::SuperLeft | KeyCode::SuperRight) {
+            self.held = Some(key);
+        }
+    }
+
     pub fn is_down(&self, key: KeyCode) -> bool {
         self.down.contains(&key)
     }
 
     /// Codes that release everything: the window has lost the keyboard.
     pub fn release_all(&mut self) -> Vec<u8> {
-        let held: Vec<KeyCode> = self.down.iter().copied().collect();
+        self.held = None;
+        self.release(|_| true)
+    }
+
+    /// Codes that release the Windows keys: the host says that none is held.
+    /// If the desktop kept the release for itself, the guest would take all
+    /// that follows for shortcuts.
+    pub fn release_super(&mut self) -> Vec<u8> {
+        self.held = None;
+        self.release(|k| matches!(k, KeyCode::SuperLeft | KeyCode::SuperRight))
+    }
+
+    fn release(&mut self, which: impl Fn(KeyCode) -> bool) -> Vec<u8> {
+        let held: Vec<KeyCode> = self.down.iter().copied().filter(|&k| which(k)).collect();
         held.into_iter()
             .filter_map(|k| self.event(k, false))
             .flatten()
@@ -207,6 +241,26 @@ mod tests {
         assert!(k.is_down(KeyCode::IntlBackslash));
         assert_eq!(k.release_all(), [0xD6]);
         assert!(k.release_all().is_empty());
+        // The host kept the release of the Windows key for itself.
+        k.event(KeyCode::SuperLeft, true);
+        k.event(KeyCode::KeyR, true);
+        assert_eq!(k.release_super(), [0xE0, 0xDB]);
+        assert!(k.release_super().is_empty());
+        assert!(k.is_down(KeyCode::KeyR));
+        k.release_all();
+        // Down when the window got the keyboard: sent with the next key.
+        k.held(KeyCode::KeyR);
+        k.held(KeyCode::SuperLeft);
+        assert_eq!(k.event(KeyCode::KeyR, true), Some(vec![0xE0, 0x5B, 0x13]));
+        assert_eq!(k.event(KeyCode::KeyR, false), Some(vec![0x93]));
+        assert_eq!(k.event(KeyCode::SuperLeft, false), Some(vec![0xE0, 0xDB]));
+        assert_eq!(k.event(KeyCode::KeyA, true), Some(vec![0x1E]));
+        // Released without another key: it was for the desktop.
+        k.held(KeyCode::SuperLeft);
+        assert_eq!(k.event(KeyCode::SuperLeft, false), Some(vec![]));
+        k.held(KeyCode::SuperLeft);
+        assert!(k.release_super().is_empty());
+        assert_eq!(k.event(KeyCode::KeyB, true), Some(vec![0x30]));
     }
 
     #[test]

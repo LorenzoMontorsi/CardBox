@@ -1,0 +1,26 @@
+#!/bin/sh
+# Sets the clock by what CardBox says after a pause: a line with the
+# milliseconds since 1970, in "utc" or in "local" time.
+# Regola l'orologio con l'ora che CardBox manda dopo una pausa.
+while :; do
+    port=
+    for p in /sys/class/virtio-ports/*; do
+        if [ "$(cat "$p/name" 2>/dev/null)" = org.cardbox.time ]; then
+            port=/dev/${p##*/}
+        fi
+    done
+    if [ -c "$port" ]; then
+        while read -r ms zone; do
+            case $ms in '' | *[!0-9]*) continue ;; esac
+            s=$(((ms + 500) / 1000))
+            if [ "$zone" = local ]; then
+                s=$(date -d "$(date -u -d "@$s" '+%Y-%m-%d %H:%M:%S')" +%s)
+            fi
+            off=$((s - $(date +%s)))
+            if [ "$off" -gt 1 ] || [ "$off" -lt -1 ]; then
+                date -s "@$s" >/dev/null
+            fi
+        done <"$port"
+    fi
+    sleep 5
+done

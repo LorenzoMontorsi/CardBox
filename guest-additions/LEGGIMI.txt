@@ -8,6 +8,8 @@ Windows 10 e 11: apri Setup.exe e premi Installa. Installa:
     VirtIO GPU);
   - l'agente per gli appunti condivisi e per i file trascinati sulla
     finestra (a 64 bit; a 32 bit, solo gli appunti);
+  - il servizio che rimette l'ora giusta dopo una sospensione della macchina
+    o lo stop del computer (Setup.exe lo compila da windows\CardBoxClock.cs);
   - le cartelle condivise, nell'unita' Z:.
 
 Convertire un Windows gia' installato su disco IDE/SATA a disco VirtIO: avvia
@@ -16,7 +18,8 @@ il boot), spegni la macchina, cambia il controller del disco in "VirtIO" nelle
 impostazioni e riaccendi: Windows parte gia' sul disco VirtIO.
 
 Linux: i driver ci sono gia'. Apri Setup-Linux: installa l'agente per gli
-appunti (spice-vdagent) e monta le cartelle condivise in /media/cardbox.
+appunti (spice-vdagent), il servizio dell'orologio e monta le cartelle
+condivise in /media/cardbox.
 Dal terminale:  sh linux/installa.sh
 
 Gli appunti condivisi si accendono nelle impostazioni della macchina o
@@ -40,7 +43,8 @@ English
 -------
 Windows 10 and 11: run Setup.exe. It installs the virtio drivers, signed
 by Microsoft, the service that makes the resolution follow the window, and
-the agent for the shared clipboard and dropped files, and the shared folders
+the agent for the shared clipboard and dropped files, a small service that
+sets the clock after the machine was suspended, and the shared folders
 (drive Z:). Linux: the
-drivers are already there; Setup-Linux installs the clipboard agent and mounts
-the shared folders in /media/cardbox.
+drivers are already there; Setup-Linux installs the clipboard agent and the
+clock service, and mounts the shared folders in /media/cardbox.

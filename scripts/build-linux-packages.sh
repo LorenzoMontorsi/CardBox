@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 TOOLS="$HOME/.cardbox-tools"
 mkdir -p "$TOOLS" dist dist/linux
 export APPIMAGE_EXTRACT_AND_RUN=1   # run the AppImage tools without FUSE
@@ -25,10 +25,12 @@ export ARCH=x86_64
 
 echo "==> Building release binaries"
 if [ "${CARDBOX_SKIP_BUILD:-0}" != "1" ]; then
-    cargo build --release -p cardbox -p cardbox-gui
+    # Without the folders of who builds it in the programs.
+    export RUSTFLAGS="--remap-path-prefix=$ROOT=cardbox --remap-path-prefix=$HOME=home"
+    cargo build --release --locked --target-dir target/packages -p cardbox -p cardbox-gui
 fi
 for b in cardbox cardbox-gui cardbox-vm; do
-    cp -f "target/release/$b" "dist/linux/$b"
+    cp -f "target/packages/release/$b" "dist/linux/$b"
     strip "dist/linux/$b" 2>/dev/null || true
 done
 

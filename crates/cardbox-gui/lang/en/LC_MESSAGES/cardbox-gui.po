@@ -1,0 +1,517 @@
+# The English of the interface: the texts in `ui` are in Italian.
+msgid ""
+msgstr ""
+"Language: en\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Pronto"
+msgstr "Ready"
+
+msgid "Nuova"
+msgstr "New"
+
+msgid "Riprendi"
+msgstr "Resume"
+
+msgid "Avvia"
+msgstr "Start"
+
+msgid "Visualizza"
+msgstr "Show"
+
+msgid "Spegni"
+msgstr "Power off"
+
+msgid "Scarta stato"
+msgstr "Discard state"
+
+msgid "Impostazioni"
+msgstr "Settings"
+
+msgid "Clona"
+msgstr "Clone"
+
+msgid "Elimina"
+msgstr "Delete"
+
+msgid "Cartella"
+msgstr "Folder"
+
+msgid "Nessuna macchina virtuale.\nPremi «Nuova» per crearne una."
+msgstr "No virtual machines.\nPress “New” to create one."
+
+msgid "Seleziona una macchina virtuale"
+msgstr "Select a virtual machine"
+
+msgid "Dettagli"
+msgstr "Details"
+
+msgid "Generale"
+msgstr "General"
+
+msgid "Stato"
+msgstr "State"
+
+msgid "Sistema operativo"
+msgstr "Operating system"
+
+msgid "Descrizione"
+msgstr "Description"
+
+msgid "Sistema"
+msgstr "System"
+
+msgid "Memoria"
+msgstr "Memory"
+
+msgid "Processori"
+msgstr "Processors"
+
+msgid "Accelerazione"
+msgstr "Acceleration"
+
+msgid "Backend attivo"
+msgstr "Active backend"
+
+msgid "Schermo"
+msgstr "Display"
+
+msgid "Memoria video"
+msgstr "Video memory"
+
+msgid "Risoluzione"
+msgstr "Resolution"
+
+msgid "Archiviazione (controller IDE)"
+msgstr "Storage (IDE controller)"
+
+msgid "Dispositivi"
+msgstr "Devices"
+
+msgid "Rete"
+msgstr "Network"
+
+msgid "Schede"
+msgstr "Adapters"
+
+msgid "Altro"
+msgstr "Other"
+
+msgid "Macchina accesa: usa il pulsante Snapshot nella sua finestra"
+msgstr "The machine is on: use the Snapshot button in its window"
+
+msgid "Nome del nuovo snapshot"
+msgstr "Name of the new snapshot"
+
+msgid "Crea snapshot"
+msgstr "Take snapshot"
+
+msgid "Ripristina"
+msgstr "Restore"
+
+msgid "Elimina snapshot"
+msgstr "Delete snapshot"
+
+msgid "(nessun output: avvia la macchina per vedere la porta seriale COM1)"
+msgstr "(no output: start the machine to see the serial port COM1)"
+
+msgid "Testo da inviare alla porta seriale (Invio per inviare)"
+msgstr "Text for the serial port (Enter sends it)"
+
+msgid "Invia"
+msgstr "Send"
+
+msgid "Nuova macchina virtuale"
+msgstr "New virtual machine"
+
+msgid "Nome (es. Ubuntu)"
+msgstr "Name (e.g. Ubuntu)"
+
+msgid "Memoria (MB)"
+msgstr "Memory (MB)"
+
+msgid "Disco (MB, 0 = nessuno)"
+msgstr "Disk (MB, 0 = none)"
+
+msgid "Usa il disco demo avviabile (consigliato per provare)"
+msgstr "Use the bootable demo disk (good for a first try)"
+
+msgid "Annulla"
+msgstr "Cancel"
+
+msgid "Crea"
+msgstr "Create"
+
+msgid "Verrà creata una copia completa con nuovi UUID e dischi copiati."
+msgstr "A full copy will be made, with new UUIDs and copied disks."
+
+msgid "La cartella della macchina, i suoi dischi e gli snapshot verranno eliminati definitivamente. I dischi collegati da altre cartelle non vengono toccati."
+msgstr "The folder of the machine, its disks and its snapshots will be deleted for good. Disks attached from other folders are not touched."
+
+msgid "Archiviazione"
+msgstr "Storage"
+
+msgid "Cartelle condivise"
+msgstr "Shared folders"
+
+msgid "Porta seriale"
+msgstr "Serial port"
+
+msgid "La macchina è in esecuzione: spegnila per modificare le impostazioni."
+msgstr "The machine is running: power it off to change the settings."
+
+msgid "Nome"
+msgstr "Name"
+
+msgid "es. Linux, Windows 10, FreeBSD"
+msgstr "e.g. Linux, Windows 10, FreeBSD"
+
+msgid "Integrazione con il sistema ospite"
+msgstr "Integration with the guest system"
+
+msgid "Porta per le Guest Additions"
+msgstr "Port for the Guest Additions"
+
+msgid "Appunti condivisi"
+msgstr "Shared clipboard"
+
+msgid "Disattivati"
+msgstr "Off"
+
+msgid "Dal computer alla macchina"
+msgstr "From the computer to the machine"
+
+msgid "Dalla macchina al computer"
+msgstr "From the machine to the computer"
+
+msgid "Nei due sensi"
+msgstr "Both ways"
+
+msgid "Il testo copiato passa attraverso un agente nel sistema ospite. In Windows si installa con il CD delle Guest Additions (menu del disco nella finestra della macchina); in Linux è il pacchetto spice-vdagent, spesso già presente."
+msgstr "Copied text goes through an agent in the guest system. On Windows it comes with the Guest Additions CD (disc menu in the window of the machine); on Linux it is the spice-vdagent package, often already there."
+
+msgid "Scheda madre e processore"
+msgstr "Motherboard and processor"
+
+msgid "Memoria di base"
+msgstr "Base memory"
+
+msgid "Automatica (hardware se disponibile)"
+msgstr "Automatic (hardware if available)"
+
+msgid "Solo hardware (WHP/KVM)"
+msgstr "Hardware only (WHP/KVM)"
+
+msgid "Interprete software"
+msgstr "Software interpreter"
+
+msgid "Automatico"
+msgstr "Automatic"
+
+msgid "Avvio diretto dal disco"
+msgstr "Direct boot from the disk"
+
+msgid "UEFI a 32 bit (OVMF)"
+msgstr "32-bit UEFI (OVMF)"
+
+msgid "Secure Boot (solo UEFI)"
+msgstr "Secure Boot (UEFI only)"
+
+msgid "Orologio"
+msgstr "Clock"
+
+msgid "Automatico (ora locale per Windows)"
+msgstr "Automatic (local time for Windows)"
+
+msgid "Ora locale"
+msgstr "Local time"
+
+msgid "Ordine di avvio"
+msgstr "Boot order"
+
+msgid "Scheda video"
+msgstr "Video card"
+
+msgid "Modello"
+msgstr "Model"
+
+msgid "VGA standard"
+msgstr "Standard VGA"
+
+msgid "VirtIO GPU (consigliata)"
+msgstr "VirtIO GPU (recommended)"
+
+msgid "Adatta la risoluzione alla finestra"
+msgstr "Fit the resolution to the window"
+
+msgid "La VirtIO GPU ha già il driver in Linux; in Windows si installa con il CD delle Guest Additions. Senza driver funziona come una VGA standard."
+msgstr "Linux already has the driver for the VirtIO GPU; on Windows it comes with the Guest Additions CD. Without a driver it works as a standard VGA."
+
+msgid "Risoluzione iniziale"
+msgstr "Initial resolution"
+
+msgid "Con la VGA standard scegli la risoluzione del tuo schermo per un'immagine nitida anche a finestra massimizzata. 16 MB bastano fino a 2560×1440, per 3840×2160 ne servono 32."
+msgstr "With the standard VGA, choose the resolution of your screen for a sharp picture even in a maximized window. 16 MB are enough up to 2560×1440; 3840×2160 needs 32."
+
+msgid "Dischi VirtIO"
+msgstr "VirtIO disks"
+
+msgid "Tipo di controller"
+msgstr "Controller type"
+
+msgid "VirtIO (virtio-blk, paravirtualizzato)"
+msgstr "VirtIO (virtio-blk, paravirtualized)"
+
+msgid " · lettore CD/DVD"
+msgstr " · CD/DVD drive"
+
+msgid " · disco fisso"
+msgstr " · hard disk"
+
+msgid "vuoto"
+msgstr "empty"
+
+msgid "nessun disco"
+msgstr "no disk"
+
+msgid "Scegli ISO…"
+msgstr "Choose ISO…"
+
+msgid "Scegli disco…"
+msgstr "Choose disk…"
+
+msgid "Nuovo…"
+msgstr "New…"
+
+msgid "Espelli"
+msgstr "Eject"
+
+msgid "Rimuovi"
+msgstr "Remove"
+
+msgid "Nuovo disco dinamico (.cbd) da"
+msgstr "New dynamic disk (.cbd) of"
+
+msgid "I dischi .cbd occupano spazio solo quando il sistema ospite li scrive. Si possono usare anche immagini raw (.img)."
+msgstr ".cbd disks take up space only as the guest system writes to them. Raw images (.img) can be used too."
+
+msgid "Nessuna cartella: la macchina non vede i file del computer."
+msgstr "No folders: the machine does not see the files of the computer."
+
+msgid "nome nella macchina"
+msgstr "name in the machine"
+
+msgid "Sola lettura"
+msgstr "Read only"
+
+msgid "non trovata: "
+msgstr "not found: "
+
+msgid "Aggiungi cartella…"
+msgstr "Add folder…"
+
+msgid "La macchina può leggere e modificare i file di queste cartelle, e nient'altro del computer. In Windows, con le Guest Additions, sono nell'unità Z:. In Linux il driver c'è già: le monta il Setup delle Guest Additions in /media/cardbox, oppure «sudo mount -t virtiofs cardbox /mnt»."
+msgstr "The machine can read and change the files in these folders, and nothing else of the computer. On Windows, with the Guest Additions, they are in drive Z:. Linux already has the driver: the Guest Additions Setup mounts them in /media/cardbox, or use “sudo mount -t virtiofs cardbox /mnt”."
+
+msgid "Abilita la scheda di rete"
+msgstr "Enable the network adapter"
+
+msgid "Connessa a"
+msgstr "Connected to"
+
+msgid "Non connessa"
+msgstr "Not connected"
+
+msgid "Rete interna"
+msgstr "Internal network"
+
+msgid "Rete NAT"
+msgstr "NAT network"
+
+msgid "Solo host"
+msgstr "Host-only"
+
+msgid "Con ponte"
+msgstr "Bridged"
+
+msgid "Nome della rete"
+msgstr "Name of the network"
+
+msgid "Tipo di scheda"
+msgstr "Adapter type"
+
+msgid "Rete paravirtualizzata (virtio-net)"
+msgstr "Paravirtualized network (virtio-net)"
+
+msgid "Indirizzo MAC"
+msgstr "MAC address"
+
+msgid "Rigenera"
+msgstr "Regenerate"
+
+msgid "Le macchine collegate alla stessa rete interna si vedono tra loro e con nient'altro, nemmeno con l'host. Non c'è un server DHCP: assegna gli indirizzi a mano (es. 192.168.50.1, .2, …)."
+msgstr "Machines on the same internal network see each other and nothing else, not even the host. There is no DHCP server: set the addresses by hand (e.g. 192.168.50.1, .2, …)."
+
+msgid "Come la NAT, ma le macchine sulla stessa rete NAT si vedono anche tra loro. Ognuna raggiunge Internet attraverso l'host e ottiene un indirizzo diverso via DHCP. Nessun driver né privilegio: tutto in modalità utente."
+msgstr "Like NAT, but machines on the same NAT network also see each other. Each one reaches the Internet through the host and gets its own address by DHCP. No driver and no privileges: all in user mode."
+
+msgid "Le macchine sulla stessa rete solo-host si vedono tra loro e con l'host (che ha un indirizzo sul segmento), ma non con Internet. Gli indirizzi arrivano via DHCP. Su Windows la prima macchina installa una scheda di rete virtuale (una volta sola, con un avviso di Windows)."
+msgstr "Machines on the same host-only network see each other and the host (which has an address on it), but not the Internet. Addresses come by DHCP. On Windows the first machine installs a virtual network adapter (only once, with a prompt from Windows)."
+
+msgid "La macchina è collegata direttamente alla rete fisica dell'host, come un computer in più sulla LAN, e prende l'indirizzo dal router. Disponibile su Linux e macOS (la prima macchina crea il ponte con la scheda fisica, serve l'amministratore una volta). Su Windows non è disponibile: usa NAT o solo-host."
+msgstr "The machine is connected straight to the physical network of the host, like one more computer on the LAN, and gets its address from the router. Available on Linux and macOS (the first machine makes the bridge with the physical adapter, which needs an administrator once). Not available on Windows: use NAT or host-only."
+
+msgid "Inoltro delle porte (NAT)"
+msgstr "Port forwarding (NAT)"
+
+msgid "Aggiungi"
+msgstr "Add"
+
+msgid "Con la NAT il sistema ospite ottiene l'indirizzo 10.0.2.15 via DHCP e raggiunge Internet attraverso l'host; dall'host lo si raggiunge con l'inoltro delle porte (es. host 2222 → guest 22 per SSH)."
+msgstr "With NAT the guest system gets the address 10.0.2.15 by DHCP and reaches the Internet through the host; from the host you reach it with port forwarding (e.g. host 2222 → guest 22 for SSH)."
+
+msgid "Scheda audio (Intel HD Audio)"
+msgstr "Sound card (Intel HD Audio)"
+
+msgid "Abilita l'audio"
+msgstr "Enable sound"
+
+msgid "Consenti al sistema ospite di usare il microfono"
+msgstr "Let the guest system use the microphone"
+
+msgid "Il suono esce dal dispositivo predefinito del computer. Il microfono si accende solo mentre un programma nella macchina sta registrando."
+msgstr "Sound comes out of the default device of the computer. The microphone is on only while a program in the machine is recording."
+
+msgid "Tablet USB (puntatore assoluto, senza cattura del mouse)"
+msgstr "USB tablet (absolute pointer, no mouse capture)"
+
+msgid "Senza tablet il sistema ospite usa il mouse PS/2, che resta sempre disponibile."
+msgstr "Without the tablet the guest system uses the PS/2 mouse, which is always available."
+
+msgid "Porta seriale COM1 (16550A, 0x3F8, IRQ 4)"
+msgstr "Serial port COM1 (16550A, 0x3F8, IRQ 4)"
+
+msgid "Modalità"
+msgstr "Mode"
+
+msgid "Console (scheda Console del manager)"
+msgstr "Console (Console tab of the manager)"
+
+msgid "Su file"
+msgstr "To a file"
+
+msgid "Disconnessa"
+msgstr "Disconnected"
+
+msgid "percorso del file di log"
+msgstr "path of the log file"
+
+msgid "Modifiche non salvate"
+msgstr "Unsaved changes"
+
+msgid "Annulla modifiche"
+msgstr "Undo changes"
+
+msgid "Salva"
+msgstr "Save"
+
+msgid "Invia tasti"
+msgstr "Send keys"
+
+msgid "CD e appunti condivisi"
+msgstr "CD and shared clipboard"
+
+msgid "Crea uno snapshot"
+msgstr "Take a snapshot"
+
+msgid "Esci da schermo intero  (Ctrl destro + F)"
+msgstr "Leave full screen  (Right Ctrl + F)"
+
+msgid "Schermo intero  (Ctrl destro + F)"
+msgstr "Full screen  (Right Ctrl + F)"
+
+msgid "Spegni o salva"
+msgstr "Power off or save"
+
+msgid "Ctrl destro per rilasciare il mouse"
+msgstr "Right Ctrl to release the mouse"
+
+msgid "Schermo intero"
+msgstr "Full screen"
+
+msgid "Ctrl + Alt + Canc"
+msgstr "Ctrl + Alt + Del"
+
+msgid "Tasto Windows"
+msgstr "Windows key"
+
+msgid "Stamp"
+msgstr "Print Screen"
+
+msgid "Inserisci il CD delle Guest Additions"
+msgstr "Insert the Guest Additions CD"
+
+msgid "Driver e appunti condivisi per il sistema ospite"
+msgstr "Drivers and shared clipboard for the guest system"
+
+msgid "Scegli un'immagine ISO…"
+msgstr "Choose an ISO image…"
+
+msgid "Espelli il CD"
+msgstr "Eject the CD"
+
+msgid "Il lettore è vuoto"
+msgstr "The drive is empty"
+
+msgid "Arresta"
+msgstr "Shut down"
+
+msgid "Il sistema si spegne da solo, in modo pulito"
+msgstr "The system turns itself off cleanly"
+
+msgid "Salva stato e chiudi"
+msgstr "Save state and close"
+
+msgid "Al prossimo avvio riprende da qui"
+msgstr "The next start goes on from here"
+
+msgid "Spegni subito"
+msgstr "Power off now"
+
+msgid "Come staccare la spina: si può perdere lavoro"
+msgstr "Like pulling the plug: work can be lost"
+
+msgid "Questo computer ha {} MB di memoria e {} processori. Il disco usa il formato dinamico .cbd: occupa spazio solo quando viene scritto."
+msgstr "This computer has {} MB of memory and {} processors. The disk uses the dynamic .cbd format: it takes up space only as it is written."
+
+msgid "Memoria dell'host: {} MB. Lascia all'host almeno metà della sua memoria."
+msgstr "Memory of the host: {} MB. Leave the host at least half of its memory."
+
+msgid "Clona «{}»"
+msgstr "Clone “{}”"
+
+msgid "{} copia"
+msgstr "{} copy"
+
+msgid "Eliminare «{}»?"
+msgstr "Delete “{}”?"
+
+msgid "SATA porta {}"
+msgstr "SATA port {}"
+
+msgid "VirtIO disco {}"
+msgstr "VirtIO disk {}"
+
+msgid "Scheda {}"
+msgstr "Adapter {}"
+
+msgid "Scheda di rete {}"
+msgstr "Network adapter {}"
+
+msgid "Chiudere «{}»?"
+msgstr "Close “{}”?"
+
+msgid "La macchina è accesa. Che cosa vuoi fare?"
+msgstr "The machine is on. What do you want to do?"

@@ -1,6 +1,7 @@
 //! The settings page: a draft copy of the selected machine's configuration
 //! that the page edits and "Salva" writes back.
 
+use crate::lang::{tr, ts};
 use crate::{AppWindow, BootItem, DiskSlot, FolderItem, NetItem, Settings, VmManager};
 use anyhow::{bail, Context, Result};
 use cardbox_core::config::{slot_name, DISK_SLOTS};
@@ -100,7 +101,7 @@ impl Draft {
 fn boot_name(d: BootDevice) -> &'static str {
     match d {
         BootDevice::Cdrom => "CD/DVD",
-        BootDevice::Disk => "Disco fisso",
+        BootDevice::Disk => ts!("Disco fisso", "Hard disk"),
         BootDevice::Floppy => "Floppy",
     }
 }
@@ -149,7 +150,11 @@ pub fn load(ui: &AppWindow, m: &VmManager, d: &Draft, locked: bool) {
         .position(|&v| v >= c.display.vram_mb)
         .unwrap_or(VRAM_CHOICES.len() - 1);
     s.set_vram_index(vram as i32);
-    let mut resolutions = vec![format!("Automatica ({})", Resolution::DEFAULT)];
+    let mut resolutions = vec![tr!(
+        "Automatica ({})",
+        "Automatic ({})",
+        Resolution::DEFAULT
+    )];
     resolutions.extend(RESOLUTIONS.iter().map(|(w, h)| format!("{w}x{h}")));
     let chosen = c.display.resolution.map(|r| r.to_string());
     let index = chosen.map_or(0, |r| {
@@ -207,26 +212,29 @@ pub fn refresh(ui: &AppWindow, m: &VmManager, d: &Draft) {
                 file_name(p),
                 std::fs::metadata(p)
                     .map(|md| format!("{} · {}", human(md.len()), p.display()))
-                    .unwrap_or_else(|_| format!("file non trovato: {}", p.display())),
+                    .unwrap_or_else(|_| {
+                        tr!("file non trovato: {}", "file not found: {}", p.display())
+                    }),
             ),
             Some(p) => {
                 let full = m.resolve_disk(c, p);
                 let detail = match disk::open_disk(&full, true) {
-                    Ok(img) => format!(
+                    Ok(img) => tr!(
                         "{} · {} virtuali, {} usati · {}",
+                        "{} · {} virtual, {} used · {}",
                         img.format(),
                         human(img.sector_count() * disk::SECTOR_SIZE as u64),
                         human(img.allocated_bytes()),
                         full.display()
                     ),
-                    Err(e) => format!("non disponibile: {e}"),
+                    Err(e) => tr!("non disponibile: {e}", "not available: {e}"),
                 };
                 (file_name(p), detail)
             }
         };
         slots.push(DiskSlot {
             slot: slot as i32,
-            position: slot_name(slot).into(),
+            position: crate::lang::place(slot_name(slot)).into(),
             empty: path.is_none(),
             image: image.into(),
             detail: detail.into(),
@@ -307,7 +315,10 @@ fn show_folders(ui: &AppWindow, d: &Draft) {
 /// "Aggiungi cartella…", through the system's dialog.
 pub fn folder_add(d: &mut Draft) -> Result<bool> {
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Scegli la cartella da condividere")
+        .set_title(ts!(
+            "Scegli la cartella da condividere",
+            "Choose the folder to share"
+        ))
         .pick_folder()
     else {
         return Ok(false);
@@ -327,7 +338,7 @@ fn folder_name(path: &Path, others: &[SharedFolder]) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().trim_matches(['.', ' ']).to_string())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Disco".into());
+        .unwrap_or_else(|| ts!("Disco", "Disk").into());
     let taken = |n: &str| {
         let n = n.to_lowercase();
         others.iter().any(|f| f.name.to_lowercase() == n)
@@ -367,9 +378,9 @@ pub fn storage_choose(d: &mut Draft, m: &VmManager, slot: u8) -> Result<bool> {
     let dir = m.vm_dir(&d.cfg.name);
     if slot == 2 {
         let Some(iso) = rfd::FileDialog::new()
-            .set_title("Scegli un'immagine ISO")
-            .add_filter("Immagini CD/DVD", &["iso"])
-            .add_filter("Tutti i file", &["*"])
+            .set_title(ts!("Scegli un'immagine ISO", "Choose an ISO image"))
+            .add_filter(ts!("Immagini CD/DVD", "CD/DVD images"), &["iso"])
+            .add_filter(ts!("Tutti i file", "All files"), &["*"])
             .pick_file()
         else {
             return Ok(false);
@@ -378,22 +389,33 @@ pub fn storage_choose(d: &mut Draft, m: &VmManager, slot: u8) -> Result<bool> {
         return Ok(true);
     }
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Scegli un disco virtuale")
+        .set_title(ts!("Scegli un disco virtuale", "Choose a virtual disk"))
         .set_directory(&dir)
-        .add_filter("Dischi virtuali", &["cbd", "img", "raw"])
-        .add_filter("Tutti i file", &["*"])
+        .add_filter(
+            ts!("Dischi virtuali", "Virtual disks"),
+            &["cbd", "img", "raw"],
+        )
+        .add_filter(ts!("Tutti i file", "All files"), &["*"])
         .pick_file()
     else {
         return Ok(false);
     };
-    disk::open_disk(&path, true)
-        .with_context(|| format!("{} non è un disco valido", path.display()))?;
+    disk::open_disk(&path, true).with_context(|| {
+        tr!(
+            "{} non è un disco valido",
+            "{} is not a valid disk",
+            path.display()
+        )
+    })?;
     if d.cfg
         .disks
         .iter()
         .any(|a| a.slot != slot && m.resolve_disk(&d.cfg, &a.path) == path)
     {
-        bail!("questo disco è già collegato a un'altra posizione");
+        bail!(tr!(
+            "questo disco è già collegato a un'altra posizione",
+            "this disk is already attached in another position"
+        ));
     }
     attach(d, slot, relative_to(&path, &dir));
     Ok(true)
@@ -402,7 +424,7 @@ pub fn storage_choose(d: &mut Draft, m: &VmManager, slot: u8) -> Result<bool> {
 /// "Nuovo…": a new dynamic disk in the machine folder.
 pub fn storage_new(d: &mut Draft, m: &VmManager, slot: u8, size_mb: u64) -> Result<String> {
     if !DISK_SLOTS.contains(&slot) {
-        bail!("posizione non valida");
+        bail!(tr!("posizione non valida", "not a valid position"));
     }
     let dir = m.vm_dir(&d.cfg.name);
     let mut n = 1;
@@ -446,23 +468,30 @@ fn relative_to(path: &Path, dir: &Path) -> PathBuf {
 }
 
 pub fn net_forward(d: &mut Draft, i: usize, proto: i32, host: i32, guest: i32) -> Result<()> {
-    let n = d.cfg.network.get_mut(i).context("scheda non valida")?;
+    let n = d
+        .cfg
+        .network
+        .get_mut(i)
+        .context(ts!("scheda non valida", "not a valid adapter"))?;
     let protocol = if proto == 1 {
         Protocol::Udp
     } else {
         Protocol::Tcp
     };
-    let host_port = u16::try_from(host).context("porta non valida")?;
+    let host_port = u16::try_from(host).context(ts!("porta non valida", "not a valid port"))?;
     if n.port_forwards
         .iter()
         .any(|f| f.protocol == protocol && f.host_port == host_port)
     {
-        bail!("la porta {host_port} dell'host è già inoltrata");
+        bail!(tr!(
+            "la porta {host_port} dell'host è già inoltrata",
+            "port {host_port} of the host is already forwarded"
+        ));
     }
     n.port_forwards.push(PortForward {
         protocol,
         host_port,
-        guest_port: u16::try_from(guest).context("porta non valida")?,
+        guest_port: u16::try_from(guest).context(ts!("porta non valida", "not a valid port"))?,
     });
     Ok(())
 }
@@ -525,7 +554,10 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
         1 => {
             let p = s.get_serial_path().trim().trim_matches('"').to_string();
             if p.is_empty() {
-                bail!("indica il file per la porta seriale");
+                bail!(tr!(
+                    "indica il file per la porta seriale",
+                    "give the file for the serial port"
+                ));
             }
             SerialMode::File(p.into())
         }
@@ -539,7 +571,10 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
         .map(|(dev, _)| *dev)
         .collect();
     if c.boot_order.is_empty() {
-        bail!("abilita almeno un dispositivo di avvio");
+        bail!(tr!(
+            "abilita almeno un dispositivo di avvio",
+            "enable at least one boot device"
+        ));
     }
     for f in &mut c.shared_folders {
         f.name = f.name.trim().to_string();
@@ -558,7 +593,11 @@ pub fn collect(ui: &AppWindow, d: &Draft) -> Result<VmConfig> {
     }
     if let Some(iso) = &c.cdrom {
         if !iso.is_file() {
-            bail!("file ISO non trovato: {}", iso.display());
+            bail!(tr!(
+                "file ISO non trovato: {}",
+                "ISO file not found: {}",
+                iso.display()
+            ));
         }
     }
     c.validate().map_err(|e| anyhow::anyhow!("{e}"))?;

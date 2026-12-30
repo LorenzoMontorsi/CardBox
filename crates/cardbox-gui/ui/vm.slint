@@ -215,6 +215,8 @@ export component VmWindow inherits Window {
     callback toggle-clipboard();
     // Saves the machine state and closes: the next start resumes it.
     callback save-state();
+    // The user is closing the window of a running machine.
+    in-out property <bool> closing;
     // Snapshot of the running machine (state and disks).
     callback take-snapshot();
 
@@ -243,11 +245,11 @@ export component VmWindow inherits Window {
     property <bool> at-edge;
     property <bool> pointer-away: true;
     property <bool> bar-hovered: bar-area.has-hover || b-keys.hovered || b-disc.hovered || b-snap.hovered || b-full.hovered || b-power.hovered;
-    property <string> tip: b-keys.hovered ? "Invia tasti"
-        : b-disc.hovered ? "CD e appunti condivisi"
-        : b-snap.hovered ? "Crea uno snapshot"
-        : b-full.hovered ? (root.full-screen ? "Esci da schermo intero  (Ctrl destro + F)" : "Schermo intero  (Ctrl destro + F)")
-        : b-power.hovered ? "Spegni o salva" : "";
+    property <string> tip: b-keys.hovered ? @tr("Invia tasti")
+        : b-disc.hovered ? @tr("CD e appunti condivisi")
+        : b-snap.hovered ? @tr("Crea uno snapshot")
+        : b-full.hovered ? (root.full-screen ? @tr("Esci da schermo intero  (Ctrl destro + F)") : @tr("Schermo intero  (Ctrl destro + F)"))
+        : b-power.hovered ? @tr("Spegni o salva") : "";
     property <length> tip-x: b-keys.hovered ? b-keys.x + b-keys.width / 2
         : b-disc.hovered ? b-disc.x + b-disc.width / 2
         : b-snap.hovered ? b-snap.x + b-snap.width / 2
@@ -363,7 +365,7 @@ export component VmWindow inherits Window {
                 border-radius: self.height / 2;
                 background: #000000c0;
                 hint-text := Text {
-                    text: "Ctrl destro per rilasciare il mouse";
+                    text: @tr("Ctrl destro per rilasciare il mouse");
                     color: #f0f0f0;
                     font-size: 13px;
                 }
@@ -423,7 +425,7 @@ export component VmWindow inherits Window {
             spacing: 2px;
             b-keys := BarButton {
                 icon: Icons.keyboard;
-                label: "Invia tasti";
+                label: @tr("Invia tasti");
                 menu: true;
                 active: root.menu == 2;
                 enabled: root.running;
@@ -431,7 +433,7 @@ export component VmWindow inherits Window {
             }
             b-disc := BarButton {
                 icon: Icons.disc;
-                label: "CD e appunti condivisi";
+                label: @tr("CD e appunti condivisi");
                 menu: true;
                 active: root.menu == 3;
                 enabled: root.running;
@@ -439,7 +441,7 @@ export component VmWindow inherits Window {
             }
             b-snap := BarButton {
                 icon: Icons.camera;
-                label: "Crea uno snapshot";
+                label: @tr("Crea uno snapshot");
                 enabled: root.running && !root.busy;
                 clicked => {
                     root.menu = 0;
@@ -449,13 +451,13 @@ export component VmWindow inherits Window {
             }
             b-full := BarButton {
                 icon: root.full-screen ? Icons.shrink : Icons.expand;
-                label: "Schermo intero";
+                label: @tr("Schermo intero");
                 clicked => { root.set-full(!root.full-screen); }
             }
             Separator { }
             b-power := BarButton {
                 icon: Icons.power;
-                label: "Spegni o salva";
+                label: @tr("Spegni o salva");
                 menu: true;
                 active: root.menu == 1;
                 enabled: root.running;
@@ -470,11 +472,11 @@ export component VmWindow inherits Window {
         rest-y: pill.y + pill.height + 8px;
         width: 200px;
         x: max(8px, min(parent.width - self.width - 8px, pill.x + b-keys.x + b-keys.width / 2 - self.width / 2));
-        MenuRow { text: "Ctrl + Alt + Canc"; clicked => { root.send(0); } }
+        MenuRow { text: @tr("Ctrl + Alt + Canc"); clicked => { root.send(0); } }
         MenuRow { text: "Alt + Tab"; clicked => { root.send(1); } }
         MenuRow { text: "Alt + F4"; clicked => { root.send(2); } }
-        MenuRow { text: "Tasto Windows"; clicked => { root.send(3); } }
-        MenuRow { text: "Stamp"; clicked => { root.send(4); } }
+        MenuRow { text: @tr("Tasto Windows"); clicked => { root.send(3); } }
+        MenuRow { text: @tr("Stamp"); clicked => { root.send(4); } }
     }
     Popover {
         open: root.menu == 3;
@@ -483,19 +485,19 @@ export component VmWindow inherits Window {
         x: max(8px, min(parent.width - self.width - 8px, pill.x + b-disc.x + b-disc.width / 2 - self.width / 2));
         MenuRow {
             icon: Icons.tools;
-            text: "Inserisci il CD delle Guest Additions";
-            hint: "Driver e appunti condivisi per il sistema ospite";
+            text: @tr("Inserisci il CD delle Guest Additions");
+            hint: @tr("Driver e appunti condivisi per il sistema ospite");
             clicked => { root.new-disc(0); }
         }
         MenuRow {
             icon: Icons.folder;
-            text: "Scegli un'immagine ISO…";
+            text: @tr("Scegli un'immagine ISO…");
             clicked => { root.new-disc(1); }
         }
         MenuRow {
             icon: Icons.eject;
-            text: "Espelli il CD";
-            hint: root.disc == "" ? "Il lettore è vuoto" : root.disc;
+            text: @tr("Espelli il CD");
+            hint: root.disc == "" ? @tr("Il lettore è vuoto") : root.disc;
             enabled: root.disc != "";
             clicked => { root.new-disc(2); }
         }
@@ -510,7 +512,7 @@ export component VmWindow inherits Window {
         MenuRow {
             icon: Icons.clipboard;
             tint: root.clipboard-on ? Theme.ok : Theme.text;
-            text: "Appunti condivisi";
+            text: @tr("Appunti condivisi");
             hint: root.clipboard-hint;
             clicked => {
                 root.menu = 0;
@@ -526,8 +528,8 @@ export component VmWindow inherits Window {
         x: max(8px, min(parent.width - self.width - 8px, pill.x + b-power.x + b-power.width / 2 - self.width / 2));
         MenuRow {
             icon: Icons.power;
-            text: "Arresta";
-            hint: "Il sistema si spegne da solo, in modo pulito";
+            text: @tr("Arresta");
+            hint: @tr("Il sistema si spegne da solo, in modo pulito");
             clicked => {
                 root.menu = 0;
                 root.acpi-shutdown();
@@ -536,8 +538,8 @@ export component VmWindow inherits Window {
         }
         MenuRow {
             icon: Icons.save;
-            text: "Salva stato e chiudi";
-            hint: "Al prossimo avvio riprende da qui";
+            text: @tr("Salva stato e chiudi");
+            hint: @tr("Al prossimo avvio riprende da qui");
             enabled: !root.busy;
             clicked => {
                 root.menu = 0;
@@ -555,13 +557,99 @@ export component VmWindow inherits Window {
         }
         MenuRow {
             icon: Icons.plug;
-            text: "Spegni subito";
-            hint: "Come staccare la spina: si può perdere lavoro";
+            text: @tr("Spegni subito");
+            hint: @tr("Come staccare la spina: si può perdere lavoro");
             tint: Theme.danger;
             clicked => {
                 root.menu = 0;
                 root.power-off();
                 fs.focus();
+            }
+        }
+    }
+
+    // ---- closing a running machine ------------------------------------
+    if root.closing: Rectangle {
+        background: #000000a0;
+        TouchArea { }
+        close-keys := FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.closing = false;
+                    fs.focus();
+                }
+                accept
+            }
+        }
+        Rectangle {
+            width: min(parent.width - 24px, 360px);
+            height: choices.preferred-height;
+            background: Theme.popover;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-color: #00000080;
+            drop-shadow-blur: 18px;
+            choices := VerticalLayout {
+                padding: 10px;
+                spacing: 2px;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    Text {
+                        text: @tr("Chiudere «{}»?", root.vm-name);
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: @tr("La macchina è accesa. Che cosa vuoi fare?");
+                        color: Theme.dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                MenuRow {
+                    icon: Icons.save;
+                    text: @tr("Salva stato e chiudi");
+                    hint: @tr("Al prossimo avvio riprende da qui");
+                    enabled: !root.busy;
+                    clicked => {
+                        root.closing = false;
+                        root.save-state();
+                        fs.focus();
+                    }
+                }
+                MenuRow {
+                    icon: Icons.power;
+                    text: @tr("Arresta");
+                    hint: @tr("Il sistema si spegne da solo, in modo pulito");
+                    clicked => {
+                        root.closing = false;
+                        root.acpi-shutdown();
+                        fs.focus();
+                    }
+                }
+                MenuRow {
+                    icon: Icons.plug;
+                    text: @tr("Spegni subito");
+                    hint: @tr("Come staccare la spina: si può perdere lavoro");
+                    tint: Theme.danger;
+                    clicked => {
+                        root.closing = false;
+                        root.power-off();
+                        fs.focus();
+                    }
+                }
+                MenuRow {
+                    text: @tr("Annulla");
+                    clicked => {
+                        root.closing = false;
+                        fs.focus();
+                    }
+                }
             }
         }
     }

@@ -8,8 +8,8 @@
 //! where they were.
 
 use crate::{Result, VmmError};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,51 @@ macro_rules! load_fields {
 }
 
 const PAGE: usize = 4096;
+/// How much memory is compressed at a time by one thread.
+const BLOCK: usize = 4 << 20;
+/// Name of the sections with the blocks of a [`StateOut::memory_compressed`].
+const BLOCK_SECTION: &str = "block";
+/// How the section before the blocks begins; versions up to 0.1.0 wrote all
+/// the memory there, as one zlib stream, which begins with 0x78.
+const BLOCKS_MAGIC: &[u8; 4] = b"CBMB";
+
+/// Threads for the memory, which has the processors for itself: the machine
+/// is stopped.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// The pages of `block` that are not all zero, each after its number, deflated.
+fn pack(block: &[u8]) -> std::io::Result<Vec<u8>> {
+    use flate2::{write::ZlibEncoder, Compression};
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    for (i, p) in block.chunks(PAGE).enumerate() {
+        if p.iter().any(|&b| b != 0) {
+            enc.write_all(&(i as u32).to_le_bytes())?;
+            enc.write_all(p)?;
+        }
+    }
+    enc.finish()
+}
+
+/// Puts the pages written by [`pack`] back; the others become zero.
+fn unpack(data: &[u8], block: &mut [u8]) -> Result<()> {
+    let mut dec = flate2::read::ZlibDecoder::new(data);
+    block.fill(0);
+    let mut number = [0u8; 4];
+    loop {
+        // The end is only where a page would begin.
+        if dec.read(&mut number[..1]).map_err(|_| bad())? == 0 {
+            return Ok(());
+        }
+        dec.read_exact(&mut number[1..]).map_err(|_| bad())?;
+        let page = block
+            .chunks_mut(PAGE)
+            .nth(u32::from_le_bytes(number) as usize)
+            .ok_or_else(bad)?;
+        dec.read_exact(page).map_err(|_| bad())?;
+    }
+}
 
 fn bad() -> VmmError {
     VmmError::State("not a CardBox saved state, or a damaged one".into())
@@ -185,22 +230,45 @@ impl<W: Write> StateOut<W> {
         Ok(())
     }
 
-    /// Guest memory like [`memory`](Self::memory), but the page stream is
-    /// deflated: far fewer bytes reach the disk, which matters on a slow one
-    /// (a few GB of RAM would take minutes uncompressed). The compressed
-    /// bytes are gathered first so the section length is known; only the
-    /// compressed output is held, never a second copy of the memory.
+    /// Guest memory in blocks, each deflated by itself: all the processors
+    /// work at it, and the blocks reach the disk as they are ready, so little
+    /// memory is needed. All-zero pages are left out. The section `name` tells
+    /// how many blocks follow, in sections of their own, in any order.
     pub fn memory_compressed(&mut self, name: &str, mem: &[u8]) -> std::io::Result<()> {
-        use flate2::{Compression, write::ZlibEncoder};
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(&(mem.len() as u64).to_le_bytes())?;
-        for (i, p) in mem.chunks(PAGE).enumerate() {
-            if p.iter().any(|&b| b != 0) {
-                enc.write_all(&(i as u32).to_le_bytes())?;
-                enc.write_all(p)?;
+        use std::sync::{atomic::AtomicUsize, atomic::Ordering, mpsc};
+        let blocks = mem.len().div_ceil(BLOCK);
+        let mut head = BLOCKS_MAGIC.to_vec();
+        head.extend_from_slice(&(mem.len() as u64).to_le_bytes());
+        head.extend_from_slice(&(blocks as u32).to_le_bytes());
+        self.section(name, &head)?;
+        let next = AtomicUsize::new(0);
+        let threads = threads().min(blocks);
+        std::thread::scope(|s| {
+            let (ready, done) = mpsc::sync_channel(threads);
+            for _ in 0..threads {
+                let (ready, next) = (ready.clone(), &next);
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(block) = mem.chunks(BLOCK).nth(i) else {
+                            return;
+                        };
+                        // Nobody listens after an error on the disk.
+                        if ready.send((i, pack(block))).is_err() {
+                            return;
+                        }
+                    }
+                });
             }
-        }
-        self.section(name, &enc.finish()?)
+            drop(ready);
+            for (i, data) in done {
+                let data = data?;
+                self.header(BLOCK_SECTION, 4 + data.len() as u64)?;
+                self.w.write_all(&(i as u32).to_le_bytes())?;
+                self.w.write_all(&data)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn finish(mut self) -> std::io::Result<W> {
@@ -285,10 +353,93 @@ impl<R: Read> StateIn<R> {
         Ok(())
     }
 
-    /// Restores a [`StateOut::memory_compressed`] section into `mem`.
+    /// Restores a [`StateOut::memory_compressed`] section, and the blocks after
+    /// it, into `mem`.
     pub fn memory_compressed(&mut self, mem: &mut [u8]) -> Result<()> {
+        let mut magic = [0u8; 4];
+        self.left = self.left.checked_sub(4).ok_or_else(bad)?;
+        self.r.read_exact(&mut magic).map_err(|_| bad())?;
+        if &magic == BLOCKS_MAGIC {
+            self.memory_blocks(mem)
+        } else {
+            self.memory_stream(&magic, mem)
+        }
+    }
+
+    fn memory_blocks(&mut self, mem: &mut [u8]) -> Result<()> {
+        use std::sync::{mpsc, Mutex};
+        let head = self.data()?;
+        let blocks = mem.len().div_ceil(BLOCK);
+        if head.len() != 12 {
+            return Err(bad());
+        }
+        if head[..8] != (mem.len() as u64).to_le_bytes() {
+            return Err(VmmError::State(
+                "memory size differs from the saved state".into(),
+            ));
+        }
+        if head[8..] != (blocks as u32).to_le_bytes() {
+            return Err(bad());
+        }
+        let mut to: Vec<Option<&mut [u8]>> = mem.chunks_mut(BLOCK).map(Some).collect();
+        let threads = threads().min(blocks);
+        std::thread::scope(|s| {
+            let (read, work) = mpsc::sync_channel::<(Vec<u8>, &mut [u8])>(threads);
+            let work = std::sync::Arc::new(Mutex::new(work));
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    let work = work.clone();
+                    s.spawn(move || loop {
+                        let job = work.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((data, block)) = job else {
+                            return Ok(());
+                        };
+                        unpack(&data[4..], block)?;
+                    })
+                })
+                .collect();
+            // With no worker left, there is nobody to send to.
+            drop(work);
+            let mut result = Ok(());
+            for _ in 0..blocks {
+                match self.block(&mut to) {
+                    Ok(job) => {
+                        // No worker is left: they tell why below.
+                        if read.send(job).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            drop(read);
+            for w in workers {
+                let done: Result<()> = w.join().unwrap_or_else(|_| Err(bad()));
+                result = result.and(done);
+            }
+            result
+        })
+    }
+
+    /// The next block, and its place, which is taken out of `to`.
+    fn block<'a>(&mut self, to: &mut [Option<&'a mut [u8]>]) -> Result<(Vec<u8>, &'a mut [u8])> {
+        if self.next_section()?.as_deref() != Some(BLOCK_SECTION) {
+            return Err(bad());
+        }
+        let data = self.data()?;
+        let i = data.first_chunk().ok_or_else(bad)?;
+        let place = to.get_mut(u32::from_le_bytes(*i) as usize);
+        let place = place.and_then(Option::take).ok_or_else(bad)?;
+        Ok((data, place))
+    }
+
+    /// The memory as versions up to 0.1.0 wrote it, after its first bytes.
+    fn memory_stream(&mut self, start: &[u8], mem: &mut [u8]) -> Result<()> {
         use flate2::read::ZlibDecoder;
-        let mut src = (&mut self.r).take(self.left);
+        let mut src = start.chain((&mut self.r).take(self.left));
         {
             let mut dec = ZlibDecoder::new(&mut src);
             let mut n8 = [0u8; 8];
@@ -388,6 +539,90 @@ mod tests {
         input.memory_compressed(&mut back).unwrap();
         assert_eq!(back, mem);
         assert_eq!(input.next_section().unwrap(), None);
+    }
+
+    /// What version 0.1.0 saved can still be loaded.
+    #[test]
+    fn memory_as_one_stream_loads() {
+        use flate2::{write::ZlibEncoder, Compression};
+        let mut mem = vec![0u8; 9 * 4096 + 10];
+        mem[2 * 4096 + 3] = 7;
+        *mem.last_mut().unwrap() = 9;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&(mem.len() as u64).to_le_bytes()).unwrap();
+        for i in [2usize, 9] {
+            enc.write_all(&(i as u32).to_le_bytes()).unwrap();
+            let end = ((i + 1) * 4096).min(mem.len());
+            enc.write_all(&mem[i * 4096..end]).unwrap();
+        }
+        let mut out = StateOut::new(Vec::new()).unwrap();
+        out.section("memz.0", &enc.finish().unwrap()).unwrap();
+        out.section("after", &[1]).unwrap();
+        let bytes = out.finish().unwrap();
+        let mut input = StateIn::new(&bytes[..]).unwrap();
+        assert_eq!(input.next_section().unwrap().as_deref(), Some("memz.0"));
+        let mut back = vec![0x55u8; mem.len()];
+        input.memory_compressed(&mut back).unwrap();
+        assert!(back == mem);
+        assert_eq!(input.next_section().unwrap().as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn blocks_of_memory_round_trip() {
+        // Some blocks full of noise, some empty, the last one not whole.
+        let mut mem = vec![0u8; 5 * BLOCK + 4096 + 77];
+        let mut x = 1u32;
+        for b in &mut mem[BLOCK + 5000..3 * BLOCK] {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (x >> 24) as u8;
+        }
+        *mem.last_mut().unwrap() = 0xAB;
+        for len in [mem.len(), 2 * BLOCK, 100, 0] {
+            let mem = &mem[..len];
+            let mut out = StateOut::new(Vec::new()).unwrap();
+            out.memory_compressed("memp.0", mem).unwrap();
+            out.section("after", &[1]).unwrap();
+            let bytes = out.finish().unwrap();
+            let load = |bytes: &[u8], back: &mut [u8]| {
+                let mut input = StateIn::new(bytes)?;
+                assert_eq!(input.next_section()?.as_deref(), Some("memp.0"));
+                input.memory_compressed(back)?;
+                input.next_section()
+            };
+            let mut back = vec![0x55u8; len];
+            assert_eq!(load(&bytes, &mut back).unwrap().as_deref(), Some("after"));
+            assert!(back == mem);
+            assert!(load(&bytes, &mut vec![0; len + 1]).is_err());
+            // Cut short, or damaged: an error, and it does not wait forever.
+            if len > 0 {
+                assert!(load(&bytes[..bytes.len() - 20], &mut back).is_err());
+                let mut bytes = bytes.clone();
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 0xFF;
+                assert!(load(&bytes, &mut back).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_an_error() {
+        struct Full(usize);
+        impl Write for Full {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_sub(b.len())
+                    .ok_or(std::io::ErrorKind::StorageFull)?;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mem = vec![1u8; 40 * BLOCK];
+        let mut out = StateOut::new(Full(100_000)).unwrap();
+        let error = out.memory_compressed("memp.0", &mem).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     }
 
     #[test]
