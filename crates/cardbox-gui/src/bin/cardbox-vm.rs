@@ -36,6 +36,15 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Writes to the console of the manager, if it is still there: `eprintln!`
+/// panics once it has been closed, and the machine would end with its window
+/// open on the last picture, instead of restarting or closing.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($text)*);
+    }};
+}
+
 #[path = "../bmp.rs"]
 mod bmp;
 #[path = "../host_audio.rs"]
@@ -207,7 +216,7 @@ fn machine_thread(
                 // The disks move on from here: the state is used once.
                 std::fs::remove_file(&saved)?;
             }
-            eprintln!(
+            say!(
                 "[cardbox] {} '{}' (backend {}, firmware {})",
                 if resumed { "resuming" } else { "starting" },
                 cfg.name,
@@ -227,7 +236,7 @@ fn machine_thread(
             }
             let report = machine.run()?;
             std::io::stdout().flush().ok();
-            eprintln!(
+            say!(
                 "[cardbox] '{}' stopped: {} after {:.2?}",
                 cfg.name, report.reason, report.elapsed
             );
@@ -239,7 +248,7 @@ fn machine_thread(
                 .is_some_and(|s| s.power_off_requested());
             match report.reason {
                 StopReason::Reset if !host_stop => {
-                    eprintln!("[cardbox] restarting '{}'", cfg.name);
+                    say!("[cardbox] restarting '{}'", cfg.name);
                     // A snapshot may have changed the disk images, or the
                     // user the CD.
                     cfg = manager.get(&name)?;
@@ -258,7 +267,7 @@ fn machine_thread(
         .to_string(),
         Ok(reason) => tr!("Macchina spenta: {reason}.", "Machine off: {reason}."),
         Err(e) => {
-            eprintln!("error: {e:#}");
+            say!("error: {e:#}");
             tr!("Errore: {e:#}", "Error: {e:#}")
         }
     };
@@ -905,6 +914,9 @@ fn main() -> Result<()> {
     let shared: Shared = Default::default();
     lang::load(manager_home.home());
     let ui = VmWindow::new()?;
+    // The name of cardbox.desktop: a Wayland desktop finds the icon by it.
+    // Only once there is a window, and before it is shown.
+    slint::set_xdg_app_id("cardbox")?;
     lang::apply();
     ui.set_vm_name(cfg.name.clone().into());
     ui.set_message(ts!("Avvio in corso...", "Starting...").into());

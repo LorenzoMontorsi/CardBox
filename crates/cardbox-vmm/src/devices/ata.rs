@@ -581,8 +581,13 @@ impl AtaChannel {
         };
     }
 
-    fn raise_irq(&self) {
+    fn raise_irq(&mut self) {
         if !self.nien {
+            // The controller remembers every interrupt of the disks, not
+            // only those of DMA: ReactOS looks at it for each command.
+            if self.mem.is_some() {
+                self.bm_status |= BM_ST_IRQ;
+            }
             if let Some(c) = &self.chipset {
                 c.pulse_irq(self.irq);
             }
@@ -692,6 +697,7 @@ impl AtaChannel {
                 w[60] = lba28 as u16;
                 w[61] = (lba28 >> 16) as u16;
                 w[64] = 0x0003; // PIO modes 3 and 4
+                w[65..69].fill(120); // and their cycle times, in ns
                 w[80] = 0x007E;
             }
             Some(AtaDevice::Cdrom(_)) if packet => {
@@ -700,6 +706,7 @@ impl AtaChannel {
                 w[49] = 0x0200;
                 w[53] = 0x0003;
                 w[64] = 0x0003;
+                w[65..69].fill(120);
                 w[80] = 0x007E;
             }
             Some(AtaDevice::Cdrom(_)) => {
@@ -1526,6 +1533,24 @@ mod tests {
         c.write(7, 1, 0x20);
         assert_eq!(c.read(0, 2), 0);
         assert_eq!(c.read(0, 2), 1);
+    }
+
+    /// ReactOS waits for the interrupt of each command there.
+    #[test]
+    fn the_controller_sees_every_interrupt() {
+        let (_d, c) = disk_channel();
+        let mut c = c.with_dma(Arc::new(GuestMemory::new(1).unwrap()));
+        c.write(6, 1, 0xA0);
+        c.write(1, 1, 3); // SET FEATURES: PIO mode 4
+        c.write(2, 1, 0x0C);
+        c.write(7, 1, 0xEF);
+        assert_eq!(c.bm_read(2) & (BM_ST_IRQ | BM_ST_ACTIVE), BM_ST_IRQ);
+        c.bm_write(2, BM_ST_IRQ);
+        assert_eq!(c.bm_read(2) & BM_ST_IRQ, 0);
+        // The cycle times go with the modes.
+        c.write(7, 1, 0xEC);
+        let w: Vec<u32> = (0..256).map(|_| c.read(0, 2)).collect();
+        assert!(w[53] & 2 != 0 && w[65..69].iter().all(|&ns| ns == 120));
     }
 
     #[test]

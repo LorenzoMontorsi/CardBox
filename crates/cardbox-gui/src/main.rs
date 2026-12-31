@@ -593,6 +593,9 @@ fn main() -> Result<()> {
     ))?;
     lang::load(manager.home());
     let ui = AppWindow::new()?;
+    // The name of cardbox.desktop: a Wayland desktop finds the icon by it.
+    // Only once there is a window, and before it is shown.
+    slint::set_xdg_app_id("cardbox")?;
     lang::apply();
     ui.set_italian(lang::is_italian());
     ui.set_host_info(host_info().into());

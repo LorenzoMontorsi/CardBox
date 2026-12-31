@@ -12,6 +12,10 @@ Windows 10 e 11: apri Setup.exe e premi Installa. Installa:
     o lo stop del computer (Setup.exe lo compila da windows\CardBoxClock.cs);
   - le cartelle condivise, nell'unita' Z:.
 
+Windows 7, 8 e 8.1: apri Installa.cmd (Setup.exe su Windows 7 non parte) e
+conferma. Installa i driver virtio di rete, disco e porta seriale, l'agente per
+gli appunti e il servizio dell'orologio. Alla fine riavvia Windows.
+
 Convertire un Windows gia' installato su disco IDE/SATA a disco VirtIO: avvia
 Setup.exe una volta mentre il disco e' ancora IDE/SATA (pre-carica viostor per
 il boot), spegni la macchina, cambia il controller del disco in "VirtIO" nelle
@@ -31,7 +35,8 @@ Licenze (cartella licenze):
   - agente vd_agent per Windows, GPL 2 o successiva, con i sorgenti:
     a 64 bit il fork nefarius 0.13.0 (appunti e file trascinati),
     https://github.com/nefarius/vd_agent
-    a 32 bit spice-vdagent 0.10.0 (solo appunti),
+    a 32 bit, e a 64 bit prima di Windows 10, spice-vdagent 0.10.0 (solo
+    appunti),
     https://www.spice-space.org/
 
   - WinFsp 2.2 - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
@@ -45,6 +50,10 @@ Windows 10 and 11: run Setup.exe. It installs the virtio drivers, signed
 by Microsoft, the service that makes the resolution follow the window, and
 the agent for the shared clipboard and dropped files, a small service that
 sets the clock after the machine was suspended, and the shared folders
-(drive Z:). Linux: the
+(drive Z:).
+Windows 7, 8 and 8.1: run Installa.cmd instead (Setup.exe does not start on
+Windows 7) and confirm. It installs the network, disk and serial port drivers,
+the clipboard agent and the clock service. Then restart Windows.
+Linux: the
 drivers are already there; Setup-Linux installs the clipboard agent and the
 clock service, and mounts the shared folders in /media/cardbox.

@@ -591,7 +591,7 @@ impl VmConfig {
             ClockMode::Utc => false,
             ClockMode::Auto => {
                 let os = self.os_type.to_ascii_lowercase();
-                os.contains("windows") || os.contains("dos")
+                ["windows", "reactos", "dos"].iter().any(|s| os.contains(s))
             }
         }
     }

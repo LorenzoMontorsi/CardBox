@@ -115,6 +115,8 @@ fn string(index: u8) -> Option<Vec<u8>> {
 
 #[derive(Default)]
 struct Input {
+    /// States with other buttons that the guest has not read yet.
+    missed: std::collections::VecDeque<(u16, u16, u8)>,
     x: u16,
     y: u16,
     buttons: u8,
@@ -134,6 +136,12 @@ impl TabletHandle {
         let mut i = self.0.lock().unwrap();
         let (x, y) = (x.min(0x7FFF), y.min(0x7FFF));
         if (x, y, buttons) != (i.x, i.y, i.buttons) || wheel != 0 {
+            // A guest that takes its time, to wake the device up for one,
+            // must not miss a click.
+            if i.changed && buttons != i.buttons && i.missed.len() < 32 {
+                let state = (i.x, i.y, i.buttons);
+                i.missed.push_back(state);
+            }
             (i.x, i.y, i.buttons) = (x, y, buttons);
             i.wheel = (i.wheel + wheel).clamp(-127, 127);
             i.changed = true;
@@ -154,12 +162,21 @@ struct Hid {
 
 impl Hid {
     fn report(&self, i: &mut Input) -> Vec<u8> {
-        let wheel = i.wheel as i8 as u8;
-        i.wheel = 0;
-        i.changed = false;
-        let [xl, xh] = i.x.to_le_bytes();
-        let [yl, yh] = i.y.to_le_bytes();
-        vec![i.buttons & 7, xl, xh, yl, yh, wheel]
+        let (x, y, buttons, wheel) = match i.missed.pop_front() {
+            Some((x, y, buttons)) => (x, y, buttons, 0),
+            None => {
+                i.changed = false;
+                (
+                    i.x,
+                    i.y,
+                    i.buttons,
+                    std::mem::take(&mut i.wheel) as i8 as u8,
+                )
+            }
+        };
+        let [xl, xh] = x.to_le_bytes();
+        let [yl, yh] = y.to_le_bytes();
+        vec![buttons & 7, xl, xh, yl, yh, wheel]
     }
 }
 
@@ -276,6 +293,27 @@ mod tests {
     fn setup(t: &mut Tablet, b: [u8; 8]) -> UsbResult {
         let mut b = b;
         t.transfer(PID_SETUP, 0, &mut b)
+    }
+
+    #[test]
+    fn a_click_is_not_missed() {
+        let input = TabletHandle::default();
+        let hid = Hid {
+            input: input.clone(),
+            idle: 0,
+            protocol: 1,
+        };
+        // All before the guest looks.
+        for (x, buttons) in [(10, 0), (20, 0), (20, 1), (30, 1), (30, 0)] {
+            input.update(x, 5, buttons, 0);
+        }
+        let mut i = input.0.lock().unwrap();
+        let mut got = Vec::new();
+        while i.changed {
+            let r = hid.report(&mut i);
+            got.push((r[1], r[0]));
+        }
+        assert_eq!(got, [(20, 0), (30, 1), (30, 0)]);
     }
 
     #[test]

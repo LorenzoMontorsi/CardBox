@@ -50,7 +50,7 @@ pub fn is_additions(path: &Path) -> bool {
 /// uploaded to the release. Only the download fallback checks it; a normal
 /// build uses its own embedded image and never looks here.
 pub const EXPECTED_SHA256: &str =
-    "e53a80c3502fbd0b5f85cf584cd92a3e06dbdf7c4e8e44632830b4e678888d2a";
+    "0e80fc01e80dc6b8d21008f34f2eee10dece6230ca016cd128dfeabb46245724";
 
 /// The version of the additions, i.e. of this crate.
 pub fn version() -> &'static str {
@@ -199,6 +199,12 @@ mod tests {
         // 32-bit keeps the older one (clipboard only).
         find("windows/spice-vdagent-x64-0.13.0.msi");
         find("windows/spice-vdagent-x86-0.10.0.msi");
+        // Windows 7 to 8.1: a script, because Setup.exe does not start on 7,
+        // and the agent that does without the Universal CRT.
+        let script = find("Installa.cmd");
+        assert!(script.windows(2).filter(|w| w == b"\r\n").count() > 100);
+        find("windows/before-10/spice-vdagent-x64-0.10.0.msi");
+        find("windows/redhat-virtio-2018.cer");
         for system in ["w10-x86", "w10-amd64", "w11-amd64"] {
             for driver in [
                 "NetKVM/netkvm",
@@ -255,7 +261,7 @@ mod tests {
         assert!(image_is_complete());
         assert_eq!(EXPECTED_SHA256.len(), 64);
         assert!(EXPECTED_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(download_url().ends_with("/v0.1.3/CardBox-Guest-Additions-0.1.3.iso"));
+        assert!(download_url().ends_with("/v2.0.0/CardBox-Guest-Additions-2.0.0.iso"));
         assert!(download_url().starts_with("https://github.com/"));
     }
 }

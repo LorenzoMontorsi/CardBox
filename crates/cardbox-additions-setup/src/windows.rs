@@ -136,18 +136,20 @@ fn drivers(dir: &Path, legacy: bool) -> Result<bool, String> {
 }
 
 /// Pre-trusts the Red Hat publisher so the SHA-1 signed Windows 7/8 drivers
-/// install silently. The certificate rides on the CD next to the driver folders.
+/// install silently. The certificates ride on the CD next to the driver
+/// folders: the drivers were signed with more than one.
 fn trust_publisher(dir: &Path) -> Result<(), String> {
-    let cert = dir
-        .parent()
-        .ok_or("Manca la cartella dei driver.")?
-        .join("redhat-virtio-2019.cer");
-    let mut cmd = Command::new(system_program("certutil.exe"));
-    cmd.args(["-addstore", "-f", "TrustedPublisher"]).arg(&cert);
-    match run(&mut cmd)? {
-        0 => Ok(()),
-        e => Err(format!("certutil: errore {e}")),
+    let windows = dir.parent().ok_or("Manca la cartella dei driver.")?;
+    for name in ["redhat-virtio-2018.cer", "redhat-virtio-2019.cer"] {
+        let mut cmd = Command::new(system_program("certutil.exe"));
+        cmd.args(["-addstore", "-f", "TrustedPublisher"])
+            .arg(windows.join(name));
+        match run(&mut cmd)? {
+            0 => {}
+            e => return Err(format!("certutil: errore {e}")),
+        }
     }
+    Ok(())
 }
 
 /// Every `.inf` in `dir` and one folder below (enough for our driver layout).
@@ -375,13 +377,17 @@ pub fn tasks(cd: &Path) -> Result<Vec<Task>, String> {
     let dir = windows.join(folder);
     // The 64-bit agent is the nefarius build 0.13.0, which can receive dropped
     // files; for 32-bit there is only the older 0.10.0 (clipboard, no files).
-    let version = if msi == "x64" { "0.13.0" } else { "0.10.0" };
-    let msi = windows.join(format!("spice-vdagent-{msi}-{version}.msi"));
+    // The newer one needs the Universal CRT, which comes with Windows 10.
+    let legacy = build < 10240;
+    let msi = windows.join(match msi {
+        "x64" if legacy => r"before-10\spice-vdagent-x64-0.10.0.msi",
+        "x64" => "spice-vdagent-x64-0.13.0.msi",
+        _ => "spice-vdagent-x86-0.10.0.msi",
+    });
     if !dir.is_dir() || !msi.is_file() {
         return Err("Mancano i file di installazione: avvia il Setup dal CD.".into());
     }
     // Windows 7/8/8.1 take the older, SHA-1 signed drivers and the old pnputil.
-    let legacy = build < 10240;
     let drv = dir.clone();
     let mut tasks = vec![Task {
         title: "Driver",

@@ -11,4 +11,4 @@ Terminal=false
 Categories=System;Emulator;
 Keywords=virtual;machine;vm;emulator;hypervisor;
 Keywords[it]=virtuale;macchina;vm;emulatore;
-StartupWMClass=cardbox-gui
+StartupWMClass=cardbox
