@@ -744,6 +744,38 @@ struct HostClipboard {
     mode: ClipboardMode,
     /// Look at the clipboard again.
     look: bool,
+    again: OfferAgain,
+}
+
+/// An agent starts while its system is still signing the user in, and Windows
+/// empties the clipboard then: what was offered at once is lost. It is
+/// offered again a few times, unless something is copied in the guest.
+#[derive(Default)]
+struct OfferAgain {
+    since: Option<Instant>,
+    done: usize,
+}
+
+impl OfferAgain {
+    const AFTER: [Duration; 3] = [
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+        Duration::from_secs(45),
+    ];
+
+    /// Called often while an agent is connected: whether it is time.
+    fn due(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        let due = Self::AFTER
+            .get(self.done)
+            .is_some_and(|&after| now.duration_since(since) >= after);
+        self.done += due as usize;
+        due
+    }
+
+    fn stop(&mut self) {
+        self.done = Self::AFTER.len();
+    }
 }
 
 impl HostClipboard {
@@ -754,6 +786,7 @@ impl HostClipboard {
             last_image: None,
             mode: ClipboardMode::Disabled,
             look: true,
+            again: OfferAgain::default(),
         }
     }
 
@@ -777,7 +810,13 @@ impl HostClipboard {
             self.look = true;
             self.last = None;
             self.last_image = None;
+            self.again = OfferAgain::default();
             return;
+        }
+        if self.again.due(Instant::now()) {
+            self.look = true;
+            self.last = None;
+            self.last_image = None;
         }
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new()
@@ -789,6 +828,7 @@ impl HostClipboard {
         };
         // Something copied in the guest goes onto the host clipboard.
         if let Some(text) = link.take_received() {
+            self.again.stop();
             match clipboard.set_text(text.clone()) {
                 Ok(()) => {
                     self.last = Some(text);
@@ -798,6 +838,7 @@ impl HostClipboard {
             }
         }
         if let Some(bmp) = link.take_received_image() {
+            self.again.stop();
             if let Some((w, h, rgba)) = bmp::decode(&bmp) {
                 let key = picture_key(w as usize, h as usize, &rgba);
                 let image = arboard::ImageData {
@@ -1483,6 +1524,20 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use slint::platform::Key;
+
+    #[test]
+    fn the_clipboard_is_offered_again_after_a_sign_in() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut a = OfferAgain::default();
+        let due: Vec<u64> = (0..120).filter(|&s| a.due(at(s))).collect();
+        assert_eq!(due, [5, 15, 45]);
+        // Something was copied in the guest: it is not taken away.
+        let mut a = OfferAgain::default();
+        assert!(!a.due(at(0)) && a.due(at(6)));
+        a.stop();
+        assert!((7..120).all(|s| !a.due(at(s))));
+    }
 
     #[test]
     fn the_guest_gets_a_resolution_that_fills_the_window() {
