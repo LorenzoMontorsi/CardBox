@@ -19,9 +19,9 @@ fn main() {
 /// `include_bytes!`, so the shipped installer is a single self-contained file.
 ///
 /// The binaries are taken from `CARDBOX_PAYLOAD_DIR` (default: the workspace
-/// `target/release`). If one is missing the payload is left empty with a
-/// warning, so the crate still compiles for `check.sh`; the real installer is
-/// produced by the packaging script, which builds the binaries first.
+/// `target/release`). If one is missing there the crate still compiles, for
+/// `check.sh`; but the packaging script names the folder, and then all of them
+/// must be in it: an installer without them must never be shipped.
 fn embed_payload() {
     // Embedding the ~130 MB of binaries is only wanted for the shipped (release)
     // installer; a debug or `check.sh` build keeps an empty payload and stays
@@ -60,6 +60,8 @@ fn embed_payload() {
             let p = path.to_string_lossy().replace('\\', "/");
             entries.push_str(&format!("    ({name:?}, include_bytes!({p:?})),\n"));
             found += 1;
+        } else if explicit {
+            panic!("the installer needs {}", path.display());
         } else {
             println!("cargo:warning=payload missing: {}", path.display());
         }

@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 TOOLS="$HOME/.cardbox-tools"
 mkdir -p "$TOOLS" dist dist/linux
 export APPIMAGE_EXTRACT_AND_RUN=1   # run the AppImage tools without FUSE

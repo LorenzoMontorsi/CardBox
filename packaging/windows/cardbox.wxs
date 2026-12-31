@@ -6,7 +6,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="CardBox"
            Manufacturer="CardBox"
-           Version="2.0.0"
+           Version="2.1.0"
            UpgradeCode="b7e4c3a2-5f61-4d8e-9a2b-3c4d5e6f7a8b"
            Scope="perMachine">
 

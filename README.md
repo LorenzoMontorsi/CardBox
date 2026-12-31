@@ -15,18 +15,18 @@ Windows, Linux and other systems in a window on your computer.
 
 ## ⬇️ Download / Scarica
 
-**EN —** Grab the latest build from the [**v2.0.0 release**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). The Guest Additions are built into every binary, so there is nothing else to download.
+**EN —** Grab the latest build from the [**v2.1.0 release**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). The Guest Additions are built into every binary, so there is nothing else to download.
 
-**IT —** Scarica l'ultima build dalla [**release v2.0.0**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). Le Guest Additions sono incluse in ogni binario, quindi non serve scaricare altro.
+**IT —** Scarica l'ultima build dalla [**release v2.1.0**](https://github.com/LorenzoMontorsi/CardBox/releases/latest). Le Guest Additions sono incluse in ogni binario, quindi non serve scaricare altro.
 
 | Platform / Piattaforma | File | Install / Installazione |
 |---|---|---|
-| Windows — per-user / per-utente | `CardBox-2.0.0-Setup.exe` | run it, no admin / eseguilo, senza amministratore |
-| Windows — per-machine / per-macchina | `CardBox-2.0.0.msi` | `msiexec /i CardBox-2.0.0.msi /quiet` |
-| Debian / Ubuntu | `cardbox_2.0.0_amd64.deb` | `sudo apt install ./cardbox_2.0.0_amd64.deb` |
-| Fedora / RHEL | `cardbox-2.0.0-1.x86_64.rpm` | `sudo dnf install ./cardbox-2.0.0-1.x86_64.rpm` |
-| openSUSE | `cardbox-2.0.0-1.x86_64.rpm` | `sudo zypper install --allow-unsigned-rpm ./cardbox-2.0.0-1.x86_64.rpm` |
-| Any Linux / Linux portabile | `CardBox-2.0.0-x86_64.AppImage` | `chmod +x` and run / ed esegui |
+| Windows — per-user / per-utente | `CardBox-2.1.0-Setup.exe` | run it, no admin / eseguilo, senza amministratore |
+| Windows — per-machine / per-macchina | `CardBox-2.1.0.msi` | `msiexec /i CardBox-2.1.0.msi /quiet` |
+| Debian / Ubuntu | `cardbox_2.1.0_amd64.deb` | `sudo apt install ./cardbox_2.1.0_amd64.deb` |
+| Fedora / RHEL | `cardbox-2.1.0-1.x86_64.rpm` | `sudo dnf install ./cardbox-2.1.0-1.x86_64.rpm` |
+| openSUSE | `cardbox-2.1.0-1.x86_64.rpm` | `sudo zypper install --allow-unsigned-rpm ./cardbox-2.1.0-1.x86_64.rpm` |
+| Any Linux / Linux portabile | `CardBox-2.1.0-x86_64.AppImage` | `chmod +x` and run / ed esegui |
 
 - **Unsigned by design / Non firmato per scelta** — no paid certificate. On Windows, SmartScreen may warn: *More info → Run anyway* / *Ulteriori informazioni → Esegui comunque*.
 - **Linux `/dev/kvm`** — if CardBox says that KVM is not available: `sudo usermod -aG kvm "$USER"`, then log back in. Many desktops, such as Linux Mint 27, do not need it / se CardBox dice che KVM non è disponibile, poi rifai il login. Su molti desktop, come Linux Mint 27, non serve.
@@ -110,9 +110,9 @@ The interpreter currently runs only 16-bit code: it does not boot modern systems
 
 **Tested as guests:** Windows 11, Windows 10 (32-bit), Windows 7, Linux Mint 27, Debian 13 (KDE).
 
-**On Linux, what was tried on a real computer** (0.1.1, Linux Mint 27, Intel i7-4860HQ, KVM): Linux Mint 27, Windows 10 (32-bit) and Windows 11 installed from their ISOs, with sound, NAT networking, Guest Additions, shared clipboard, saved state and heavy load. The `.rpm` was installed on Fedora 45 and openSUSE Tumbleweed under WSL, on an AMD processor, and starts the demo machine with KVM; on Fedora also in a Wayland session (Weston). 0.1.3 was tried on KDE under Wayland (Nobara 42 live, with the Intel graphics and with a GeForce GTX 980M on nouveau), also through a sleep of the computer with two machines on; its packages start on Ubuntu 22.04 and Debian 13 as well: they need glibc 2.34 or later. 2.0.0 was tried there with Windows 7, 10 and 11: Guest Additions, clipboard, saved state and clock. Not tried yet: bridged networking, and GNOME under Wayland.
+**On Linux, what was tried on a real computer** (0.1.1, Linux Mint 27, Intel i7-4860HQ, KVM): Linux Mint 27, Windows 10 (32-bit) and Windows 11 installed from their ISOs, with sound, NAT networking, Guest Additions, shared clipboard, saved state and heavy load. The `.rpm` was installed on Fedora 45 and openSUSE Tumbleweed under WSL, on an AMD processor, and starts the demo machine with KVM; on Fedora also in a Wayland session (Weston). 0.1.3 was tried on KDE under Wayland (Nobara 42 live, with the Intel graphics and with a GeForce GTX 980M on nouveau), also through a sleep of the computer with two machines on; its packages start on Ubuntu 22.04 and Debian 13 as well: they need glibc 2.34 or later. 2.0.0 was tried there with Windows 7, 10 and 11: Guest Additions, clipboard, saved state and clock. GNOME under Wayland (Ubuntu 26.04 live) works too. Not tried yet: bridged networking.
 
-**On Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live from its ISO, with four processors, networking under heavy traffic, saved state and the clock right after it. The Guest Additions were tried in a 64-bit Windows 11 on Linux.
+**On Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live from its ISO, with four processors, networking under heavy traffic, saved state and the clock right after it. The Guest Additions were tried in a 64-bit Windows 11 on Linux. With 2.0.0 also Windows 8 and 8.1 (64-bit), with their Guest Additions, clipboard and saved state, and Windows Vista (32-bit).
 
 The interface is in English and Italian: the language is at the bottom right of the manager.
 
@@ -244,9 +244,9 @@ L'interprete per ora esegue solo codice a 16 bit: non avvia i sistemi moderni.
 
 **Provati come sistemi ospiti:** Windows 11, Windows 10 a 32 bit, Windows 7, Linux Mint 27, Debian 13 (KDE).
 
-**Su Linux, che cosa è stato provato su un computer vero** (0.1.1, Linux Mint 27, Intel i7-4860HQ, KVM): Linux Mint 27, Windows 10 a 32 bit e Windows 11 installati dalle loro ISO, con audio, rete NAT, Guest Additions, appunti condivisi, stato salvato e carico pesante. L'`.rpm` è stato installato su Fedora 45 e openSUSE Tumbleweed in WSL, con un processore AMD, e avvia la macchina dimostrativa con KVM; su Fedora anche in una sessione Wayland (Weston). La 0.1.3 è stata provata su KDE in Wayland (Nobara 42 live, con la grafica Intel e con una GeForce GTX 980M su nouveau), anche attraverso uno stop del computer con due macchine accese; i suoi pacchetti partono anche su Ubuntu 22.04 e Debian 13: serve glibc 2.34 o successiva. La 2.0.0 è stata provata lì con Windows 7, 10 e 11: Guest Additions, appunti, stato salvato e orologio. Non ancora provati: la rete con ponte e GNOME in Wayland.
+**Su Linux, che cosa è stato provato su un computer vero** (0.1.1, Linux Mint 27, Intel i7-4860HQ, KVM): Linux Mint 27, Windows 10 a 32 bit e Windows 11 installati dalle loro ISO, con audio, rete NAT, Guest Additions, appunti condivisi, stato salvato e carico pesante. L'`.rpm` è stato installato su Fedora 45 e openSUSE Tumbleweed in WSL, con un processore AMD, e avvia la macchina dimostrativa con KVM; su Fedora anche in una sessione Wayland (Weston). La 0.1.3 è stata provata su KDE in Wayland (Nobara 42 live, con la grafica Intel e con una GeForce GTX 980M su nouveau), anche attraverso uno stop del computer con due macchine accese; i suoi pacchetti partono anche su Ubuntu 22.04 e Debian 13: serve glibc 2.34 o successiva. La 2.0.0 è stata provata lì con Windows 7, 10 e 11: Guest Additions, appunti, stato salvato e orologio. Va anche GNOME in Wayland (Ubuntu 26.04 live). Non ancora provata: la rete con ponte.
 
-**Su Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live dalla sua ISO, con quattro processori, rete sotto traffico pesante, stato salvato e ora giusta subito dopo. Le Guest Additions sono state provate in un Windows 11 a 64 bit su Linux.
+**Su Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live dalla sua ISO, con quattro processori, rete sotto traffico pesante, stato salvato e ora giusta subito dopo. Le Guest Additions sono state provate in un Windows 11 a 64 bit su Linux. Con la 2.0.0 anche Windows 8 e 8.1 (64 bit), con le loro Guest Additions, gli appunti e lo stato salvato, e Windows Vista (32 bit).
 
 L'interfaccia è in italiano e in inglese: la lingua si sceglie in basso a destra nel manager.
 

@@ -17,6 +17,7 @@ cargo build --release --manifest-path (Join-Path $root "Cargo.toml") -p cardbox 
 if ($LASTEXITCODE -ne 0) { throw "building the binaries failed" }
 
 Write-Host "==> Building installer .exe (it embeds the binaries)"
+$env:CARDBOX_PAYLOAD_DIR = $rel
 cargo build --release --manifest-path (Join-Path $root "Cargo.toml") -p cardbox-installer
 if ($LASTEXITCODE -ne 0) { throw "building the installer failed" }
 Copy-Item (Join-Path $rel "cardbox-installer.exe") (Join-Path $dist "CardBox-Setup.exe") -Force
