@@ -116,6 +116,9 @@ The interpreter currently runs only 16-bit code: it does not boot modern systems
 
 The interface is in English and Italian: the language is at the bottom right of the manager.
 
+
+**Updates:** at the start the manager asks GitHub whether there is a new version, and says so at the bottom right. One click downloads it, checks its SHA-256 and installs it. Nothing about you or your machines is sent, and you can turn the check off there.
+
 ## Security
 
 CardBox is free software: the whole source is here, anyone can read it and rebuild it. The Guest Additions programs are not signed — a signature needs a paid certificate — but they come with an honest name, icon and metadata, and are verifiable on VirusTotal.
@@ -246,6 +249,9 @@ L'interprete per ora esegue solo codice a 16 bit: non avvia i sistemi moderni.
 **Su Windows** (0.1.1, Windows 11 Pro, AMD Ryzen 7 7800X3D, WHP): Linux Mint 27 live dalla sua ISO, con quattro processori, rete sotto traffico pesante, stato salvato e ora giusta subito dopo. Le Guest Additions sono state provate in un Windows 11 a 64 bit su Linux.
 
 L'interfaccia è in italiano e in inglese: la lingua si sceglie in basso a destra nel manager.
+
+
+**Aggiornamenti:** all'avvio il manager chiede a GitHub se c'è una nuova versione e lo dice in basso a destra. Con un clic la scarica, ne controlla lo SHA-256 e la installa. Non invia niente di te o delle tue macchine, e il controllo si disattiva da lì.
 
 ## Sicurezza
 

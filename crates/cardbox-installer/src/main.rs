@@ -1,6 +1,8 @@
 //! Graphical installer for CardBox. With no arguments it shows a window;
 //! `--silent` (or `/S`) installs to the default folder without one, and
-//! `--uninstall` removes a previous install. The exit code is 0 on success.
+//! `--uninstall` removes a previous install. `--update FOLDER`, from the
+//! manager, waits for it to close, installs there and opens it again. The exit
+//! code is 0 on success.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -44,8 +46,15 @@ fn main() -> Result<(), slint::PlatformError> {
         std::process::exit(quiet(system::default_dir()));
     }
 
+    let update = args
+        .iter()
+        .position(|a| a == "--update")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+
     let ui = InstallerWindow::new()?;
-    ui.set_install_path(system::default_dir().to_string_lossy().to_string().into());
+    let dir = update.clone().unwrap_or_else(system::default_dir);
+    ui.set_install_path(dir.to_string_lossy().to_string().into());
 
     let weak = ui.as_weak();
     ui.on_browse(move || {
@@ -54,6 +63,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let updating = update.is_some();
     let weak = ui.as_weak();
     let started = std::cell::Cell::new(false);
     ui.on_install(move || {
@@ -74,7 +84,8 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_steps(Rc::new(VecModel::from(steps)).into());
         ui.set_stage(1);
         let weak = weak.clone();
-        std::thread::spawn(move || install(tasks, weak));
+        let update = update.clone();
+        std::thread::spawn(move || install(tasks, weak, update));
     });
 
     ui.on_dismiss(|| {
@@ -85,10 +96,17 @@ fn main() -> Result<(), slint::PlatformError> {
         Some(ui) if ui.get_stage() == 1 => slint::CloseRequestResponse::KeepWindowShown,
         _ => slint::CloseRequestResponse::HideWindow,
     });
+    if updating {
+        ui.invoke_install();
+    }
     ui.run()
 }
 
-fn install(tasks: Vec<Task>, weak: slint::Weak<InstallerWindow>) {
+/// `update`: where the manager was, to be opened again.
+fn install(tasks: Vec<Task>, weak: slint::Weak<InstallerWindow>, update: Option<PathBuf>) {
+    if let Some(dir) = &update {
+        system::wait_closed(dir);
+    }
     let show = |i: usize, state: i32, detail: Option<String>| {
         weak.upgrade_in_event_loop(move |ui| {
             let steps = ui.get_steps();
@@ -111,6 +129,12 @@ fn install(tasks: Vec<Task>, weak: slint::Weak<InstallerWindow>) {
                 failed = true;
                 show(i, 3, Some(e));
             }
+        }
+    }
+    if let (Some(dir), false) = (&update, failed) {
+        if system::open(dir).is_ok() {
+            slint::quit_event_loop().ok();
+            return;
         }
     }
     weak.upgrade_in_event_loop(move |ui| {

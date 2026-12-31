@@ -515,3 +515,51 @@ msgstr "Close “{}”?"
 
 msgid "La macchina è accesa. Che cosa vuoi fare?"
 msgstr "The machine is on. What do you want to do?"
+
+msgid "Aggiorna alla {}"
+msgstr "Update to {}"
+
+msgid "Versione {}"
+msgstr "Version {}"
+
+msgid "Aggiornamenti"
+msgstr "Updates"
+
+msgid "È disponibile la versione {}"
+msgstr "Version {} is available"
+
+msgid "Controllo..."
+msgstr "Checking..."
+
+msgid "Hai già l'ultima versione."
+msgstr "You have the latest version."
+
+msgid "Il programma si chiude e si aggiorna. Le tue macchine restano come sono."
+msgstr "The program closes and updates itself. Your machines stay as they are."
+
+msgid "Questa copia si aggiorna a mano, dalla pagina della nuova versione."
+msgstr "This copy is updated by hand, from the page of the new version."
+
+msgid "Scarico: {}%"
+msgstr "Downloading: {}%"
+
+msgid "Installo..."
+msgstr "Installing..."
+
+msgid "Controlla all'avvio"
+msgstr "Check at the start"
+
+msgid "Chiudi"
+msgstr "Close"
+
+msgid "Novità"
+msgstr "What's new"
+
+msgid "Apri la pagina"
+msgstr "Open the page"
+
+msgid "Aggiorna"
+msgstr "Update"
+
+msgid "Controlla ora"
+msgstr "Check now"

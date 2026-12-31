@@ -109,7 +109,7 @@ fn download_image(home: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// SHA-256 of a file, as lowercase hex.
-fn sha256_hex(path: &Path) -> std::io::Result<String> {
+pub fn sha256_hex(path: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -132,10 +132,15 @@ fn sha256_hex(path: &Path) -> std::io::Result<String> {
 
 /// Downloads `url` to `dest` with whatever the host offers: curl (Windows 10+,
 /// most Linux, macOS), then PowerShell on Windows or wget elsewhere.
-fn fetch_url(url: &str, dest: &Path) -> std::io::Result<()> {
+pub fn fetch_url(url: &str, dest: &Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
 
     let ran = |mut cmd: Command| -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         let ok = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -146,7 +151,8 @@ fn fetch_url(url: &str, dest: &Path) -> std::io::Result<()> {
     };
 
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-o"])
+    curl.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https"])
+        .args(["--tlsv1.2", "--connect-timeout", "20", "-o"])
         .arg(dest)
         .arg(url);
     if ran(curl) {

@@ -12,6 +12,7 @@
 mod arm_vms;
 mod lang;
 mod settings;
+mod update;
 
 use anyhow::{bail, Context, Result};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -120,6 +121,11 @@ fn human(bytes: u64) -> String {
 }
 
 impl State {
+    /// Some machine is on, started here or elsewhere.
+    fn any_running(&self) -> bool {
+        self.vms.iter().any(|v| self.is_running(&v.name))
+    }
+
     fn is_running(&self, name: &str) -> bool {
         self.running.contains_key(name) || self.manager.is_running(name)
     }
@@ -1090,6 +1096,11 @@ fn main() -> Result<()> {
         });
         report(&ui, r);
     });
+
+    {
+        let (home, state) = (state.borrow().manager.home().to_path_buf(), state.clone());
+        update::init(&ui, home, move || state.borrow().any_running());
+    }
 
     // Poll child processes and console buffers.
     let timer = Timer::default();

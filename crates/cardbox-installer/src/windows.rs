@@ -71,6 +71,26 @@ fn write_file(to: &Path, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Waits until the manager in `dir` has ended: Windows lets nobody write a
+/// program that runs. Whoever comes after says what went wrong.
+pub fn wait_closed(dir: &Path) {
+    let manager = dir.join("cardbox-gui.exe");
+    for _ in 0..100 {
+        if !manager.exists() || std::fs::OpenOptions::new().append(true).open(&manager).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Opens the manager in `dir`.
+pub fn open(dir: &Path) -> std::io::Result<()> {
+    Command::new(dir.join("cardbox-gui.exe"))
+        .current_dir(dir)
+        .spawn()
+        .map(drop)
+}
+
 /// Copies the baked-in binaries into `dir`, plus this program as the uninstaller.
 fn copy_payload(
     dir: &Path,

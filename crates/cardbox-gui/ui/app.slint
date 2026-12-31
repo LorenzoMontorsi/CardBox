@@ -1,7 +1,7 @@
 // CardBox Manager: main window.
 
 import { Button, LineEdit, SpinBox, CheckBox, ComboBox, StandardListView, ScrollView,
-         TabWidget, GroupBox, Palette, VerticalBox, HorizontalBox } from "std-widgets.slint";
+         TabWidget, GroupBox, Palette, VerticalBox, HorizontalBox, ProgressIndicator } from "std-widgets.slint";
 import { SettingsPanel, Settings, DiskSlot, BootItem, NetItem } from "settings.slint";
 export { VmWindow } from "vm.slint";
 export { Settings, DiskSlot, BootItem, NetItem }
@@ -147,6 +147,20 @@ export component AppWindow inherits Window {
     in property <int> host-cpus: 2;
     in property <bool> italian: true;
     callback choose-language(bool);
+
+    in property <string> version;
+    // See `stage` in update.rs.
+    in-out property <int> update-stage;
+    in property <string> update-version;
+    in property <string> update-message;
+    in property <float> update-progress;
+    in property <bool> update-direct;
+    in property <bool> update-auto: true;
+    in-out property <bool> show-update;
+    callback check-updates();
+    callback install-update();
+    callback open-release();
+    callback choose-update-auto(bool);
 
     // Details tab, settings, snapshots, console.
     in-out property <int> tab: 0;
@@ -517,6 +531,11 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                 }
                 LanguageLabel {
+                    name: root.update-version != "" ? @tr("Aggiorna alla {}", root.update-version) : @tr("Versione {}", root.version);
+                    chosen: root.update-version != "";
+                    clicked => { root.show-update = true; }
+                }
+                LanguageLabel {
                     name: "Italiano";
                     chosen: root.italian;
                     clicked => { root.choose-language(true); }
@@ -531,6 +550,61 @@ export component AppWindow inherits Window {
     }
 
     // ---- dialogs ----------------------------------------------------------
+    if root.show-update: Modal {
+        Text {
+            text: root.update-version != "" ? @tr("È disponibile la versione {}", root.update-version) : @tr("Aggiornamenti");
+            font-size: 18px;
+            font-weight: 700;
+        }
+        Text {
+            text: root.update-stage == 1 ? @tr("Controllo...")
+                : root.update-stage == 2 ? @tr("Hai già l'ultima versione.")
+                : root.update-stage == 3 ? (root.update-direct ? @tr("Il programma si chiude e si aggiorna. Le tue macchine restano come sono.") : @tr("Questa copia si aggiorna a mano, dalla pagina della nuova versione."))
+                : root.update-stage == 4 ? (root.update-progress < 1 ? @tr("Scarico: {}%", round(root.update-progress * 100)) : @tr("Installo..."))
+                : @tr("Versione {}", root.version);
+            wrap: word-wrap;
+        }
+        if root.update-message != "": Text {
+            text: root.update-message;
+            color: #c0392b;
+            wrap: word-wrap;
+        }
+        if root.update-stage == 4: ProgressIndicator {
+            progress: root.update-progress;
+            indeterminate: root.update-progress >= 1;
+        }
+        CheckBox {
+            text: @tr("Controlla all'avvio");
+            checked: root.update-auto;
+            toggled => { root.choose-update-auto(self.checked); }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button {
+                text: @tr("Chiudi");
+                enabled: root.update-stage != 4;
+                clicked => { root.show-update = false; }
+            }
+            if root.update-version != "" && root.update-direct: Button {
+                text: @tr("Novità");
+                clicked => { root.open-release(); }
+            }
+            Button {
+                text: root.update-version == "" ? @tr("Controlla ora") : root.update-direct ? @tr("Aggiorna") : @tr("Apri la pagina");
+                primary: true;
+                enabled: root.update-stage != 1 && root.update-stage != 4;
+                clicked => {
+                    if (root.update-version == "") {
+                        root.check-updates();
+                    } else {
+                        root.install-update();
+                    }
+                }
+            }
+        }
+    }
+
     if root.show-new: Modal {
         Text {
             text: @tr("Nuova macchina virtuale");

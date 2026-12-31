@@ -3,7 +3,7 @@
 //! building on Linux (the CI builds every crate on three systems).
 
 use crate::Task;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn default_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
@@ -12,6 +12,12 @@ pub fn default_dir() -> PathBuf {
 
 pub fn browse() -> Option<String> {
     None
+}
+
+pub fn wait_closed(_dir: &Path) {}
+
+pub fn open(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub fn uninstall() -> i32 {

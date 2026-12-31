@@ -813,6 +813,7 @@ dependencies = [
  "env_logger",
  "log",
  "rfd",
+ "serde_json",
  "slint",
  "slint-build",
  "sys-locale",
